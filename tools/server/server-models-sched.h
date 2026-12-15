@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -195,6 +196,7 @@ struct server_models_sched {
 
     std::map<std::string, device_memory_t> device_memory; // by device name, empty until the first child reports
     std::map<std::string, std::map<std::string, size_t>> held; // replica key -> device -> bytes counted for its replica
+    mutable std::set<std::string> projected_warned; // model#device pairs already warned about a projected estimate
 
     entry_t * find(const std::string & model_id, int replica_id);
     void check_lock(std::unique_lock<std::mutex> & lk);

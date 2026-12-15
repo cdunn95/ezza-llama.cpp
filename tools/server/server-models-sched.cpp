@@ -747,17 +747,25 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
     if (!device.empty()) {
         // a pinned replica loads entirely on its designated device; the measure report
         // was taken on the replica 0 device, so project the total footprint onto it
+        bool measured_here = false;
         size_t estimate = 0;
         for (const auto & d : it->second.memory.min->devices) {
-            if (d.is_device() && d.total > 0) {
-                estimate += d.self();
+            if (!d.is_device() || d.total == 0) {
+                continue;
+            }
+            estimate += d.self();
+            if (d.name == device) {
+                measured_here = true;
             }
         }
-        if (device_memory.count(device)) {
-            const int64_t avail = available(device) - margin;
-            if ((int64_t) estimate > avail) {
-                res[device] = (size_t) ((int64_t) estimate - std::max<int64_t>(0, avail));
-            }
+        if (!measured_here && projected_warned.insert(name + "#" + device).second) {
+            SRV_WRN("model name=%s: the footprint on device %s is projected from the replica 0 measurement, not measured there\n",
+                    name.c_str(), device.c_str());
+        }
+        // available() is INT64_MAX for a device that never reported: nothing to check against
+        const int64_t avail = available(device) - margin;
+        if ((int64_t) estimate > avail) {
+            res[device] = (size_t) ((int64_t) estimate - std::max<int64_t>(0, avail));
         }
         return res;
     }
