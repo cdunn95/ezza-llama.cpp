@@ -496,7 +496,7 @@ server_models::server_models(
                     base_params.model_dupe_min, base_params.model_dupe_max));
         }
         if (!base_params.model_dupe_device.empty()) {
-            ggml_backend_load_all();
+            ensure_ggml_backends();
             std::set<std::string> seen;
             for (const auto & dev : string_split<std::string>(base_params.model_dupe_device, ',')) {
                 if (seen.count(dev)) {
@@ -530,9 +530,8 @@ server_models::server_models(
     conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
             ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
 
-    if (base_params.model_dupe_sleep_idle_seconds > 0) {
-        dupe_sleep_thread = std::thread([this]() { dupe_sleep_loop(); });
-    }
+    // the loop applies a per-model idle override, so it runs even when the global value is off
+    dupe_sleep_thread = std::thread([this]() { dupe_sleep_loop(); });
 }
 
 server_models::~server_models() {
@@ -544,6 +543,65 @@ server_models::~server_models() {
 
 void replica_t::request_exit() const {
     request_child_exit(*subproc);
+}
+
+void server_models::ensure_ggml_backends() {
+    if (!backends_loaded) {
+        ggml_backend_load_all();
+        backends_loaded = true;
+    }
+}
+
+// the per-model dupe keys override the router-global defaults; reject combinations that cannot work
+void server_models::resolve_dupe_settings(server_model_meta & meta) {
+    meta.dupe_max                = std::max(1, base_params.model_dupe_max);
+    meta.dupe_sleep_idle_seconds = base_params.model_dupe_sleep_idle_seconds;
+    meta.dupe_devices            = dupe_devices;
+
+    std::string val;
+    if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_MAX", val)) {
+        try {
+            meta.dupe_max = std::stoi(val);
+        } catch (...) {
+            throw std::runtime_error("model '" + meta.name + "': model-dupe-max must be an integer, got '" + val + "'");
+        }
+        if (meta.dupe_max < 1) {
+            throw std::runtime_error("model '" + meta.name + "': model-dupe-max must be >= 1");
+        }
+    }
+    if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS", val)) {
+        try {
+            meta.dupe_sleep_idle_seconds = std::stoi(val);
+        } catch (...) {
+            throw std::runtime_error("model '" + meta.name + "': model-dupe-sleep-idle-seconds must be an integer, got '" + val + "'");
+        }
+    }
+    if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_DEVICE", val) && !val.empty()) {
+        ensure_ggml_backends();
+        std::vector<std::string> list = string_split<std::string>(val, ',');
+        std::set<std::string> seen;
+        for (const auto & dev : list) {
+            if (seen.count(dev)) {
+                throw std::runtime_error("model '" + meta.name + "': model-dupe-device lists device '" + dev + "' twice");
+            }
+            seen.insert(dev);
+            if (!ggml_backend_dev_by_name(dev.c_str())) {
+                throw std::runtime_error("model '" + meta.name + "': model-dupe-device: unknown device '" + dev + "', see --list-devices");
+            }
+        }
+        meta.dupe_devices = list;
+    }
+    if (!meta.dupe_devices.empty() && (int) meta.dupe_devices.size() != meta.dupe_max) {
+        throw std::runtime_error(string_format(
+                "model '%s': model-dupe-device lists %zu device(s) but model-dupe-max is %d, one device per replica is required",
+                meta.name.c_str(), meta.dupe_devices.size(), meta.dupe_max));
+    }
+    // a duplicate on a different device than the primary is intended; the primary must agree
+    if (!meta.own_device.empty() && !meta.dupe_devices.empty() && meta.own_device != meta.dupe_devices[0]) {
+        throw std::runtime_error(string_format(
+                "model '%s': --device '%s' conflicts with model-dupe-device '%s', the list must start with the model device",
+                meta.name.c_str(), meta.own_device.c_str(), string_join(meta.dupe_devices, ",").c_str()));
+    }
 }
 
 void server_models::add_model(server_model_meta && meta) {
@@ -600,15 +658,12 @@ void server_models::add_model(server_model_meta && meta) {
     std::string name = meta.name;
     instance_t inst;
     inst.meta = std::move(meta);
-    int n_replicas = std::max(1, base_params.model_dupe_max);
-    if (!dupe_devices.empty()) {
-        n_replicas = std::min(n_replicas, (int) dupe_devices.size());
-    }
-    inst.replicas.resize(n_replicas);
-    for (int i = 0; i < n_replicas; i++) {
+    resolve_dupe_settings(inst.meta);
+    inst.replicas.resize(std::max(1, inst.meta.dupe_max));
+    for (int i = 0; i < (int) inst.replicas.size(); i++) {
         inst.replicas[i].id = i;
-        if (i < (int) dupe_devices.size()) {
-            inst.replicas[i].device = dupe_devices[i];
+        if (i < (int) inst.meta.dupe_devices.size()) {
+            inst.replicas[i].device = inst.meta.dupe_devices[i];
         }
     }
     mapping[name] = std::move(inst);
@@ -919,6 +974,15 @@ void server_models::load_models() {
         source_map[name] = SERVER_MODEL_SOURCE_PRESET;
     }
 
+    // the model's own device before the overlay, for the dupe device list validation
+    std::map<std::string, std::string> own_devices;
+    for (const auto & [name, preset] : final_presets) {
+        std::string dev;
+        if (preset.get_option("LLAMA_ARG_DEVICE", dev) && !dev.empty()) {
+            own_devices[name] = dev;
+        }
+    }
+
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes
     for (auto & [name, preset] : final_presets) {
@@ -1035,6 +1099,10 @@ void server_models::load_models() {
             meta.preset       = preset;
             meta.name         = name;
             meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
+            auto own = own_devices.find(name);
+            if (own != own_devices.end()) {
+                meta.own_device = own->second;
+            }
             add_model(std::move(meta));
         }
         apply_stop_timeout();
@@ -1361,7 +1429,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 excluded.push_back(r.id);
             }
         }
-        rid = server_place_replica(inst.replicas, occupied, std::max(1, base_params.model_dupe_max), n_loaded, excluded);
+        rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
         if (rid < 0) {
             // nothing placeable: any UNLOADED replica, the spawn backstop checks devices
             for (const auto & r : inst.replicas) {
@@ -2524,7 +2592,7 @@ int server_models::place_replica(const std::string & name, const std::string & k
             excluded.push_back(r.id);
         }
     }
-    int rid = server_place_replica(inst.replicas, occupied, std::max(1, base_params.model_dupe_max), n_loaded, excluded);
+    int rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
     if (rid >= 0) {
         return rid;
     }
@@ -2580,12 +2648,13 @@ void server_models::dupe_sleep_loop() {
     while (!dupe_sleep_stop.load()) {
         std::unique_lock<std::mutex> lk(mutex);
         cv.wait_for(lk, std::chrono::milliseconds(500));
-        const int64_t idle_ms = (int64_t) base_params.model_dupe_sleep_idle_seconds * 1000;
-        if (idle_ms <= 0) {
-            continue;
-        }
         const int64_t now = ggml_time_ms();
         for (auto & [name, inst] : mapping) {
+            // the per-model key overrides the router-global --model-dupe-sleep-idle-seconds
+            const int64_t idle_ms = (int64_t) inst.meta.dupe_sleep_idle_seconds * 1000;
+            if (idle_ms <= 0) {
+                continue;
+            }
             // replicas at or below --model-dupe-min are never slept
             size_t n_running = 0;
             for (const auto & rep : inst.replicas) {

@@ -82,6 +82,12 @@ struct server_model_meta {
     std::vector<std::string> args; // args rendered at port 0, for /v1/models display
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
+
+    // effective dupe settings, resolved from the model's INI keys over the router-global defaults
+    int   dupe_max = 1; // >= 1
+    std::vector<std::string> dupe_devices; // positional per-replica devices, empty = router default selection
+    int   dupe_sleep_idle_seconds = -1; // <= 0 disables the idle sleep of this model's replicas
+    std::string own_device; // the model's own --device before the router CLI overlay, "" when unset
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
@@ -219,7 +225,7 @@ struct server_models {
 public:
     struct instance_t {
         server_model_meta meta;              // declared meta only, see server_model_meta
-        std::vector<replica_t> replicas;     // size 1 when model_dupe_max == 1
+        std::vector<replica_t> replicas;     // size = the model's effective dupe max, 1 when disabled
         // memory measurement state, shared by the replicas of one model
         server_model_memory_info memory = {};
     };
@@ -380,6 +386,13 @@ private:
     // --model-dupe-device list, parsed and validated in the ctor
     std::vector<std::string> dupe_devices;
 
+    // true once ggml_backend_load_all() ran, for the device-name validation of dupe device lists
+    bool backends_loaded = false;
+    void ensure_ggml_backends();
+
+    // resolve the per-model dupe settings over the router-global defaults, throws on a conflict
+    void resolve_dupe_settings(server_model_meta & meta);
+
     // persist/restore hook around eviction/sleep, null = no-op
     std::unique_ptr<server_session_store> session_store;
 
@@ -390,7 +403,7 @@ private:
     std::atomic<int64_t> metric_replica_evicted { 0 };
     std::atomic<int64_t> metric_replica_sleep   { 0 };
 
-    // periodic --model-dupe-sleep-idle-seconds check; only running when enabled
+    // periodic idle-sleep check; the per-model key decides, so the thread always runs
     std::thread         dupe_sleep_thread;
     std::atomic<bool>   dupe_sleep_stop { false };
     void dupe_sleep_loop();
