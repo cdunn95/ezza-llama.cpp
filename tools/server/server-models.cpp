@@ -685,6 +685,45 @@ void server_models::add_model(server_model_meta && meta) {
         }
     }
     mapping[name] = std::move(inst);
+
+    // the size limit is global over the shared cache dir: models sharing a dir with
+    // different positive limits fight over it, warn once per pair
+    auto cache_dir_budget = [](const common_preset & preset) {
+        std::string dir, val;
+        if (!preset.get_option("LLAMA_PERSISTENT_KV_DIR", dir)) {
+            preset.get_option("LLAMA_ARG_CACHE_DISK", dir);
+        }
+        if (dir.empty()) {
+            dir = common_get_env("LLAMA_PERSISTENT_KV_DIR");
+            if (dir.empty()) {
+                dir = common_get_env("LLAMA_ARG_CACHE_DISK");
+            }
+        }
+        if (!preset.get_option("LLAMA_PERSISTENT_KV_MB", val) && !preset.get_option("LLAMA_ARG_CACHE_DISK_MAX_SIZE", val)) {
+            val = common_get_env("LLAMA_PERSISTENT_KV_MB");
+            if (val.empty()) {
+                val = common_get_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE");
+            }
+        }
+        int budget = -1;
+        try {
+            budget = std::stoi(val);
+        } catch (...) {}
+        return std::make_pair(dir, budget);
+    };
+    const auto cache = cache_dir_budget(mapping[name].meta.preset);
+    if (!cache.first.empty() && cache.second > 0) {
+        for (const auto & [other_name, other] : mapping) {
+            if (other_name == name) {
+                continue;
+            }
+            const auto other_cache = cache_dir_budget(other.meta.preset);
+            if (other_cache.first == cache.first && other_cache.second > 0 && other_cache.second != cache.second) {
+                SRV_WRN("models '%s' and '%s' share the disk cache dir '%s' with different size limits (%d vs %d MiB)\n",
+                        name.c_str(), other_name.c_str(), cache.first.c_str(), cache.second, other_cache.second);
+            }
+        }
+    }
 }
 
 static bool has_sidecar(const std::vector<std::string> & sidecars, const std::string & kind) {
@@ -1597,52 +1636,6 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             }
             if (!base_params.model_dupe_cpu_range_batch.empty()) {
                 set_child_env(child_env, "LLAMA_ARG_CPU_RANGE_BATCH", base_params.model_dupe_cpu_range_batch);
-            }
-        }
-
-        if (opts.role == SERVER_ROLE_INSTANCE && meta.dupe_max > 1) {
-            // the disk budget is global: the replicas share one cache dir and each trims it
-            // to its own limit, so each child gets budget/dupe_max, conservative on a shared dir
-            std::string val;
-            bool via_args = false;
-            for (size_t i = 0; i + 1 < child_args.size(); i++) {
-                if (child_args[i] == "--cache-disk-max-size") {
-                    val = child_args[i + 1]; // the child arg parse keeps the last value
-                    via_args = true;
-                }
-            }
-            if (!via_args) {
-                // the child parses LLAMA_PERSISTENT_KV_MB after LLAMA_ARG_CACHE_DISK_MAX_SIZE, so it wins
-                for (const char * key : { "LLAMA_PERSISTENT_KV_MB", "LLAMA_ARG_CACHE_DISK_MAX_SIZE" }) {
-                    const std::string prefix = std::string(key) + "=";
-                    for (const auto & e : child_env) {
-                        if (e.rfind(prefix, 0) == 0) {
-                            val = e.substr(prefix.size());
-                            break;
-                        }
-                    }
-                    if (!val.empty()) {
-                        break;
-                    }
-                }
-            }
-            int budget = -1;
-            try {
-                budget = std::stoi(val);
-            } catch (...) {}
-            if (budget > 0) {
-                const int per_child = std::max(1, budget / meta.dupe_max);
-                if (via_args) {
-                    for (size_t i = 0; i + 1 < child_args.size(); i++) {
-                        if (child_args[i] == "--cache-disk-max-size") {
-                            child_args[i + 1] = std::to_string(per_child);
-                        }
-                    }
-                } else {
-                    set_child_env(child_env, "LLAMA_PERSISTENT_KV_MB", std::to_string(per_child));
-                }
-                SRV_INF("model %s: disk cache budget %d MiB split over %d replicas, %d MiB per child\n",
-                        meta.name.c_str(), budget, meta.dupe_max, per_child);
             }
         }
 

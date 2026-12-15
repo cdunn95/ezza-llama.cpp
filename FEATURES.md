@@ -491,7 +491,12 @@ also across restarts (`-cdisk, --cache-disk PATH`, experimental, plus
 model, LoRA, RoPE and cache-type settings) gates reuse; files are CRC-checked,
 the directory is capped by `--cache-disk-max-size` with an LRU janitor and a
 bounded write queue that drops over-budget states. States are flushed on sleep
-and graceful exit. Exported as `llamacpp:prompt_cache_disk_*` metrics.
+and graceful exit. Every child enforces the size limit against the whole
+shared directory, so replicas converge collectively instead of splitting the
+budget; the cross-process accounting is best-effort, a transient overshoot
+covers in-flight tmp files, per-child staging and the rename window. The
+directory lock prevents torn files, not accounting races, and readers pin
+their files per process. Exported as `llamacpp:prompt_cache_disk_*` metrics.
 
 ## Router model duplication and session affinity
 
