@@ -290,6 +290,9 @@ private:
 // delete). distinct from params.timeout_read/write which only applies to the generation proxy
 static constexpr int STREAM_LOOKUP_TIMEOUT_MS = 250;
 
+// budget for the loopback fetch of a child's /metrics from the router's ?model= scrape
+static constexpr int METRICS_PROXY_TIMEOUT_MS = 1000;
+
 // router already checked the origin; child sees a loopback Host, so do not forward origin headers
 static bool is_browser_origin_header(const std::string & key) {
     std::string lower = key;
@@ -2748,6 +2751,8 @@ void server_models_routes::init_routes() {
                 {"role",                 "router"},
                 {"max_instances",        params.models_max},
                 {"models_autoload",      params.models_autoload},
+                {"model_dupe_max",       params.model_dupe_max},
+                {"model_dupe_min",       params.model_dupe_min},
                 // this is a dummy response to make sure the UI doesn't break
                 {"model_alias", "llama-server"},
                 {"model_path",  "none"},
@@ -3304,6 +3309,24 @@ void server_models_routes::init_routes() {
         auto res = std::make_unique<server_http_res>();
         std::stringstream out;
 
+        // with ?model= the child's own /metrics output is appended; its series names do not
+        // overlap the router_* ones, so no dedup is needed
+        std::string name = req.get_param("model");
+        std::optional<int> child_metrics_port;
+        if (!name.empty()) {
+            auto view = models.get_view(name);
+            if (!view.has_value()) {
+                res_err(res, format_error_response(string_format("model '%s' not found", name.c_str()), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            for (const auto & rep : view->replicas) {
+                if (rep.is_ready_or_sleep()) {
+                    child_metrics_port = rep.port;
+                    break;
+                }
+            }
+        }
+
         auto add = [&out](const char * type, const char * name, const char * desc, double value) {
             out << "# HELP llamacpp:" << name << " " << desc << "\n"
                 << "# TYPE llamacpp:" << name << " " << type << "\n"
@@ -3328,6 +3351,20 @@ void server_models_routes::init_routes() {
                 out << "llamacpp:router_replica_req_count"    << labels << " " << rep.req_count    << "\n"
                     << "llamacpp:router_replica_last_used_ms" << labels << " " << rep.last_used    << "\n"
                     << "llamacpp:router_replica_state"        << labels << " " << (int) rep.status << "\n";
+            }
+        }
+
+        if (child_metrics_port.has_value()) {
+            httplib::Client cli(CHILD_ADDR, *child_metrics_port);
+            cli.set_connection_timeout(0, METRICS_PROXY_TIMEOUT_MS * 1000);
+            cli.set_read_timeout(0, METRICS_PROXY_TIMEOUT_MS * 1000);
+            auto resp = cli.Get("/metrics");
+            // unreachable or metrics-disabled child: keep the router-only output
+            if (resp && resp->status == 200) {
+                if (!resp->body.empty() && resp->body.back() != '\n') {
+                    out << '\n';
+                }
+                out << resp->body;
             }
         }
 

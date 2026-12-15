@@ -555,3 +555,27 @@ def test_per_replica_device_assignment(monkeypatch, tmp_path):
         assert m and m.group(1), "replica state series without a device label"
         devices.add(m.group(1))
     assert len(devices) == 4, f"expected 4 distinct devices, got {devices}"
+
+
+def test_props_expose_dupe_config(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2, min=0)
+    server.start()
+
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    props = res.body if isinstance(res.body, dict) else json.loads(res.body)
+    assert props["model_dupe_max"] == 2
+    assert props["model_dupe_min"] == 0
+
+
+def test_metrics_model_param_appends_child_metrics(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    assert _chat(server, conv="child-metrics").status_code == 200
+
+    res = server.make_request("GET", f"/metrics?model={MODEL_A}")
+    assert res.status_code == 200
+    body = res.body
+    assert "llamacpp:router_session_affinity_misses_total" in body
+    assert "prompt_cache_disk_" in body
