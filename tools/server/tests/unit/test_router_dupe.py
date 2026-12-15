@@ -579,3 +579,99 @@ def test_metrics_model_param_appends_child_metrics(monkeypatch, tmp_path):
     body = res.body
     assert "llamacpp:router_session_affinity_misses_total" in body
     assert "prompt_cache_disk_" in body
+
+
+def _write_preset(tmp_path, name, body) -> str:
+    path = tmp_path / name
+    path.write_text(body)
+    return str(path)
+
+
+# Constructor ordering: the dupe settings must be effective before the startup
+# models are registered, or a startup model never gets its positional device
+
+def test_startup_model_gets_positional_device(monkeypatch, tmp_path):
+    monkeypatch.setenv(DUPE_ENV["max"], 1)
+    monkeypatch.setenv(DUPE_ENV["device"], "CPU")
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "startup.ini",
+        f"[{MODEL_B}]\nload-on-startup = 1\n")
+    server.start()
+
+    spawned = _wait_until(lambda: re.search(
+        rf"spawn_config model={re.escape(MODEL_B)} replica=0 role=instance args_device=CPU\b",
+        _log(server)))
+    assert spawned, "startup model replica was not spawned on the positional device"
+
+
+# Per-model INI keys override the router-global defaults; the keys never reach the children
+
+def test_per_model_dupe_overrides(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "per-model.ini",
+        f"[{MODEL_B}]\nmodel-dupe-max = 2\nmodel-dupe-sleep-idle-seconds = 1\n")
+    server.start()
+
+    b0 = _Bg(lambda: _tokenize(server, model=MODEL_B, conv="pm-a")).start()
+    time.sleep(0.5)
+    b1 = _Bg(lambda: _tokenize(server, model=MODEL_B, conv="pm-b")).start()
+    b0.join()
+    b1.join()
+    b0.assert_ok("replica a")
+    b1.assert_ok("replica b")
+
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 2, \
+        "per-model dupe-max did not size the replicas"
+
+    slept = _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_sleep_forced_total") >= 1)
+    assert slept, "per-model sleep-idle-seconds override did not sleep the idle replica"
+
+    assert not re.search(r"^\s+--model-dupe", _log(server), re.M), \
+        "per-model dupe keys leaked into the child args"
+
+
+# An explicit device list must hold exactly one device per replica, global or per model
+
+@pytest.mark.parametrize("per_model", [False, True])
+def test_dupe_device_list_length_mismatch_rejected(monkeypatch, tmp_path, per_model):
+    if per_model:
+        server = _router(monkeypatch, tmp_path, models_max=2)
+        server.models_preset = _write_preset(tmp_path, "mismatch.ini",
+            f"[{MODEL_B}]\nmodel-dupe-max = 2\nmodel-dupe-device = CPU\n")
+    else:
+        server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+        monkeypatch.setenv(DUPE_ENV["device"], "CPU")
+    with pytest.raises(RuntimeError):  # rejected while the model list is registered
+        server.start(timeout_seconds=30)
+
+
+# The duplicate child renders its designated device into the child args, the measure
+# child with it (the measure path used to run the raw unrendered meta args)
+
+def test_duplicate_child_args_carry_designated_device(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=1, device="CPU")
+    server.start()
+
+    assert _chat(server, model=MODEL_A).status_code == 200
+
+    log = _log(server)
+    assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=0 role=instance args_device=CPU\b", log), \
+        "instance child did not receive the designated device"
+    assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=measure role=measure args_device=CPU\b", log), \
+        "measure child did not receive the designated device"
+
+
+# S3 follow-up: with a list, the replicas take the positional devices, replica 0 first
+
+@requires_4_rocm
+def test_replica_devices_are_positional(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4, max=2,
+                     device="ROCm0,ROCm1")
+    server.start()
+
+    for conv in ["pos-a", "pos-b"]:
+        assert _chat(server, model=MODEL_A, conv=conv).status_code == 200
+
+    log = _log(server)
+    assert re.search(r"spawn_config model=\S+ replica=0 role=instance args_device=ROCm0\b", log)
+    assert re.search(r"spawn_config model=\S+ replica=1 role=instance args_device=ROCm1\b", log)
