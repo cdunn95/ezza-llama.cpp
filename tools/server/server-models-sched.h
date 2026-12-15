@@ -199,6 +199,7 @@ struct server_models_sched {
     std::map<std::string, std::map<std::string, size_t>> held; // replica key -> device -> bytes counted for its replica
     mutable std::set<std::string> projected_warned; // model#device pairs already warned about a projected estimate
     mutable bool probe_logged = false; // the first router-side device memory probe is logged once
+    mutable std::set<std::string> probe_warned; // model#device pairs already warned about an unmeasurable device
 
     entry_t * find(const std::string & model_id, int replica_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
@@ -214,6 +215,8 @@ struct server_models_sched {
     int64_t available(const std::string & dev) const; // total - external - what the instances hold
     // free memory of a device that never reported, probed from the router, -1 when unknown
     int64_t probe_available(const std::string & dev) const;
+    // true when the replica's designated device has no measured row and the probe fails
+    bool probe_blocked(const std::string & name, int replica_id) const;
     // bytes missing per device to load the replica at its min, empty if it fits;
     // a replica with a designated device is checked against that device only
     std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;

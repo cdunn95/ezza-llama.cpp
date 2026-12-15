@@ -353,6 +353,16 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     if (!memory_enabled()) {
         return false;
     }
+    if (probe_blocked(name, replica_id)) {
+        // a failed memory query must not assert capacity: refuse the admission
+        const auto & rep = models.mapping[name].replicas[replica_id];
+        if (probe_warned.insert(name + "#" + rep.device).second) {
+            SRV_WRN("model name=%s: the memory of device %s cannot be measured, admission is refused\n",
+                    name.c_str(), rep.device.c_str());
+        }
+        log_admission_failed(lk, name, replica_id, "memory");
+        return true;
+    }
     const auto missing = deficit(name, replica_id);
     if (missing.empty()) {
         return false;
@@ -408,6 +418,10 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
         {
             std::unique_lock<std::mutex> lk(models.mutex);
             if (!limits_exceeded(lk, name, replica_id)) {
+                return;
+            }
+            // an unmeasurable designated device cannot be resolved by eviction
+            if (probe_blocked(name, replica_id)) {
                 return;
             }
             // evicting replicas that hold nothing on the deficit devices cannot free the memory
@@ -750,6 +764,18 @@ int64_t server_models_sched::probe_available(const std::string & dev) const {
         SRV_INF("%s", "probing the device memory from the router for a pinned device that never reported\n");
     }
     return (int64_t) free;
+}
+
+bool server_models_sched::probe_blocked(const std::string & name, int replica_id) const {
+    auto it = models.mapping.find(name);
+    if (it == models.mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {
+        return false;
+    }
+    const std::string & device = it->second.replicas[replica_id].device;
+    if (device.empty() || device_memory.count(device)) {
+        return false;
+    }
+    return probe_available(device) < 0;
 }
 
 std::map<std::string, size_t> server_models_sched::deficit(const std::string & name, int replica_id) const {
