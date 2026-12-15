@@ -826,6 +826,7 @@ static inline server_role_type server_role_type_from_str(const std::string & str
 // see server_role::setup() and server_role::notify_to_router()
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
 #define CMD_ROUTER_TO_CHILD_SLEEP "cmd_router_to_child:sleep"
+#define CMD_ROUTER_TO_CHILD_SLOT_RESET "cmd_router_to_child:slot-reset"
 #define CMD_CHILD_TO_ROUTER_STATE "cmd_child_to_router:state:" // followed by json string
 
 // address a child binds to: the router may listen on 0.0.0.0, but reaches its children locally

@@ -401,6 +401,7 @@ private:
     std::atomic<int64_t> metric_affinity_misses { 0 };
     std::atomic<int64_t> metric_replica_spawned { 0 };
     std::atomic<int64_t> metric_replica_evicted { 0 };
+    std::atomic<int64_t> metric_ownership_swap { 0 };
     std::atomic<int64_t> metric_replica_sleep   { 0 };
 
     // periodic idle-sleep check; the per-model key decides, so the thread always runs

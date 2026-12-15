@@ -2415,6 +2415,11 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                     SRV_INF("%s", "sleep command received from the router\n");
                 }
             }
+            if (line.find(CMD_ROUTER_TO_CHILD_SLOT_RESET) != std::string::npos) {
+                if (server_run_slot_reset_command_handler()) {
+                    SRV_INF("%s", "slot-reset command received from the router\n");
+                }
+            }
         }
         if (eof) {
             SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
@@ -2503,6 +2508,23 @@ bool server_run_sleep_command_handler() {
         return false;
     }
     g_sleep_command_handler();
+    return true;
+}
+
+static std::mutex g_slot_reset_command_mtx;
+static std::function<void()> g_slot_reset_command_handler;
+
+void server_set_slot_reset_command_handler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lk(g_slot_reset_command_mtx);
+    g_slot_reset_command_handler = std::move(handler);
+}
+
+bool server_run_slot_reset_command_handler() {
+    std::lock_guard<std::mutex> lk(g_slot_reset_command_mtx);
+    if (!g_slot_reset_command_handler) {
+        return false;
+    }
+    g_slot_reset_command_handler();
     return true;
 }
 

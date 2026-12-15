@@ -137,6 +137,7 @@ void server_queue::release_inflight() {
 
 void server_queue::terminate() {
     server_set_sleep_command_handler(nullptr);
+    server_set_slot_reset_command_handler(nullptr);
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
     condition_tasks.notify_all();
@@ -294,6 +295,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         condition_tasks.notify_all();
     });
 
+    // router-forced slot reset: handled on the loop thread, below
+    server_set_slot_reset_command_handler([this]() {
+        request_slot_reset();
+    });
+
     // spawn the worker thread used by yield_to_queue()
     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");
     worker.stop     = false;
@@ -317,6 +323,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             break; // terminate
         }
 
+        {
+            // ownership handoff from the router: run on this thread, like the sleep callbacks
+            std::unique_lock<std::mutex> lock(mutex_tasks);
+            if (req_slot_reset) {
+                req_slot_reset = false;
+                if (callback_slot_reset) {
+                    callback_slot_reset();
+                }
+            }
+        }
+
         // all tasks in the current loop is processed, slots data is now ready
         QUE_DBG("%s", "update slots\n");
 
@@ -334,7 +351,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
+            if (!running || !queue_tasks.empty() || req_slot_reset) {
                 break; // go back to process new tasks or terminate
             }
 
@@ -367,7 +384,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || req_slot_reset);
                 });
                 if (res) {
                     break; // new task arrived or terminate

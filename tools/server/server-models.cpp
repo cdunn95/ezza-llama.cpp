@@ -94,6 +94,11 @@ struct server_monitor {
         push({ cmd_t::SLEEP, {}, name, replica_id, 0, false });
     }
 
+    // thread-safe: command one replica's child to publish and clear its slots for a new session
+    void slot_reset(const std::string & name, int replica_id) {
+        push({ cmd_t::SLOT_RESET, {}, name, replica_id, 0, false });
+    }
+
 private:
     struct child_t {
         std::string name;
@@ -107,7 +112,7 @@ private:
     };
 
     struct cmd_t {
-        enum { WATCH, STOP, SLEEP, QUIT } type;
+        enum { WATCH, STOP, SLEEP, SLOT_RESET, QUIT } type;
         child_t child;
         std::string name;
         int  replica_id = -1;
@@ -156,6 +161,17 @@ private:
                         }
                         if (!it->eof) {
                             request_child_cmd(*it->proc, CMD_ROUTER_TO_CHILD_SLEEP);
+                        }
+                        break;
+                    }
+                    break;
+                case cmd_t::SLOT_RESET:
+                    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                        if (it->name != cmd.name || it->replica_id != cmd.replica_id || it->role == SERVER_ROLE_MEASURE) {
+                            continue;
+                        }
+                        if (!it->eof) {
+                            request_child_cmd(*it->proc, CMD_ROUTER_TO_CHILD_SLOT_RESET);
                         }
                         break;
                     }
@@ -2597,7 +2613,41 @@ int server_models::place_replica(const std::string & name, const std::string & k
         return rid;
     }
 
-    // nothing free: evict the LRU idle replica (persist hook inside), it gets re-spawned over
+    // ownership swap: hand an idle loaded replica of this model to the incoming session
+    // instead of killing a process; the weights stay, the slot-reset command publishes the
+    // outgoing session's state child-side and clears the slots for the incoming one
+    int swap_id = -1;
+    for (const auto & r : inst.replicas) {
+        if (!r.is_ready() || r.req_count != 0 || stopping_models.count(server_replica_key(name, r.id))
+                || std::find(excluded.begin(), excluded.end(), r.id) != excluded.end()) {
+            continue;
+        }
+        if (swap_id < 0 || r.last_used < inst.replicas[swap_id].last_used) {
+            swap_id = r.id;
+        }
+    }
+    if (swap_id >= 0) {
+        auto & rep = inst.replicas[swap_id];
+        // reserve against competing requests until the caller binds the incoming session
+        rep.req_count++;
+        const std::string outgoing = rep.owner_hash;
+        if (session_store && !outgoing.empty()) {
+            json state = json{};
+            state["hook"] = "slot-reset";
+            state["ts_ms"] = ggml_time_ms();
+            session_store->persist(name, swap_id, outgoing, state);
+        }
+        rep.owner_hash.clear();
+        conv_models.forget_replica(name, swap_id);
+        metric_ownership_swap.fetch_add(1);
+        SRV_INF("ownership swap model=%s replica=%d from_owner=[%s] to_owner=[%s] device=[%s]\n",
+                name.c_str(), swap_id, outgoing.c_str(), key.c_str(), rep.device.c_str());
+        monitor->slot_reset(name, swap_id);
+        rep.req_count--;
+        return swap_id;
+    }
+
+    // nothing free and nothing to hand over: evict the LRU idle replica (persist hook inside), it gets re-spawned over
     auto victim = sched->pick_victim(lk);
     if (victim.empty()) {
         return -1; // everything busy, the caller queues
@@ -3442,6 +3492,7 @@ void server_models_routes::init_routes() {
         add("counter", "router_session_affinity_misses_total", "Requests placed on a new replica",        (double) models.metric_affinity_misses.load());
         add("counter", "router_replica_spawned_total",          "Replica children spawned",                (double) models.metric_replica_spawned.load());
         add("counter", "router_replica_evicted_total",          "Replicas evicted for queued requests",    (double) models.metric_replica_evicted.load());
+        add("counter", "router_replica_ownership_swap_total",   "Session ownership handed over on a loaded replica", (double) models.metric_ownership_swap.load());
         add("counter", "router_replica_sleep_forced_total",     "Replicas put to sleep by the router",     (double) models.metric_replica_sleep.load());
 
         // labeled gauges: one time series per replica

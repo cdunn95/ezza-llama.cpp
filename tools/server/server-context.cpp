@@ -1753,6 +1753,26 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        queue_tasks.on_slot_reset([this]() {
+            // the router handed the session ownership to another session: publish the
+            // idle slots' state to the prompt cache, then clear the slots for the
+            // incoming one; the caller holds mutex_tasks
+            if (!ctx_tgt) {
+                return; // the context is gone (sleeping), nothing to reset
+            }
+            for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    continue;
+                }
+                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+                // without a unified KV cache clearing a slot frees no reusable room, [TAG_IDLE_SLOT_CLEAR]
+                if (params_base.kv_unified) {
+                    slot.prompt_clear();
+                }
+            }
+        });
 
         metrics.init();
 

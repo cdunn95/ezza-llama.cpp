@@ -18,6 +18,7 @@ private:
     bool running  = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool req_slot_reset = false; // router ownership handoff, see request_slot_reset()
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -45,6 +46,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_slot_reset;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -70,6 +72,14 @@ public:
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
+
+    // the router hands this replica's session ownership to another session:
+    // publish the idle slots' state and clear them, on the start_loop() thread
+    void request_slot_reset() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        req_slot_reset = true;
+        condition_tasks.notify_all();
+    }
 
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
@@ -139,6 +149,11 @@ public:
     // note: caller will hold mutex_tasks while calling the callbacks
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
+    }
+
+    // Register the function run for a router-forced slot reset; the caller holds mutex_tasks
+    void on_slot_reset(std::function<void()> callback) {
+        callback_slot_reset = std::move(callback);
     }
 
 private:
