@@ -7,9 +7,7 @@ Acceptance gate for the LLAMA_ARG_MODEL_DUPE_* config surface and the
 placement/eviction/ownership behaviors (spec scenarios S2-S26).
 
 Config is injected via the LLAMA_ARG_MODEL_DUPE_* env vars (registered by the arg.cpp
-handoff block), so no utils.py change is needed. Once the ServerProcess dupe fields land,
-the _router() helper can switch to server.model_dupe_* attributes; env and CLI are
-equivalent through the same common_arg wiring.
+handoff block), so no utils.py change is needed.
 
 Determinism: LLAMA_SERVER_DEBUG_FAKE_TIMING=1 is set in ServerProcess.start() (2 s fake
 model load, 2 s request hold while req_count is held). All scenarios below are CPU-only
