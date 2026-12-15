@@ -481,3 +481,27 @@ width 1 by reduction order: perplexity scored one token at a time over ten
 repack itself has against the canonical kernels. Multi-token prediction
 output is unchanged. `GGML_CUDA_REPACK_MOE_FUSION_STATS=1` prints a
 per-width histogram of fused launches.
+
+## Persistent disk prompt cache
+
+The server prompt cache gains a disk tier: prompts dropped from the RAM cache
+(`-cram`) are saved to a directory and loaded back on a longest-prefix match,
+also across restarts (`-cdisk, --cache-disk PATH`, experimental, plus
+`LLAMA_PERSISTENT_KV_*` knobs). A compatibility fingerprint (state format,
+model, LoRA, RoPE and cache-type settings) gates reuse; files are CRC-checked,
+the directory is capped by `--cache-disk-max-size` with an LRU janitor and a
+bounded write queue that drops over-budget states. States are flushed on sleep
+and graceful exit. Exported as `llamacpp:prompt_cache_disk_*` metrics.
+
+## Router model duplication and session affinity
+
+The router can run several replicas of one model behind a single public model
+id (`--model-dupe-max`, counting against `--models-max`) with per-replica
+device and CPU ranges. A session header (default `x-conversation-id`, hashed
+server-side, raw value never logged) pins a session to its owning replica;
+ownership survives idle, sleep and socket drops and is released only by
+eviction, crash, `DELETE /v1/stream` or affinity-TTL expiry. Placement order:
+unassigned idle replica, then spawn, then evict least-recently-used (unowned
+preferred; `--model-dupe-min` replicas are protected). The router can sleep
+idle replicas itself and persists owned session state around eviction through
+a session-store hook. Exported as `llamacpp:router_*` metrics.

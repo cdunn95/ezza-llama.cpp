@@ -323,6 +323,13 @@ Call stack on waking up:
 
 Endpoints created with `create_response(true)` (`/health`, `/props`, `/models`, `/metrics`) skip `wait_until_no_sleep`, so they answer from the cached responses instead of waking the server.
 
+Router-forced replica sleep: the router commands a child to sleep with `CMD_ROUTER_TO_CHILD_SLEEP` (server-common.h) over stdin. The child handles it through `server_queue::request_sleep_now()`, which runs the same `handle_sleeping_state` path as its own idle timer, so the state save, the sleeping SSE event and the memory release all behave identically.
+
+Test seams for the persistent disk cache and router model duplication:
+- `tools/server/tests/unit/test_cache_disk.py` detects disk loads via the `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` log marker; `ServerProcess` accepts `cache_disk` / `cache_disk_max_size` / `extra_env` fields.
+- `tools/server/tests/unit/test_router_dupe.py` is the router-dupe acceptance suite, configured through the `LLAMA_ARG_MODEL_DUPE_*` envs; determinism comes from `LLAMA_SERVER_DEBUG_FAKE_TIMING=1`, already set by `ServerProcess.start()`.
+- Router placement and victim-selection unit coverage lives in `tests/test-server-component.cpp`.
+
 ### Notable Related PRs
 
 - Initial server implementation: https://github.com/ggml-org/llama.cpp/pull/1443
