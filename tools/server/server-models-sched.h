@@ -137,6 +137,9 @@ struct server_models_sched {
     // true if loading (name, rid) now exceeds models_max or the memory margin
     bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose = true);
 
+    // one structured log line per failed admission decision, no behavior change
+    void log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason);
+
     // wait for the measure of name, then evict idle LRU replicas until it fits; call without models.mutex
     void make_room(const std::string & name, int replica_id);
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
 
@@ -274,8 +275,75 @@ size_t server_models_sched::count_running() {
 // loading a model
 //
 
+static std::string admission_mib(int64_t bytes) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%" PRId64 "MiB", bytes / (1024 * 1024));
+    return std::string(buf);
+}
+
+// logging only: dump the accounting state behind a failed admission decision
+void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason) {
+    check_lock(lk);
+    auto it = models.mapping.find(name);
+    std::string device = "-";
+    if (it != models.mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()
+            && !it->second.replicas[replica_id].device.empty()) {
+        device = it->second.replicas[replica_id].device;
+    }
+    int n_loading = 0, n_sleeping = 0, n_stopping = 0;
+    for (const auto & m : models.mapping) {
+        for (const auto & rep : m.second.replicas) {
+            if (!rep.is_running()) {
+                continue;
+            }
+            if (rep.status == SERVER_MODEL_STATUS_LOADING) {
+                n_loading++;
+            } else if (rep.status == SERVER_MODEL_STATUS_SLEEPING) {
+                n_sleeping++;
+            }
+            if (models.stopping_models.count(server_replica_key(m.first, rep.id))) {
+                n_stopping++;
+            }
+        }
+    }
+    std::string mem;
+    const auto missing = deficit(name);
+    if (it != models.mapping.end() && it->second.memory.min) {
+        for (const auto & d : it->second.memory.min->devices) {
+            if (!d.is_device() || d.total == 0 || device_memory.find(d.name) == device_memory.end()) {
+                continue;
+            }
+            std::string held_list;
+            for (const auto & [key, devs] : held) {
+                auto h = devs.find(d.name);
+                if (h != devs.end()) {
+                    held_list += (held_list.empty() ? "" : ",") + key + "=" + admission_mib(h->second);
+                }
+            }
+            auto dmi = device_memory.find(d.name);
+            const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
+            mem += (mem.empty() ? "" : " ") + d.name
+                + ":total="        + admission_mib(dmi->second.total)
+                + ":external="     + admission_mib(dmi->second.external)
+                + ":held=["        + (held_list.empty() ? std::string("none") : held_list) + "]"
+                + ":available="    + admission_mib(available(d.name))
+                + ":estimate="     + admission_mib(d.self())
+                + ":margin="       + admission_mib(margin)
+                + ":deficit="      + admission_mib(missing.count(d.name) ? (int64_t) missing.at(d.name) : 0);
+        }
+    }
+    const auto victim = pick_victim(lk);
+    SRV_INF("admission_failed model=%s replica=%d target_device=%s reason=%s capacity_ok=%s models_max=%d running=%zu loading=%d sleeping=%d stopping=%d memory[%s] victim=%s resolves=%s\n",
+        name.c_str(), replica_id, device.c_str(), reason, has_capacity(lk) ? "yes" : "no",
+        models.base_params.models_max, count_running(), n_loading, n_sleeping, n_stopping,
+        mem.empty() ? "n/a" : mem.c_str(),
+        victim.empty() ? "none" : server_replica_key(victim.name, victim.replica_id).c_str(),
+        victim.empty() ? "none" : reason);
+}
+
 bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose) {
     if (!has_capacity(lk)) {
+        log_admission_failed(lk, name, replica_id, "capacity");
         return true;
     }
     if (!memory_enabled()) {
@@ -309,7 +377,11 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
                 name.c_str(), bytes / (1024 * 1024), dev.c_str());
         }
     }
-    return any_running;
+    if (!any_running) {
+        return false;
+    }
+    log_admission_failed(lk, name, replica_id, "memory");
+    return true;
 }
 
 void server_models_sched::make_room(const std::string & name, int replica_id) {
@@ -473,6 +545,26 @@ void server_models_sched::measure_next() {
             SRV_ERR("failed to spawn measure process for model name=%s\n", name.c_str());
             inst.memory.status = SERVER_MODEL_MEMORY_FAILED;
             continue;
+        }
+        {
+            // logging only: prove what device config the measure child receives
+            const auto arg_value = [&](const char * opt) -> std::string {
+                for (size_t i = 0; i + 1 < child_args.size(); i++) {
+                    if (child_args[i] == opt) {
+                        return child_args[i + 1];
+                    }
+                }
+                return "-";
+            };
+            std::string env_device = "-";
+            for (const auto & kv : child_env) {
+                if (kv.rfind("LLAMA_ARG_DEVICE=", 0) == 0) {
+                    env_device = kv.substr(17);
+                }
+            }
+            SRV_INF("spawn_config model=%s replica=measure role=measure args_device=%s split_mode=%s main_gpu=%s tensor_split=%s env_device=%s\n",
+                name.c_str(), arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
+                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), env_device.c_str());
         }
         SRV_INF("measuring memory for model name=%s\n", name.c_str());
         inst.memory.status = SERVER_MODEL_MEMORY_MEASURING;

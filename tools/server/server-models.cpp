@@ -1514,6 +1514,27 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             set_child_env(child_env, "LLAMA_ARG_SPEC_TYPE", spec_types.empty() ? "none" : spec_types);
         }
 
+        if (opts.role == SERVER_ROLE_INSTANCE) {
+            // logging only: prove what device config the inference child receives
+            const auto arg_value = [&](const char * opt) -> std::string {
+                for (size_t i = 0; i + 1 < child_args.size(); i++) {
+                    if (child_args[i] == opt) {
+                        return child_args[i + 1];
+                    }
+                }
+                return "-";
+            };
+            std::string env_device = "-";
+            for (const auto & kv : child_env) {
+                if (kv.rfind("LLAMA_ARG_DEVICE=", 0) == 0) {
+                    env_device = kv.substr(17);
+                }
+            }
+            SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s env_device=%s\n",
+                name.c_str(), replica_id, arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
+                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), env_device.c_str());
+        }
+
         SRV_INF("%s", "spawning server instance with args:\n");
         for (const auto & arg : child_args) {
             SRV_INF("  %s\n", arg.c_str());
