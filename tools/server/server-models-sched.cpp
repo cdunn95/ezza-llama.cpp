@@ -678,6 +678,27 @@ void server_models_sched::reserve(const std::string & name, int replica_id) {
     const auto & info = it->second.memory;
     // prefer real usage over the estimate
     const auto & mem = info.effective ? info.effective : info.min;
+    std::string device;
+    if (replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
+        device = it->second.replicas[replica_id].device;
+    }
+    if (!device.empty()) {
+        // a pinned replica occupies its designated device only: charge the projected
+        // total there, the measured rows live on the replica 0 device
+        if (!mem) {
+            SRV_WRN("model name=%s replica %d has no memory measurement, admission on device %s is unchecked\n",
+                    name.c_str(), replica_id, device.c_str());
+            return;
+        }
+        size_t total = 0;
+        for (const auto & d : mem->devices) {
+            if (d.is_device() && d.total > 0) {
+                total += d.self();
+            }
+        }
+        held[key][device] = total;
+        return;
+    }
     if (!mem) {
         return;
     }
@@ -719,14 +740,27 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
         device = it->second.replicas[replica_id].device;
     }
     const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
+    if (!device.empty()) {
+        // a pinned replica loads entirely on its designated device; the measure report
+        // was taken on the replica 0 device, so project the total footprint onto it
+        size_t estimate = 0;
+        for (const auto & d : it->second.memory.min->devices) {
+            if (d.is_device() && d.total > 0) {
+                estimate += d.self();
+            }
+        }
+        if (device_memory.count(device)) {
+            const int64_t avail = available(device) - margin;
+            if ((int64_t) estimate > avail) {
+                res[device] = (size_t) ((int64_t) estimate - std::max<int64_t>(0, avail));
+            }
+        }
+        return res;
+    }
+    // no designated device: evaluate every measured device row
     for (const auto & d : it->second.memory.min->devices) {
         // host memory is assumed unlimited, same as --fit
         if (!d.is_device() || d.total == 0) {
-            continue;
-        }
-        // a designated-device replica says nothing about the other devices;
-        // its own model's reservations on them stay counted where they live
-        if (!device.empty() && d.name != device) {
             continue;
         }
         if (device_memory.find(d.name) == device_memory.end()) {
