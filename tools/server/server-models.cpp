@@ -2580,7 +2580,10 @@ void server_models::release_session(const std::string & key) {
     }
 }
 
-int server_models::place_replica(const std::string & name, const std::string & key) {
+int server_models::place_replica(const std::string & name, const std::string & key, bool * out_reserved) {
+    if (out_reserved) {
+        *out_reserved = false;
+    }
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it == mapping.end()) {
@@ -2632,8 +2635,13 @@ int server_models::place_replica(const std::string & name, const std::string & k
     }
     if (swap_id >= 0) {
         auto & rep = inst.replicas[swap_id];
-        // reserve against competing requests until the caller binds the incoming session
+        // the reservation stays held past the return: a concurrent place_replica would
+        // otherwise claim the unowned replica through its rule 1, the caller releases it
+        // after the incoming session is bound
         rep.req_count++;
+        if (out_reserved) {
+            *out_reserved = true;
+        }
         const std::string outgoing = rep.owner_hash;
         if (session_store && !outgoing.empty()) {
             json state = json{};
@@ -2647,7 +2655,6 @@ int server_models::place_replica(const std::string & name, const std::string & k
         SRV_INF("ownership swap model=%s replica=%d from_owner=[%s] to_owner=[%s] device=[%s]\n",
                 name.c_str(), swap_id, outgoing.c_str(), key.c_str(), rep.device.c_str());
         monitor->slot_reset(name, swap_id);
-        rep.req_count--;
         return swap_id;
     }
 
@@ -3033,10 +3040,15 @@ void server_models_routes::init_routes() {
             }
 
             // new or orphaned session: place, bind, then load if needed
-            int rid = models.place_replica(name, key);
+            bool swap_reserved = false;
+            int rid = models.place_replica(name, key, &swap_reserved);
             uint64_t ticket = models.conv_models.remember(key, name, rid);
             if (rid >= 0) {
                 models.bind_owner(name, rid, key);
+                if (swap_reserved) {
+                    // the binding landed: the swap reservation did its job
+                    models.release_reserved(name, rid);
+                }
             }
             auto should_stop = ticket == 0 ? req.should_stop : nullptr;
             bool reserved = false;

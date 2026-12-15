@@ -2447,9 +2447,9 @@ int server_place_replica(const std::vector<replica_t> & replicas,
                          const std::vector<std::string> & occupied_devices,
                          int dupe_max, size_t n_loaded,
                          const std::vector<int> & excluded) {
-    // 1. unassigned idle replica, id order
+    // 1. unassigned idle replica, id order, skip the ones holding a reservation
     for (const auto & rep : replicas) {
-        if (rep.owner_hash.empty() && rep.is_ready_or_sleep()) {
+        if (rep.owner_hash.empty() && rep.req_count == 0 && rep.is_ready_or_sleep()) {
             return rep.id;
         }
     }

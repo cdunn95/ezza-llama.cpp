@@ -470,7 +470,9 @@ public:
 
     // placement decision for a new session, may evict an idle replica (persist hook first)
     // caller does not hold mutex; returns the replica id to place onto
-    int place_replica(const std::string & name, const std::string & key);
+    // out_reserved, when set, reports that the swap reservation on the returned replica
+    // must be released by the caller once the incoming session is bound
+    int place_replica(const std::string & name, const std::string & key, bool * out_reserved = nullptr);
 
     // one SRV_INF placement line, hashed key only
     void log_placement(const std::string & key, const std::string & name, int replica_id);
