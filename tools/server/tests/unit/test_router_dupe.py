@@ -3,9 +3,8 @@
 """
 Router model-duplication + session-affinity acceptance tests.
 
-Written against the spec in /tmp/opencode/recon/router-dupe-spec.md (scenarios S2-S26).
-These tests FAIL until the C++ router-dupe work lands; they are the acceptance gate for
-the LLAMA_ARG_MODEL_DUPE_* config surface and the placement/eviction/ownership behaviors.
+Acceptance gate for the LLAMA_ARG_MODEL_DUPE_* config surface and the
+placement/eviction/ownership behaviors (spec scenarios S2-S26).
 
 Config is injected via the LLAMA_ARG_MODEL_DUPE_* env vars (registered by the arg.cpp
 handoff block), so no utils.py change is needed. Once the ServerProcess dupe fields land,

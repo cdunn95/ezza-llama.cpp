@@ -284,6 +284,10 @@ static std::string admission_mib(int64_t bytes) {
 // logging only: dump the accounting state behind a failed admission decision
 void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason) {
     check_lock(lk);
+    // the queue calls this every tick: build nothing unless debug logging is on
+    if (LOG_LEVEL_DEBUG > common_log_get_verbosity_thold()) {
+        return;
+    }
     auto it = models.mapping.find(name);
     std::string device = "-";
     if (it != models.mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()
