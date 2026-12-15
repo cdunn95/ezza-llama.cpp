@@ -274,6 +274,7 @@ For the direction from child to router:
 
 For the direction from router to child:
 - When server sends `cmd_router_to_child:exit`, the child should exit gracefully --> if after `DEFAULT_STOP_TIMEOUT` and the child is still running, force-kill it
+- `cmd_router_to_child:sleep` and `cmd_router_to_child:slot-reset` are the router-forced commands, see the sleep and ownership swap notes below
 
 ### Model management API (router mode)
 
@@ -325,9 +326,13 @@ Endpoints created with `create_response(true)` (`/health`, `/props`, `/models`, 
 
 Router-forced replica sleep: the router commands a child to sleep with `CMD_ROUTER_TO_CHILD_SLEEP` (server-common.h) over stdin. The child handles it through `server_queue::request_sleep_now()`, which runs the same `handle_sleeping_state` path as its own idle timer, so the state save, the sleeping SSE event and the memory release all behave identically.
 
+Router-forced ownership swap: when nothing placeable is free, `server_models::place_replica` hands an idle loaded replica to the incoming session through `CMD_ROUTER_TO_CHILD_SLOT_RESET` instead of evicting it. The router persists the outgoing session's record, clears the owner binding and commands the child; the child handles it via `server_queue::request_slot_reset()` on the `start_loop()` thread, publishing the idle slots' prompt state and clearing them (only with a unified KV cache). The process and the weights stay; a physical eviction still kills the child and re-spawns on demand.
+
+The session store (`server_session_store_record` in server-session-state.h) keeps persist metadata only, keyed by `model#owner_hash`, capped at 256 records; the reusable state stays in the child's prompt cache tiers, so `restore()` only reports that a record exists. A rejoining session on a slept replica surfaces it (`session restore record` log line, `router_session_restore_total`).
+
 Test seams for the persistent disk cache and router model duplication:
 - `tools/server/tests/unit/test_cache_disk.py` detects disk loads via the `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` log marker; `ServerProcess` accepts `cache_disk` / `cache_disk_max_size` / `extra_env` fields.
-- `tools/server/tests/unit/test_router_dupe.py` is the router-dupe acceptance suite, configured through the `LLAMA_ARG_MODEL_DUPE_*` envs; determinism comes from `LLAMA_SERVER_DEBUG_FAKE_TIMING=1`, already set by `ServerProcess.start()`.
+- `tools/server/tests/unit/test_router_dupe.py` is the router-dupe acceptance suite, configured through the `LLAMA_ARG_MODEL_DUPE_*` envs and the per-model dupe preset keys; it covers the ownership swap and the restore record; determinism comes from `LLAMA_SERVER_DEBUG_FAKE_TIMING=1`, already set by `ServerProcess.start()`.
 - Router placement and victim-selection unit coverage lives in `tests/test-server-component.cpp`.
 
 ### Notable Related PRs
