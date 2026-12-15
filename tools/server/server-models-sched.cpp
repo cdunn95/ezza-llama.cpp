@@ -733,6 +733,25 @@ int64_t server_models_sched::available(const std::string & dev) const {
     return dm->second.total - dm->second.external - n_held;
 }
 
+// a pinned device without a measured row is still checkable: the router probes the driver
+// directly, the memory of a running replica is already excluded from the reported free
+int64_t server_models_sched::probe_available(const std::string & dev) const {
+    auto * gdev = ggml_backend_dev_by_name(dev.c_str());
+    if (gdev == nullptr) {
+        return -1;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(gdev, &free, &total);
+    if (total == 0) {
+        return -1;
+    }
+    if (!probe_logged) {
+        probe_logged = true;
+        SRV_INF("%s", "probing the device memory from the router for a pinned device that never reported\n");
+    }
+    return (int64_t) free;
+}
+
 std::map<std::string, size_t> server_models_sched::deficit(const std::string & name, int replica_id) const {
     std::map<std::string, size_t> res;
     auto it = models.mapping.find(name);
@@ -762,8 +781,15 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
             SRV_WRN("model name=%s: the footprint on device %s is projected from the replica 0 measurement, not measured there\n",
                     name.c_str(), device.c_str());
         }
-        // available() is INT64_MAX for a device that never reported: nothing to check against
-        const int64_t avail = available(device) - margin;
+        // a device that never reported has no row: probe it, an unresolvable device stays unchecked
+        int64_t avail_total = available(device);
+        if (device_memory.find(device) == device_memory.end()) {
+            avail_total = probe_available(device);
+            if (avail_total < 0) {
+                avail_total = INT64_MAX;
+            }
+        }
+        const int64_t avail = avail_total - margin;
         if ((int64_t) estimate > avail) {
             res[device] = (size_t) ((int64_t) estimate - std::max<int64_t>(0, avail));
         }

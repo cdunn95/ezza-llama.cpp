@@ -145,7 +145,8 @@ struct server_models_sched {
     void make_room(const std::string & name, int replica_id);
 
     //
-    // memory accounting (--models-memory-margin), the router never touches a GPU
+    // memory accounting (--models-memory-margin), the router resolves the dupe device names and
+    // queries the memory of a pinned device that never reported
     // track what each instance holds, child reports only calibrate the rest: works for per-process (Metal) and system-wide (CUDA) free memory
     //
 
@@ -197,6 +198,7 @@ struct server_models_sched {
     std::map<std::string, device_memory_t> device_memory; // by device name, empty until the first child reports
     std::map<std::string, std::map<std::string, size_t>> held; // replica key -> device -> bytes counted for its replica
     mutable std::set<std::string> projected_warned; // model#device pairs already warned about a projected estimate
+    mutable bool probe_logged = false; // the first router-side device memory probe is logged once
 
     entry_t * find(const std::string & model_id, int replica_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
@@ -210,6 +212,8 @@ struct server_models_sched {
     void reserve(const std::string & name, int replica_id); // count the replica's memory (effective, else min)
     void release(const std::string & name, int replica_id);
     int64_t available(const std::string & dev) const; // total - external - what the instances hold
+    // free memory of a device that never reported, probed from the router, -1 when unknown
+    int64_t probe_available(const std::string & dev) const;
     // bytes missing per device to load the replica at its min, empty if it fits;
     // a replica with a designated device is checked against that device only
     std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;
