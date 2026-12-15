@@ -79,14 +79,15 @@ struct server_model_meta {
     std::string name;
     std::set<std::string> aliases; // additional names that resolve to this model
     std::set<std::string> tags;    // informational tags, not used for routing
-    std::vector<std::string> args; // args rendered at port 0, for /v1/models display and measure children
+    std::vector<std::string> args; // args rendered at port 0, for /v1/models display
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
-    // render the child args for one replica at `port` into `out`, without mutating the preset
-    void update_args(common_preset_context & ctx_presets, const std::string & bin_path, int port, std::vector<std::string> & out) const;
+    // render the child args for one replica at `port` into `out`, without mutating the preset;
+    // a non-empty `device` replaces the inherited device selection for that replica
+    void update_args(common_preset_context & ctx_presets, const std::string & bin_path, int port, std::vector<std::string> & out, const std::string & device = "") const;
     void update_caps(const common_params & base);
 };
 

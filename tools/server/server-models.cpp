@@ -370,7 +370,7 @@ static std::vector<std::string> get_environment() {
     return env;
 }
 
-void server_model_meta::update_args(common_preset_context & ctx_preset, const std::string & bin_path, int port, std::vector<std::string> & out) const {
+void server_model_meta::update_args(common_preset_context & ctx_preset, const std::string & bin_path, int port, std::vector<std::string> & out, const std::string & device) const {
     // render into a copy, the declared preset stays untouched
     common_preset rendered = preset;
     unset_reserved_args(rendered, false);
@@ -379,6 +379,16 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
     rendered.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
     // the child output goes through the router to its terminal, so it follows the router colors
     rendered.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
+    if (!device.empty()) {
+        // the replica runs on one designated device: the arg must win over the inherited
+        // selection, and the multi-device placement args would force splitting on it
+        rendered.set_option(ctx_preset, "LLAMA_ARG_DEVICE", device);
+        std::string val;
+        if (rendered.get_option("LLAMA_ARG_TENSOR_SPLIT", val) && val.find(',') != std::string::npos) {
+            rendered.unset_option("LLAMA_ARG_TENSOR_SPLIT");
+        }
+        rendered.unset_option("LLAMA_ARG_MAIN_GPU");
+    }
     // TODO: maybe validate preset before rendering ?
     // render args
     out = rendered.to_args(bin_path);
@@ -477,13 +487,8 @@ server_models::server_models(
         SRV_WRN("using original argv[0] as fallback: %s\n", argv[0]);
     }
 
-    unfinished_downloads.load();
-    load_models();
-    debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
-
-    conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
-            ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
-
+    // the dupe settings must be effective before any model is registered: add_model sizes
+    // the replicas from them, and startup models are registered by load_models() below
     if (base_params.model_dupe_max > 1 || !base_params.model_dupe_device.empty()) {
         if (base_params.model_dupe_min > base_params.model_dupe_max) {
             throw std::runtime_error(string_format(
@@ -507,6 +512,23 @@ server_models::server_models(
             SRV_INF("%s", "model-dupe-max > 1 without --model-dupe-device: replicas share the router device selection, per-replica devices are recommended\n");
         }
     }
+
+    // the per-replica cpu-range env loses to an inherited --cpu-range in the child args,
+    // refuse the ambiguity instead of silently picking one
+    std::string dupe_val;
+    if (!base_params.model_dupe_cpu_range.empty() && base_preset.get_option("LLAMA_ARG_CPU_RANGE", dupe_val)) {
+        throw std::runtime_error("model-dupe-cpu-range conflicts with the router --cpu-range, unset one");
+    }
+    if (!base_params.model_dupe_cpu_range_batch.empty() && base_preset.get_option("LLAMA_ARG_CPU_RANGE_BATCH", dupe_val)) {
+        throw std::runtime_error("model-dupe-cpu-range-batch conflicts with the router --cpu-range-batch, unset one");
+    }
+
+    unfinished_downloads.load();
+    load_models();
+    debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+
+    conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
+            ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
 
     if (base_params.model_dupe_sleep_idle_seconds > 0) {
         dupe_sleep_thread = std::thread([this]() { dupe_sleep_loop(); });
@@ -573,7 +595,7 @@ void server_models::add_model(server_model_meta && meta) {
         }
     }
 
-    meta.update_args(ctx_preset, bin_path, 0, meta.args); // render for display and measure children
+    meta.update_args(ctx_preset, bin_path, 0, meta.args); // render for display
     meta.update_caps(base_params);
     std::string name = meta.name;
     instance_t inst;
@@ -1471,7 +1493,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     {
         SRV_INF("spawning server instance with name=%s on port %d for replica %d\n", meta.name.c_str(), rep.port, replica_id);
 
-        meta.update_args(ctx_preset, bin_path, rep.port, rep.args); // render args
+        // the designated device goes into the child args: an env would lose to an inherited CLI --device
+        meta.update_args(ctx_preset, bin_path, rep.port, rep.args,
+                opts.role == SERVER_ROLE_INSTANCE ? rep.device : std::string()); // render args
 
         std::vector<std::string> child_args = rep.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
@@ -1480,9 +1504,6 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         if (opts.role == SERVER_ROLE_INSTANCE) {
             // per-replica overrides reach this child only; the child's own arg parse
             // sees them as defaults, an explicit preset value wins
-            if (!rep.device.empty()) {
-                set_child_env(child_env, "LLAMA_ARG_DEVICE", rep.device);
-            }
             if (!base_params.model_dupe_cpu_range.empty()) {
                 set_child_env(child_env, "LLAMA_ARG_CPU_RANGE", base_params.model_dupe_cpu_range);
             }
@@ -1524,15 +1545,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                 }
                 return "-";
             };
-            std::string env_device = "-";
-            for (const auto & kv : child_env) {
-                if (kv.rfind("LLAMA_ARG_DEVICE=", 0) == 0) {
-                    env_device = kv.substr(17);
-                }
-            }
-            SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s env_device=%s\n",
+            SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s\n",
                 name.c_str(), replica_id, arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
-                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), env_device.c_str());
+                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str());
         }
 
         SRV_INF("%s", "spawning server instance with args:\n");

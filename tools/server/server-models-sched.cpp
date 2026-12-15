@@ -531,10 +531,11 @@ void server_models_sched::measure_next() {
             continue; // removed or measured meanwhile
         }
         auto & inst = it->second;
-        auto & meta = inst.meta;
 
-        // same args as the instance, --offline: never download
-        std::vector<std::string> child_args = meta.args;
+        // same effective args as the replica 0 inference child, --offline: never download
+        std::vector<std::string> child_args;
+        inst.meta.update_args(models.ctx_preset, models.bin_path, 0, child_args,
+                inst.replicas.empty() ? std::string() : inst.replicas[0].device);
         child_args.push_back("--offline");
         std::vector<std::string> child_env = models.base_env;
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
@@ -556,15 +557,9 @@ void server_models_sched::measure_next() {
                 }
                 return "-";
             };
-            std::string env_device = "-";
-            for (const auto & kv : child_env) {
-                if (kv.rfind("LLAMA_ARG_DEVICE=", 0) == 0) {
-                    env_device = kv.substr(17);
-                }
-            }
-            SRV_INF("spawn_config model=%s replica=measure role=measure args_device=%s split_mode=%s main_gpu=%s tensor_split=%s env_device=%s\n",
+            SRV_INF("spawn_config model=%s replica=measure role=measure args_device=%s split_mode=%s main_gpu=%s tensor_split=%s\n",
                 name.c_str(), arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
-                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), env_device.c_str());
+                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str());
         }
         SRV_INF("measuring memory for model name=%s\n", name.c_str());
         inst.memory.status = SERVER_MODEL_MEMORY_MEASURING;
