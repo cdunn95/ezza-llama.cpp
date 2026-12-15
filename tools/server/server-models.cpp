@@ -1150,6 +1150,8 @@ void server_models::load_models() {
         lk.unlock();
     } else {
         // RELOAD: diff the new preset list against the current mapping and reconcile
+        // note: a reloaded model keeps its per-model dupe fields (max, device list),
+        // they are resolved only at startup; a restart is required to change them
         is_reloading = true;
 
         // find running models whose source was removed or whose preset changed

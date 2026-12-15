@@ -19,8 +19,14 @@ struct server_session_store {
 
 // records the persist metadata of the ownership handoffs; the reusable state itself stays
 // in the child's prompt cache tiers (RAM/disk), so restore() only says a record exists,
-// it never picks a tier or forces anything
+// it never picks a tier or forces anything. The records are write-only from the child's
+// perspective: they surface through the metrics and log lines only, never as cache data
 struct server_session_store_record : server_session_store {
+    struct record_t {
+        int64_t ts_ms = 0;
+        json    state;
+    };
+
     void persist(const std::string & model, int replica_id,
                  const std::string & owner_hash, const json & state) override {
         GGML_UNUSED(replica_id);
@@ -28,10 +34,17 @@ struct server_session_store_record : server_session_store {
             return;
         }
         std::lock_guard<std::mutex> lk(mutex);
-        if (records.size() >= limit) {
-            records.erase(records.begin());
+        // evict the oldest record when over the cap
+        while (records.size() >= limit) {
+            auto oldest = records.begin();
+            for (auto it = records.begin(); it != records.end(); ++it) {
+                if (it->second.ts_ms < oldest->second.ts_ms) {
+                    oldest = it;
+                }
+            }
+            records.erase(oldest);
         }
-        records[model + "#" + owner_hash] = state;
+        records[model + "#" + owner_hash] = record_t { ggml_time_ms(), state };
     }
 
     bool restore(const std::string & model, int replica_id,
@@ -42,11 +55,11 @@ struct server_session_store_record : server_session_store {
         if (it == records.end()) {
             return false;
         }
-        state = it->second;
+        state = it->second.state;
         return true;
     }
 
     std::mutex mutex;
-    std::map<std::string, json> records; // "model#owner_hash" -> latest persist metadata
+    std::map<std::string, record_t> records; // "model#owner_hash" -> latest persist metadata
     size_t limit = 256;
 };

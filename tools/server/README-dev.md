@@ -334,6 +334,7 @@ Test seams for the persistent disk cache and router model duplication:
 - `tools/server/tests/unit/test_cache_disk.py` detects disk loads via the `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` log marker; `ServerProcess` accepts `cache_disk` / `cache_disk_max_size` / `extra_env` fields.
 - `tools/server/tests/unit/test_router_dupe.py` is the router-dupe acceptance suite, configured through the `LLAMA_ARG_MODEL_DUPE_*` envs and the per-model dupe preset keys; it covers the ownership swap and the restore record; determinism comes from `LLAMA_SERVER_DEBUG_FAKE_TIMING=1`, already set by `ServerProcess.start()`.
 - Router placement and victim-selection unit coverage lives in `tests/test-server-component.cpp`.
+- Config reload does not re-resolve the per-model dupe fields (`--model-dupe-max`, `--model-dupe-device`): a reloaded model keeps the values from startup, a server restart is required to change them.
 
 ### Notable Related PRs
 
