@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Router model-duplication + session-affinity acceptance tests.
+
+Written against the spec in /tmp/opencode/recon/router-dupe-spec.md (scenarios S2-S26).
+These tests FAIL until the C++ router-dupe work lands; they are the acceptance gate for
+the LLAMA_ARG_MODEL_DUPE_* config surface and the placement/eviction/ownership behaviors.
+
+Config is injected via the LLAMA_ARG_MODEL_DUPE_* env vars (registered by the arg.cpp
+handoff block), so no utils.py change is needed. Once the ServerProcess dupe fields land,
+the _router() helper can switch to server.model_dupe_* attributes; env and CLI are
+equivalent through the same common_arg wiring.
+
+Determinism: LLAMA_SERVER_DEBUG_FAKE_TIMING=1 is set in ServerProcess.start() (2 s fake
+model load, 2 s request hold while req_count is held). All scenarios below are CPU-only
+except the per-replica device assignment case, which is gated on 4 visible ROCm devices.
+"""
+
+import glob
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+
+import pytest
+import requests
+
+from utils import *
+
+MODEL_A = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+MODEL_B = "ggml-org-dev/test-model-stories260K:F32"
+
+HEADER = "X-Conversation-Id"
+
+DUPE_ENV = {
+    "max":               "LLAMA_ARG_MODEL_DUPE_MAX",
+    "device":            "LLAMA_ARG_MODEL_DUPE_DEVICE",
+    "min":               "LLAMA_ARG_MODEL_DUPE_MIN",
+    "affinity":          "LLAMA_ARG_MODEL_DUPE_AFFINITY",
+    "eviction":          "LLAMA_ARG_MODEL_DUPE_EVICTION",
+    "queue_timeout":     "LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT",
+    "session_header":    "LLAMA_ARG_MODEL_DUPE_SESSION_HEADER",
+    "affinity_ttl":      "LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL",
+    "sleep_idle_seconds": "LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS",
+    "cpu_range":         "LLAMA_ARG_MODEL_DUPE_CPU_RANGE",
+    "cpu_range_batch":   "LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH",
+}
+
+
+def _router(monkeypatch, tmp_path, models_max=4, **dupe):
+    server = ServerPreset.router()
+    server.models_max = models_max
+    server.server_metrics = True
+    server.log_path = str(tmp_path / "router.log")
+    for key, value in dupe.items():
+        monkeypatch.setenv(DUPE_ENV[key], str(value))
+    return server
+
+
+def _chat(server, model=MODEL_A, conv=None, max_tokens=4):
+    headers = {HEADER: conv} if conv is not None else None
+    return server.make_request("POST", "/v1/chat/completions", data={
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": max_tokens,
+    }, headers=headers, timeout=120)
+
+
+def _tokenize(server, model=MODEL_A, conv=None, timeout=DEFAULT_REQUEST_TIMEOUT):
+    # FAKE_TIMING holds req_count for ~2 s, this is the "busy replica" primitive
+    headers = {HEADER: conv} if conv is not None else None
+    return server.make_request("POST", "/tokenize", data={
+        "model": model, "content": "hello world",
+    }, headers=headers, timeout=timeout)
+
+
+class _Bg:
+    """runs one request in a thread, keeps its result, error and finish time (test_router.py pattern)"""
+
+    def __init__(self, fn):
+        self.result = None
+        self.error: Exception | None = None
+        self.done_at: float = 0.0
+        self._thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
+
+    def _run(self, fn):
+        try:
+            self.result = fn()
+        except Exception as e:
+            self.error = e
+        self.done_at = time.time()
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def join(self, timeout: int = 90):
+        self._thread.join(timeout)
+        assert not self._thread.is_alive(), "background request did not finish in time"
+        return self
+
+    def assert_ok(self, what: str):
+        assert self.error is None, f"{what} raised {self.error!r}"
+        assert self.result is not None and self.result.status_code == 200, \
+            f"{what} failed: {self.result.status_code if self.result else None}"
+
+
+def _metrics(server) -> str:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    assert isinstance(res.body, str)
+    return res.body
+
+
+def _metric_sum(text: str, name: str) -> float:
+    # sums all labeled and unlabeled series of one metric, ignores help/type comments
+    prefix = f"llamacpp:{name}"
+    total = 0.0
+    found = False
+    for ln in text.splitlines():
+        if ln.startswith(prefix):
+            found = True
+            total += float(ln.rsplit(" ", 1)[1])
+    assert found, f"{name} not present in metrics"
+    return total
+
+
+def _metric_series(text: str, name: str) -> list[str]:
+    prefix = f"llamacpp:{name}"
+    return [ln for ln in text.splitlines() if ln.startswith(prefix)]
+
+
+def _status(server, model_id: str) -> str:
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    for item in res.body.get("data", []):
+        if item.get("id") == model_id:
+            return item["status"]["value"]
+    raise AssertionError(f"model {model_id} not in /models")
+
+
+def _wait_until(fn, timeout: float = 30.0, interval: float = 0.2):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        val = fn()
+        if val:
+            return val
+        time.sleep(interval)
+    return fn()
+
+
+def _log(server) -> str:
+    with open(server.log_path) as f:
+        return f.read()
+
+
+def _child_pids(parent_pid: int) -> list[int]:
+    # direct children of the router process, via /proc (linux only)
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                data = f.read()
+            ppid = int(data[data.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid == parent_pid:
+            pids.append(int(entry))
+    return pids
+
+
+def _rocm_device_count() -> int:
+    n = 0
+    for path in glob.glob("/sys/class/drm/card*/device/vendor"):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "0x1002":
+                    n += 1
+        except OSError:
+            pass
+    return n
+
+
+requires_4_rocm = pytest.mark.skipif(
+    _rocm_device_count() < 4,
+    reason="per-replica device assignment needs 4 ROCm devices",
+)
+
+
+# S13/S12/S5: four sessions with distinct headers land on four distinct replicas,
+# second round is all affinity hits, no replica ids leak into the public surface
+
+def test_four_sessions_land_on_four_replicas(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4, max=4)
+    server.start()
+
+    convs = [f"conv-{i}" for i in range(4)]
+    for conv in convs:
+        assert _chat(server, conv=conv).status_code == 200
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 4
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 4
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 0
+
+    for conv in convs:
+        assert _chat(server, conv=conv).status_code == 200
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 4
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 4
+
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    assert "#" not in json.dumps(res.body), "internal replica key leaked into /models"
+
+
+# S12/S20: ownership survives idle turns and a router-forced sleep; the wake hits the owner
+
+def test_ownership_persists_across_turns_and_forced_sleep(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2, sleep_idle_seconds=1)
+    server.start()
+
+    assert _chat(server, conv="turns").status_code == 200
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 1
+
+    slept = _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_sleep_forced_total") >= 1)
+    assert slept, "router did not force the idle replica to sleep"
+
+    assert _chat(server, conv="turns").status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 1
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S7/S14 + persist-before-evict hook: the fifth session evicts the LRU idle owner.
+# The default session store is a no-op, so the hook is asserted through the eviction
+# metric and log marker; ordering (persist before request_stop) is enforced in C++
+# per spec 3.2 step 3 and re-asserted by the cache team's store tests.
+
+def test_fifth_session_evicts_lru_idle_owner(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4, max=4)
+    server.start()
+
+    for i in range(4):
+        assert _chat(server, conv=f"c{i}").status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 4
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0
+
+    assert _chat(server, conv="c4").status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 5
+    assert _log(server).count("evicting replica") == 1
+
+    # the evicted session re-places on its next turn instead of failing
+    assert _chat(server, conv="c0").status_code == 200
+    assert _metric_sum(_metrics(server), "router_replica_evicted_total") == 2
+
+
+# S15/S26 queueing: with every replica busy a new session queues and nothing busy is evicted
+
+def test_queue_when_all_active(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    b0 = _Bg(lambda: _tokenize(server, conv="a")).start()
+    time.sleep(0.5)
+    b1 = _Bg(lambda: _tokenize(server, conv="b")).start()
+    time.sleep(0.5)
+
+    queued = _Bg(lambda: _tokenize(server, conv="c")).start()
+    time.sleep(0.5)
+    assert queued.done_at == 0.0, "queued request did not wait for a free slot"
+
+    b0.join()
+    b1.join()
+    queued.join()
+    b0.assert_ok("session a")
+    b1.assert_ok("session b")
+    queued.assert_ok("queued session c")
+
+    metrics = _metrics(server)
+    # c reused a freed slot: no busy replica was evicted, no extra replica was spawned
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 2
+
+
+# S15: the same session firing concurrently queues locally on its owner, no rebalance
+
+def test_same_session_concurrent_requests_keep_ownership(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    first = _Bg(lambda: _tokenize(server, conv="same")).start()
+    assert _wait_until(lambda: _status(server, MODEL_A) == "loaded"), "owner replica never loaded"
+
+    second = _Bg(lambda: _tokenize(server, conv="same")).start()
+    time.sleep(0.5)
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 1, \
+        "second same-session request rebalanced to a new replica"
+
+    first.join()
+    second.join()
+    first.assert_ok("first same-session request")
+    second.assert_ok("second same-session request")
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 1
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S16: a socket drop without DELETE keeps ownership
+
+def test_socket_drop_keeps_ownership(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    conv = "drop-me"
+    resp = requests.post(server.make_url("/v1/chat/completions"),
+        headers={HEADER: conv}, stream=True, timeout=120,
+        json={"model": MODEL_A, "messages": [{"role": "user", "content": "hi"}],
+              "max_tokens": 64, "stream": True})
+    assert resp.status_code == 200
+    got = 0
+    for line in resp.iter_lines():
+        if line:
+            got += 1
+            if got >= 2:
+                break
+    resp.close()  # socket drop, no DELETE
+    time.sleep(1.0)
+
+    assert _chat(server, conv=conv).status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S17: DELETE /v1/stream releases ownership; the next turn re-places on the freed replica
+
+def test_delete_releases_ownership(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    conv = "released"
+    assert _chat(server, conv=conv).status_code == 200
+    res = server.make_request("DELETE", f"/v1/stream?conv_id={conv}")
+    assert res.status_code == 204
+
+    assert _chat(server, conv=conv).status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 2
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 0
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# Cancel-while-queued keeps ownership (spec 4.3: a socket drop with no DELETE leaves the
+# tracker entry intact; the queued request is still forwarded once a slot frees, so the
+# child does hold the session). Cancel-during-stream keeps it too, same reasoning.
+
+def test_cancel_while_queued_keeps_ownership(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.start()
+
+    busy = _Bg(lambda: _tokenize(server, conv="owner")).start()
+    time.sleep(0.5)
+
+    with pytest.raises(requests.exceptions.RequestException):
+        _tokenize(server, conv="queued", timeout=1)  # client gives up while queued
+
+    busy.join()
+    busy.assert_ok("busy request")
+
+    assert _chat(server, conv="queued").status_code == 200
+    metrics = _metrics(server)
+    # misses: the busy "owner" request and the queued request; the final chat is a hit
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 1
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 2
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S10/S19: a child crash invalidates only its own ownership; the entry survives and the
+# dead session re-places on the next request (restore path with the default no-op store)
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc child scan")
+def test_child_crash_invalidates_ownership_and_replaces(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    assert _chat(server, conv="crash-a").status_code == 200
+    assert _chat(server, conv="crash-b").status_code == 200
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 2
+
+    pids = _child_pids(server.process.pid)
+    assert len(pids) == 2, f"expected 2 child processes, got {pids}"
+    os.kill(pids[0], signal.SIGKILL)
+
+    # the dead replica's session re-places on its next turn; poll with traffic until it does
+    re_placed = _wait_until(lambda: (
+        _chat(server, conv="crash-a").status_code == 200 and
+        _chat(server, conv="crash-b").status_code == 200 and
+        _metric_sum(_metrics(server), "router_session_affinity_misses_total") >= 3),
+        timeout=60)
+    assert re_placed, "crashed session did not re-place"
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") >= 3
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 3
+
+    # the public model entry survived the crash
+    assert _status(server, MODEL_A) == "loaded"
+
+
+# S2: replicas count as N against --models-max; a second model queues while both are busy
+
+def test_models_max_counts_replicas(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    b0 = _Bg(lambda: _tokenize(server, conv="a")).start()
+    time.sleep(0.5)
+    b1 = _Bg(lambda: _tokenize(server, conv="b")).start()
+    time.sleep(0.5)
+
+    other = _Bg(lambda: _tokenize(server, model=MODEL_B)).start()
+    time.sleep(0.5)
+    assert other.done_at == 0.0, "second model did not queue behind two loaded replicas"
+
+    b0.join()
+    b1.join()
+    other.join()
+    b0.assert_ok("replica a")
+    b1.assert_ok("replica b")
+    other.assert_ok("model b")
+
+    # the queued model got its slot by giving up one idle replica
+    assert _metric_sum(_metrics(server), "router_replica_evicted_total") == 1
+    assert _status(server, MODEL_B) == "loaded"
+
+
+# S4: malformed --model-dupe-device lists are rejected at startup
+
+@pytest.mark.parametrize("devices", ["ROCm0,ROCm0", "NoSuchDevice0"])
+def test_startup_rejects_bad_device_lists(monkeypatch, tmp_path, devices):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    monkeypatch.setenv(DUPE_ENV["device"], devices)
+    with pytest.raises(RuntimeError):  # server exits before /health comes up
+        server.start(timeout_seconds=30)
+
+
+# S22: a long untrusted header value is hashed and length-limited; the raw never hits the log
+
+def test_long_header_is_hashed_and_not_logged(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    # 4096: above the 256-byte key truncation, below the 8192-byte per-line header
+    # limit of the HTTP layer (CPPHTTPLIB_HEADER_MAX_LENGTH), which rejects longer ones
+    raw = "x" * 4096
+    assert _chat(server, conv=raw).status_code == 200
+    assert raw[:64] not in _log(server), "raw session header leaked into the router log"
+
+    # the key is stable: the same header again is an affinity hit
+    assert _chat(server, conv=raw).status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_hits_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S26: a queued request fails with 503 after --model-dupe-queue-timeout instead of hanging
+
+def test_queue_timeout_returns_503(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1, queue_timeout=2)
+    server.start()
+
+    busy = _Bg(lambda: _tokenize(server, conv="owner")).start()
+    time.sleep(0.5)
+
+    res = _tokenize(server, timeout=30)
+    assert res.status_code == 503
+
+    busy.join()
+    busy.assert_ok("busy request")
+
+
+# S23: an expired affinity entry re-places the session on its next turn
+
+def test_affinity_ttl_replaces_stale_binding(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2, affinity_ttl=1)
+    server.start()
+
+    assert _chat(server, conv="ttl").status_code == 200
+    time.sleep(2.5)
+    assert _chat(server, conv="ttl").status_code == 200
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_session_affinity_misses_total") == 2
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1
+
+
+# S24/S25: router metrics surface and the placement log line format
+
+def test_metrics_and_placement_log_format(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server.start()
+
+    assert _chat(server, conv="fmt").status_code == 200
+
+    log = _log(server)
+    m = re.search(
+        r"Session \[([0-9a-f]{16})\] -> Model \[[^\]]*\] -> Replica \[\d+\] "
+        r"-> Device \[[^\]]*\] at \[\d+\]",
+        log)
+    assert m, "placement log line not found in router log"
+
+    metrics = _metrics(server)
+    for name in (
+        "router_session_affinity_hits_total",
+        "router_session_affinity_misses_total",
+        "router_replica_spawned_total",
+        "router_replica_evicted_total",
+        "router_replica_sleep_forced_total",
+        "router_replica_req_count",
+        "router_replica_last_used_ms",
+        "router_replica_state",
+    ):
+        assert f"llamacpp:{name}" in metrics, f"{name} missing from /metrics"
+
+
+# S3 (multi-GPU): each replica lands on its own device from --model-dupe-device
+
+@requires_4_rocm
+def test_per_replica_device_assignment(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4, max=4,
+                     device="ROCm0,ROCm1,ROCm2,ROCm3")
+    server.start()
+
+    for i in range(4):
+        assert _chat(server, conv=f"dev-{i}").status_code == 200
+
+    series = _metric_series(_metrics(server), "router_replica_state")
+    devices = set()
+    for ln in series:
+        m = re.search(r'device="([^"]*)"', ln)
+        assert m and m.group(1), "replica state series without a device label"
+        devices.add(m.group(1))
+    assert len(devices) == 4, f"expected 4 distinct devices, got {devices}"

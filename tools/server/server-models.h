@@ -7,6 +7,7 @@
 #include "server-http.h"
 #include "server-models-sched.h"
 #include "server-queue.h"
+#include "server-session-state.h"
 
 #include <atomic>
 #include <deque>
@@ -71,26 +72,53 @@ static std::string server_model_source_to_string(server_model_source source) {
     }
 }
 
+// declared metadata of one public model name; per-replica runtime state lives in replica_t
 struct server_model_meta {
     server_model_source source = SERVER_MODEL_SOURCE_CACHE;
     common_preset preset;
     std::string name;
     std::set<std::string> aliases; // additional names that resolve to this model
     std::set<std::string> tags;    // informational tags, not used for routing
-    int port = 0;
-    server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
-    int64_t last_used = 0; // for LRU unloading
-    std::vector<std::string> args; // args passed to the model instance, will be populated by render_args()
-    json loaded_info; // info to be reflected via /v1/models endpoint ; if in DOWNLOADING state, it should contain download progress info
-    json progress; // reflect load or download progress info, if any
-    int exit_code = 0; // exit code of the model instance process (only valid if status == FAILED)
+    std::vector<std::string> args; // args rendered at port 0, for /v1/models display and measure children
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
-    // only populated with --models-memory-margin, see server_models_sched
-    server_model_memory_info memory = {};
+    // render the child args for one replica at `port` into `out`, without mutating the preset
+    void update_args(common_preset_context & ctx_presets, const std::string & bin_path, int port, std::vector<std::string> & out) const;
+    void update_caps(const common_params & base);
+};
+
+// internal replica key, "name#id": sched/queue/log labels only, never a public model name
+std::string server_replica_key(const std::string & name, int replica_id);
+
+// untrusted session header value -> "" (empty in, empty out), else 256-byte-truncated
+// SHA-256, first 16 lowercase hex chars. the raw value is never stored or logged
+std::string server_session_key_of(const std::string & raw);
+
+// thrown when a queued request exceeds --model-dupe-queue-timeout, mapped to 503
+struct server_queue_timeout_error : std::runtime_error {
+    server_queue_timeout_error() : std::runtime_error("request queue timed out") {}
+};
+
+// one runtime instance of a model; id is 0-based and internal, the public name lives on meta
+struct replica_t {
+    int  id = 0;
+    std::string device;                  // from --model-dupe-device, "" = router default
+    std::shared_ptr<server_subproc> subproc;
+    int  port = 0;
+    server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
+    int64_t last_used = 0;   // start of the last proxied request, for LRU
+    int64_t last_active = 0; // end of the last proxied request or spawn, for router-side sleep
+    std::vector<std::string> args; // args rendered for this replica (device/cpu-range differ)
+    json loaded_info = nullptr; // info reflected via /v1/models; download progress while DOWNLOADING
+    json progress = nullptr;   // load or download progress info, if any
+    int  exit_code = 0; // exit code of the replica process (only valid if is_failed())
+    int  req_count = 0; // number of active proxied requests
+    bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
+    std::string owner_hash; // hashed session key of the owning session, "" = unassigned
+    int64_t last_respawn_ms = 0; // crash re-spawn backoff for --model-dupe-min
 
     bool is_ready() const {
         return status == SERVER_MODEL_STATUS_LOADED;
@@ -108,9 +136,18 @@ struct server_model_meta {
         return status == SERVER_MODEL_STATUS_UNLOADED && exit_code != 0;
     }
 
-    void update_args(common_preset_context & ctx_presets, std::string bin_path);
-    void update_caps(const common_params & base);
+    // ask the child to exit (it handles the command on its stdin, see server_role::setup)
+    void request_exit() const;
 };
+
+// pure placement decision: 1. unassigned ready-or-sleep replica in id order,
+// 2. first UNLOADED replica with a free device while n_loaded < dupe_max.
+// excluded holds replica ids with an in-flight load or a queued waiter.
+// -1 when neither applies (the caller then evicts or queues)
+int server_place_replica(const std::vector<replica_t> & replicas,
+                         const std::vector<std::string> & occupied_devices,
+                         int dupe_max, size_t n_loaded,
+                         const std::vector<int> & excluded = {});
 
 // a download that never finished: the tag it was asked under, the sidecar kinds it
 // pulls and the partial files its plan writes
@@ -160,27 +197,39 @@ private:
 struct server_models_routes;
 struct server_monitor; // defined in server-models.cpp
 
+// replica-aggregated view of one model for the routes and /v1/models
+struct server_model_view {
+    server_model_meta meta;
+    server_model_status status = SERVER_MODEL_STATUS_UNLOADED; // aggregated over replicas
+    bool running = false; // any replica is_running()
+    std::vector<std::string> args; // display args: meta.args, or a loaded replica's when multi-replica
+    json loaded_info = nullptr; // from the first loaded replica
+    int  exit_code = 0;
+    bool failed = false;
+    server_model_memory_info memory; // measurement state of the model
+    std::vector<replica_t> replicas; // snapshot, for replica-level checks in the routes
+};
+
 struct server_models {
     friend struct server_models_routes;
     friend struct server_models_sched;
     friend struct server_monitor;
 
-private:
+public:
     struct instance_t {
-        std::shared_ptr<server_subproc> subproc; // shared with the monitor thread
-        server_model_meta meta;
-        int req_count = 0; // number of active proxy requests
-        bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
-
-        // ask the child to exit (it handles the command on its stdin, see server_role::setup)
-        void request_exit() const;
+        server_model_meta meta;              // declared meta only, see server_model_meta
+        std::vector<replica_t> replicas;     // size 1 when model_dupe_max == 1
+        // memory measurement state, shared by the replicas of one model
+        server_model_memory_info memory = {};
     };
 
+private:
     std::mutex mutex;
     std::condition_variable cv;
     std::map<std::string, instance_t> mapping;
 
-    // models asked to stop, still counted as running until the monitor records their exit
+    // replicas asked to stop, keyed by replica key "name#id",
+    // still counted as running until the monitor records their exit
     std::set<std::string> stopping_models;
 
     // downloads that never finished, with the sidecar kinds they pull
@@ -196,61 +245,108 @@ private:
     // no value means the startup phase is over, so a reload must not queue anything
     std::optional<std::vector<std::string>> startup_models{std::in_place};
 
-    // conv_id -> model name that currently serves its stream session, lets the resumable stream
-    // routes go straight to the owning child instead of polling every one. populated when
-    // proxy_request forwards a POST carrying an X-Conversation-Id. best effort: a stale entry just
-    // makes the child answer not found and the client recovers. owns its lock, one mutex per struct
+public:
+    // session key -> (model, replica) that currently serves the session, lets the resumable
+    // stream routes go straight to the owning child. keyed on the hashed session key, never the
+    // raw header value. owns its lock, one mutex per struct
     struct conv_model_tracker {
+        struct entry_t {
+            std::string model;
+            int         replica_id; // -1 = "any replica" (legacy path, session header absent)
+            uint64_t    ticket;
+            int64_t     ts_ms; // last touch, for --model-dupe-affinity-ttl
+        };
+
+        // seconds before an entry expires, -1 disables; set from params by the owner
+        int64_t ttl_ms = -1;
+
         // returns the ticket of this registration, 0 when nothing was registered. erasing or
         // replacing the entry invalidates the ticket, which is how a stop cancels a request
         // parked in the model load wait
-        uint64_t remember(const std::string & conv_id, const std::string & model) {
-            if (conv_id.empty() || model.empty()) {
+        uint64_t remember(const std::string & key, const std::string & model, int replica_id) {
+            if (key.empty() || model.empty()) {
                 return 0;
             }
             std::lock_guard<std::mutex> lock(mu);
             uint64_t ticket = next_ticket++;
-            map[conv_id] = { model, ticket };
+            map[key] = { model, replica_id, ticket, ggml_time_ms() };
             return ticket;
         }
 
         // false means a stop erased the entry or a newer request replaced it
-        bool alive(const std::string & conv_id, uint64_t ticket) {
+        bool alive(const std::string & key, uint64_t ticket) {
             std::lock_guard<std::mutex> lock(mu);
-            auto it = map.find(conv_id);
+            auto it = map.find(key);
             return it != map.end() && it->second.ticket == ticket;
         }
 
-        std::optional<std::string> lookup(const std::string & conv_id) {
-            if (conv_id.empty()) {
+        std::optional<entry_t> lookup(const std::string & key) {
+            return lookup_at(key, ggml_time_ms());
+        }
+
+        // deterministic-ttl seam: lookup_at(key, now) with an expired entry erased
+        std::optional<entry_t> lookup_at(const std::string & key, int64_t now_ms) {
+            if (key.empty()) {
                 return std::nullopt;
             }
             std::lock_guard<std::mutex> lock(mu);
-            auto it = map.find(conv_id);
+            auto it = map.find(key);
             if (it == map.end()) {
                 return std::nullopt;
             }
-            return it->second.model;
+            if (ttl_ms >= 0 && now_ms - it->second.ts_ms > ttl_ms) {
+                map.erase(it);
+                return std::nullopt;
+            }
+            entry_t e = it->second;
+            e.ts_ms = now_ms; // refresh on touch
+            it->second = e;
+            return e;
         }
 
-        void forget(const std::string & conv_id) {
-            if (conv_id.empty()) {
+        // returns and erases an expired entry, so the caller can also clear the owner
+        // binding the stale entry held (ttl expiry releases ownership)
+        std::optional<entry_t> take_if_expired(const std::string & key, int64_t now_ms) {
+            if (key.empty()) {
+                return std::nullopt;
+            }
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = map.find(key);
+            if (it == map.end() || ttl_ms < 0 || now_ms - it->second.ts_ms <= ttl_ms) {
+                return std::nullopt;
+            }
+            entry_t e = it->second;
+            map.erase(it);
+            return e;
+        }
+
+        void forget(const std::string & key) {
+            if (key.empty()) {
                 return;
             }
             std::lock_guard<std::mutex> lock(mu);
-            map.erase(conv_id);
+            map.erase(key);
+        }
+
+        // crash/evict path: invalidate the tickets of one replica, keep the other replicas
+        void forget_replica(const std::string & model, int replica_id) {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto it = map.begin(); it != map.end();) {
+                if (it->second.model == model && it->second.replica_id == replica_id) {
+                    it = map.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
       private:
-        struct entry_t {
-            std::string model;
-            uint64_t    ticket;
-        };
         std::mutex                               mu;
         uint64_t                                 next_ticket = 1;
         std::unordered_map<std::string, entry_t> map;
     };
 
+private:
     common_preset_context ctx_preset;
 
     common_params base_params;
@@ -264,23 +360,47 @@ private:
     // if true, add some delay to simulate works (useful for testing)
     bool debug_fake_timing = false;
 
-    void update_meta(const std::string & name, const server_model_meta & meta);
-
     // not thread-safe, caller must hold mutex
     void add_model(server_model_meta && meta);
 
-    // ask the monitor to stop a running instance; send_exit is false for a child that was already force-killed
+    // ask the monitor to stop one replica; send_exit is false for a child that was already force-killed
     // not thread-safe, caller must hold mutex
-    void request_stop(const std::string & name, bool send_exit = true);
+    void request_stop(const std::string & name, int replica_id, bool send_exit = true);
 
     // let the monitor watch a child; kill_after > 0 force-kills it after that many seconds
     void watch_child(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after = 0);
 
     // called by the monitor once a child exited and was reaped
-    void on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int exit_code);
+    void on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int replica_id, int exit_code);
 
     // notify SSE clients
     void notify_sse(const std::string & event, const std::string & model_id, const json & data = nullptr);
+
+    // --model-dupe-device list, parsed and validated in the ctor
+    std::vector<std::string> dupe_devices;
+
+    // persist/restore hook around eviction/sleep, null = no-op
+    std::unique_ptr<server_session_store> session_store;
+
+    // router-level dupe metrics, rendered by get_router_metrics
+    std::atomic<int64_t> metric_affinity_hits   { 0 };
+    std::atomic<int64_t> metric_affinity_misses { 0 };
+    std::atomic<int64_t> metric_replica_spawned { 0 };
+    std::atomic<int64_t> metric_replica_evicted { 0 };
+    std::atomic<int64_t> metric_replica_sleep   { 0 };
+
+    // periodic --model-dupe-sleep-idle-seconds check; only running when enabled
+    std::thread         dupe_sleep_thread;
+    std::atomic<bool>   dupe_sleep_stop { false };
+    void dupe_sleep_loop();
+
+    // command one replica's child to sleep through its normal idle-sleep path
+    // caller must hold mutex
+    void command_replica_sleep(const std::string & name, const replica_t & rep);
+
+    // evict one replica: persist hook, ticket invalidation, log, metric, request_stop
+    // caller must hold mutex
+    void evict_replica(const std::string & name, int replica_id, const std::string & owner_hash);
 
 public:
     // conv_id -> model tracker for the resumable stream routes, owns its lock
@@ -314,11 +434,30 @@ public:
     // remove the sidecar `kind` of a model that is not in use, its files and partials (thread-safe)
     bool remove_sidecar(const std::string & name, const std::string & kind);
 
-    // return a copy of model metadata (thread-safe)
-    std::optional<server_model_meta> get_meta(const std::string & name);
+    // replica-aggregated view of one model, aliases resolved (thread-safe)
+    std::optional<server_model_view> get_view(const std::string & name);
 
-    // return a copy of all model metadata (thread-safe)
-    std::vector<server_model_meta> get_all_meta();
+    // views of all models (thread-safe)
+    std::vector<server_model_view> get_all_views();
+
+    // hashed session key of a raw request header value, see server_session_key_of()
+    std::string session_key_of(const std::string & raw) {
+        return server_session_key_of(raw);
+    }
+
+    // bind/unbind the owning session of one replica; no-ops when the replica is gone
+    void bind_owner(const std::string & name, int replica_id, const std::string & key);
+    void unbind_owner(const std::string & name, int replica_id, const std::string & key);
+
+    // release a session: clear the owner binding when the entry owns a replica, then forget
+    void release_session(const std::string & key);
+
+    // placement decision for a new session, may evict an idle replica (persist hook first)
+    // caller does not hold mutex; returns the replica id to place onto
+    int place_replica(const std::string & name, const std::string & key);
+
+    // one SRV_INF placement line, hashed key only
+    void log_placement(const std::string & key, const std::string & name, int replica_id);
 
     struct load_options {
         server_role_type role = SERVER_ROLE_INSTANCE;
@@ -334,6 +473,8 @@ public:
     // these functions are thread-safe
     void load(const std::string & name);
     void load(const std::string & name, const load_options & opts);
+    // spawn one replica of a model; the body of the per-replica load path
+    void load_replica(const std::string & name, int replica_id, const load_options & opts);
     void unload(const std::string & name);
     void unload_all();
 
@@ -344,32 +485,39 @@ public:
         json progress = nullptr;
         std::optional<server_model_memory> memory = std::nullopt; // what the instance allocated, sent with READY
     };
-    // update the status of a model instance (thread-safe)
+    // update the status of one replica (thread-safe)
     // also send SSE notification to /models/sse endpoint
-    void update_status(const std::string & name, const update_status_args & args);
+    void update_status(const std::string & name, int replica_id, const update_status_args & args);
     void update_download_progress(const std::string & name, const common_download_progress & progress, bool done, bool ok = true);
 
     // remove a cache model from disk and update the list (thread-safe)
     // note: only cache models can be removed; returns false if the model doesn't exist or is not a cache model
     bool remove(const std::string & name);
 
-    // wait until the model instance is fully loaded (thread-safe)
+    // wait until no replica of the model is in a transient state (thread-safe)
     // note: predicate is called while holding the lock
-    // return when the model no longer in "loading" state
-    void wait(const std::string & name, std::function<bool(const server_model_meta &)> predicate);
-    void wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const server_model_meta &)> predicate);
+    void wait(const std::string & name, std::function<bool(const instance_t &)> predicate);
+    void wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const instance_t &)> predicate);
 
     // ensure the model is in ready state (thread-safe)
-    // return false if model is ready
-    // otherwise, load the model and blocking wait until it's ready, then return true (meta may need to be refreshed)
+    // return false if ready
+    // otherwise, load the model and blocking wait until it's ready, then return true
     // if models_max is reached, the request waits in a queue until a slot frees up
-    // throws if the load fails, or if should_stop fires while waiting
-    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
+    // out_replica: when non-null, the request targets this replica only; an owned-but-busy
+    // replica is waited on locally instead of being rebalanced. on return it holds the replica
+    // the request should use. -1 picks any replica (legacy path)
+    // throws if the load fails, on --model-dupe-queue-timeout, or if should_stop fires while waiting
+    // out_reserved, when set, reports that the chosen replica's req_count was already
+    // incremented to hold the slot until the caller's proxy takes over
+    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr, int * out_replica = nullptr, bool * out_reserved = nullptr);
 
-    // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false);
+    // proxy an HTTP request to one replica of the model, replica_id -1 resolves to any ready one
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, int replica_id, bool update_last_used, bool detached = false, bool reserved = false);
     // forward a websocket connection to the child, returns when either side closes
-    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name);
+    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, int replica_id, bool reserved = false);
+
+    // drop a slot reserved by ensure_model_ready when the request never reaches the proxy
+    void release_reserved(const std::string & name, int replica_id);
 
     // handle message sent from server_role::notify_to_router()
     // raw input must starts with CMD_CHILD_TO_ROUTER_STATE, followed by a JSON string
@@ -379,7 +527,7 @@ public:
     //     state = ready       -> payload = model_info (json) with a "memory" field, or {} if wakeup from sleeping
     //     state = sleeping    -> payload = {}
     //     state = measuring   -> payload = {result: "measured", min, max} or {result: "failed", error}
-    void handle_child_state(const std::string & name, const std::string & raw_input);
+    void handle_child_state(const std::string & name, int replica_id, const std::string & raw_input);
 
 private:
     // one thread watching every child; keep last, the destructor joins the thread
@@ -409,6 +557,7 @@ struct server_models_routes {
     void init_routes();
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     server_http_context::handler_t get_router_props;
+    server_http_context::handler_t get_router_metrics;
     server_http_context::handler_t proxy_get;
     server_http_context::handler_t proxy_post;
     server_http_context::ws_handler_t proxy_ws;

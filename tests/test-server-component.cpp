@@ -1,8 +1,11 @@
 #include "testing.h"
 
+#include "../tools/server/server-cache-disk.h"
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-models-sched.h"
+#include "../tools/server/server-models.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 
@@ -10,6 +13,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <regex>
 #include <string>
 #include <thread>
@@ -233,6 +239,299 @@ static void test_server_tokens_prefix_hashes(testing & t) {
     }
 }
 
+
+static void test_server_tokens_get_hash(testing & t) {
+    auto make_tokens = [](size_t n) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = 100 + (llama_token) i;
+        }
+        return res;
+    };
+
+    {
+        server_tokens a(make_tokens(200), false);
+        t.assert_true("same tokens", a.get_hash() == a.clone().get_hash());
+
+        llama_tokens toks = make_tokens(200);
+        toks.back() = 7;
+        t.assert_true("other last token", a.get_hash() != server_tokens(toks, false).get_hash());
+        t.assert_true("prefix", a.get_hash() != server_tokens(make_tokens(199), false).get_hash());
+        t.assert_equal("common prefix, other last token", (size_t) 199, a.get_common_prefix(server_tokens(toks, false)));
+    }
+
+    {
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        const mtmd_input_chunk * image = chunks[1];
+        const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
+        const size_t i_image = 10;
+
+        auto make_mtmd = [&](bool with_image, llama_token last) {
+            server_tokens res(make_tokens(i_image), true);
+            if (with_image) {
+                res.push_back(image);
+            }
+            while (res.size() < i_image + n_image) {
+                res.push_back(5);
+            }
+            res.push_back(last);
+            return res;
+        };
+
+        server_tokens a = make_mtmd(true, 1);
+        t.assert_true("image, same tokens", a.get_hash() == make_mtmd(true, 1).get_hash());
+        t.assert_true("text in place of the image", a.get_hash() != make_mtmd(false, 1).get_hash());
+        t.assert_equal("common prefix, image", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
+        t.assert_equal("common prefix, text in place of the image", i_image, a.get_common_prefix(make_mtmd(false, 1)));
+    }
+}
+
+//
+// server_prompt_cache_disk
+//
+
+// the prompts share the first n_tokens - 1 tokens when only "last" differs
+static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token last, size_t size_main) {
+    llama_tokens toks(n_tokens);
+    for (size_t i = 0; i < n_tokens; i++) {
+        toks[i] = 100 + (llama_token) i;
+    }
+    toks.back() = last;
+
+    server_prompt_cache_state res;
+    res.prompt.tokens = server_tokens(toks, false);
+    res.data.main.assign(size_main, (uint8_t) last);
+    res.data.drft.assign(3, 7);
+
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens  = n_tokens / 2;
+    ckpt->pos_min   = 1;
+    ckpt->pos_max   = (llama_pos) n_tokens / 2;
+    ckpt->data_tgt  = { 1, 2, 3, 4 };
+    ckpt->data_spec = { 5 };
+    res.prompt.checkpoints.push_back(std::move(ckpt));
+
+    return res;
+}
+
+static server_prompt_cache_disk_params make_disk_params(const std::filesystem::path & dir, const std::string & compat, size_t limit_size) {
+    server_prompt_cache_disk_params params;
+    params.dir          = dir.string();
+    params.compat       = compat;
+    params.limit_size   = limit_size;
+    params.min_tokens   = 0;
+    params.idle_seconds = 0;
+    return params;
+}
+
+// flip one byte in the middle of the file
+static void flip_byte(const std::filesystem::path & path, size_t offset) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(offset);
+    char c = 0;
+    f.get(c);
+    f.seekp(offset);
+    f.put((char) ~c);
+}
+
+static void test_server_prompt_cache_disk(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_tok = 138;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat   = "0123456789abcdef";
+    auto             state     = make_cache_state(n_tok, 1, 1000);
+    const auto &      tokens   = state.prompt.tokens;
+
+    {
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
+        t.assert_true("save", disk.save(state));
+        disk.flush();
+        t.assert_true("save again", disk.save(state));
+        disk.flush();
+        t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+    }
+
+    {
+        // the files are found again after a restart
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
+
+        const auto & entry = disk.get_entries().front();
+        t.assert_equal("n_tokens", n_tok, entry.tokens.size());
+        t.assert_equal("tokens in the index", n_tok, entry.tokens.get_common_prefix(tokens));
+
+        const auto other = make_cache_state(n_tok + 50, 2, 10);
+        t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.tokens));
+
+        const size_t n_max = 100000;
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load, not enough shared",  !disk.load(other.prompt.tokens, n_tok - 1, n_max, loaded));
+        t.assert_true("load, prompt is too long", !disk.load(other.prompt.tokens, 0, n_tok - 1, loaded));
+        t.assert_true("load", disk.load(other.prompt.tokens, n_tok - 2, n_max, loaded));
+        t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
+        t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
+        t.assert_true("state", loaded.data.main == state.data.main);
+        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
+
+        const auto & ckpt     = *loaded.prompt.checkpoints.front();
+        const auto & ckpt_ref = *state.prompt.checkpoints.front();
+        t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
+        t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
+        t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
+        t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+
+        // same length, other last token: both are kept
+        t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
+        disk.flush();
+        t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
+
+        // a longer prompt replaces the prompts that are its prefix
+        auto longer = make_cache_state(n_tok, 1, 1000);
+        longer.prompt.tokens.push_back(3);
+        t.assert_true("save longer", disk.save(longer));
+        disk.flush();
+        t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
+    }
+
+    {
+        // a file that is not a cache file is left alone
+        const fs::path path_other = dir / "notes.cache";
+        std::ofstream(path_other) << "not a cache file";
+
+        // another model sees the files but cannot use them
+        server_prompt_cache_disk disk(make_disk_params(dir, "fedcba9876543210", 0));
+        t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
+        t.assert_true("other compat, size", disk.size() > 2000);
+        t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
+    }
+
+    {
+        // room for two files of this size
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 4000));
+        const std::string oldest = disk.get_entries().front().name;
+
+        t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+        disk.flush();
+        t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
+        t.assert_true("oldest file removed", !fs::exists(dir / oldest));
+        t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+    }
+
+    t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+
+    {
+        // a truncated file is removed and the other match is loaded in its place
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        const auto & entry = disk.get_entries().front();
+        const fs::path path = dir / entry.name;
+        fs::resize_file(path, fs::file_size(path) - 1);
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
+        t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
+        t.assert_true("broken file deleted", !fs::exists(path));
+
+        const fs::path path_last = dir / disk.get_entries().front().name;
+        fs::resize_file(path_last, fs::file_size(path_last) - 1);
+        server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
+        t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+    }
+
+    {
+        // a flipped payload byte fails the CRC check
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_true("save for crc", disk.save(make_cache_state(n_tok, 9, 1000)));
+        disk.flush();
+
+        const fs::path path_crc = dir / disk.get_entries().front().name;
+        flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load with a crc error", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("crc file deleted", !fs::exists(path_crc));
+        t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
+    }
+
+    {
+        // a version 2 file is rejected and removed
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_true("save for version", disk.save(make_cache_state(n_tok, 8, 1000)));
+        disk.flush();
+
+        const fs::path path_v = dir / disk.get_entries().front().name;
+        {
+            std::fstream f(path_v, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(4);
+            const uint32_t version = 2;
+            f.write((const char *) &version, sizeof(version));
+        }
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("version 2 file deleted", !fs::exists(path_v));
+    }
+
+    {
+        // the write queue budget is smaller than one job
+        auto params = make_disk_params(dir, compat, 0);
+        params.ram_mib = 0;
+
+        server_prompt_cache_disk disk(params);
+        t.assert_true("over the staging budget", !disk.save(make_cache_state(n_tok, 6, 1000)));
+        t.assert_true("drop counted", disk.get_stats().n_writes_dropped == 1);
+    }
+
+    {
+        // two servers with different models share the directory, both started on an empty directory
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+        server_prompt_cache_disk disk_b(make_disk_params(dir, "fedcba9876543210", 4000));
+
+        t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+        disk_a.flush();
+        t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+        disk_a.flush();
+        const std::string oldest = disk_a.get_entries().front().name;
+
+        // b sees the files of a and removes the oldest one to stay under its limit
+        t.assert_true("shared, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
+        disk_b.flush();
+        t.assert_equal("shared, b sees all files", (size_t) 2, disk_b.get_entries().size());
+        t.assert_true("shared, oldest file removed", !fs::exists(dir / oldest));
+
+        // a finds out when it looks for the removed prompt, the other one is still there
+        const auto state_1 = make_cache_state(n_tok, 1, 1000);
+        const auto state_2 = make_cache_state(n_tok, 2, 1000);
+        server_prompt_cache_state loaded;
+        t.assert_true("shared, removed prompt", !disk_a.load(state_1.prompt.tokens, n_tok - 1, 100000, loaded));
+        t.assert_equal("shared, a sees all files", (size_t) 2, disk_a.get_entries().size());
+        t.assert_true("shared, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("shared, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
+
+        // a tmp file left by a killed server is removed once it is aged
+        const fs::path path_tmp = dir / (oldest + ".tmp");
+        std::ofstream(path_tmp) << "partial";
+        fs::last_write_time(path_tmp, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        t.assert_true("shared, save a after tmp", disk_a.save(make_cache_state(n_tok, 4, 1000)));
+        disk_a.flush();
+        t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
+    }
+
+    fs::remove_all(dir);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -241,6 +540,7 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("prefix_hashes", test_server_tokens_prefix_hashes);
+    t.test("get_hash",      test_server_tokens_get_hash);
 }
 
 //
@@ -936,6 +1236,87 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// router dupe: victim order, placement, session keys, tracker
+//
+
+static void test_router_victim_order(testing & t) {
+    // busy / not-ready / stopping / queued are never picked
+    victim_candidate_t busy   { "m#0", 100, true,  1, false, false, true  };
+    victim_candidate_t ready_a{ "m#1", 300, true,  0, false, false, false }; // class A, older
+    victim_candidate_t ready_b{ "m#2", 200, true,  0, false, false, true  }; // queued, skip
+    victim_candidate_t ready_c{ "m#3", 400, true,  0, false, false, false }; // class A, newer
+    victim_candidate_t owned  { "m#4", 150, true,  0, false, false, true  }; // class B
+    std::vector<victim_candidate_t> c = { busy, ready_a, ready_b, ready_c, owned };
+    int idx = server_pick_victim_order(c);
+    t.assert_equal("class A before class B, LRU first", 1, idx);
+
+    // only a busy one left: no victim
+    std::vector<victim_candidate_t> only_busy = { busy };
+    t.assert_equal("no victim when busy", server_pick_victim_order(only_busy), -1);
+}
+
+static void test_router_place_replica(testing & t) {
+    replica_t r0; r0.id = 0; r0.device = "D0";
+    replica_t r1; r1.id = 1; r1.device = "D1";
+    std::vector<replica_t> reps = { r0, r1 };
+
+    // nothing loaded: spawn on a free device, r0 first
+    t.assert_equal("spawn first free", server_place_replica(reps, {}, 2, 0), 0);
+
+    // both loaded, r0 owned elsewhere: reuse the unassigned idle r1
+    reps[0].status = SERVER_MODEL_STATUS_LOADED;
+    reps[1].status = SERVER_MODEL_STATUS_LOADED;
+    reps[0].owner_hash = "owner0";
+    t.assert_equal("unassigned idle first", server_place_replica(reps, { "D0", "D1" }, 2, 2), 1);
+
+    // r1 also owned: spawn blocked by dupe_max
+    reps[1].owner_hash = "abc";
+    t.assert_equal("dupe_max reached", server_place_replica(reps, { "D0", "D1" }, 2, 2), -1);
+}
+
+static void test_router_session_key(testing & t) {
+    t.assert_true("empty in, empty out", server_session_key_of("").empty());
+
+    const std::string k1 = server_session_key_of("conv-1");
+    t.assert_equal("16 lowercase hex", (size_t) 16, k1.size());
+    t.assert_true("hex chars", k1.find_first_not_of("0123456789abcdef") == std::string::npos);
+    t.assert_true("stable", k1 == server_session_key_of("conv-1"));
+    t.assert_true("distinct", k1 != server_session_key_of("conv-2"));
+
+    // beyond the 256-byte limit the key does not depend on the tail
+    t.assert_true("length limited",
+            server_session_key_of(std::string(256, 'a') + std::string(44, 'x'))
+         == server_session_key_of(std::string(256, 'a') + std::string(44, 'y')));
+}
+
+static void test_router_tracker(testing & t) {
+    server_models::conv_model_tracker tracker;
+    const int64_t base = ggml_time_ms();
+    uint64_t tk = tracker.remember("k1", "m", 0);
+    t.assert_true("remember returns ticket", tk != 0);
+    t.assert_true("alive", tracker.alive("k1", tk));
+
+    auto e = tracker.lookup_at("k1", base + 5000);
+    t.assert_true("lookup", e.has_value() && e->model == "m" && e->replica_id == 0);
+
+    // ttl expiry, timestamps are relative to the remember()
+    tracker.ttl_ms = 100;
+    t.assert_true("within ttl", tracker.lookup_at("k1", base + 50).has_value());
+    t.assert_true("expired", !tracker.lookup_at("k1", base + 5000).has_value());
+    t.assert_true("ticket dead after expiry", !tracker.alive("k1", tk));
+
+    // forget_replica keeps other replicas
+    tracker.ttl_ms = -1;
+    uint64_t tk0 = tracker.remember("a", "m", 0);
+    tracker.remember("b", "m", 1);
+    tracker.remember("c", "m2", 0);
+    tracker.forget_replica("m", 0);
+    t.assert_true("replica 0 forgotten", !tracker.alive("a", tk0));
+    t.assert_true("replica 1 kept", tracker.lookup("b").has_value());
+    t.assert_true("other model kept", tracker.lookup("c").has_value());
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -949,6 +1330,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens", test_server_tokens);
+    t.test("server_prompt_cache_disk", test_server_prompt_cache_disk);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);
@@ -965,6 +1347,10 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("router_victim_order",   test_router_victim_order);
+    t.test("router_place_replica",  test_router_place_replica);
+    t.test("router_session_key",    test_router_session_key);
+    t.test("router_tracker",        test_router_tracker);
 
     return t.summary();
 }

@@ -75,6 +75,10 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
             // JSON parse and type errors are invalid requests (400)
             error = ERROR_TYPE_INVALID_REQUEST;
             message = e.what();
+        } catch (const server_queue_timeout_error & e) {
+            // the request waited too long in the model queue
+            error = ERROR_TYPE_UNAVAILABLE;
+            message = e.what();
         } catch (const std::exception & e) {
             // treat other exceptions as server error (500)
             error = ERROR_TYPE_SERVER;
@@ -520,7 +524,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     // proxy handlers
     // note: routes.get_health stays the same
-    routes.get_metrics                 = models_routes->proxy_get;
+    routes.get_metrics                 = models_routes->get_router_metrics;
     routes.post_props                  = models_routes->proxy_post;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;

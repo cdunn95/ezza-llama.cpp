@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <deque>
 #include <queue>
 #include <filesystem>
@@ -40,12 +41,16 @@ extern char **environ;
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
 
 // note: SIGPIPE is ignored by the server
-static void request_child_exit(server_subproc & proc) {
+static void request_child_cmd(server_subproc & proc, const char * cmd) {
     FILE * stdin_file = proc.sproc.stdin_file();
     if (stdin_file) {
-        fprintf(stdin_file, "%s\n", CMD_ROUTER_TO_CHILD_EXIT);
+        fprintf(stdin_file, "%s\n", cmd);
         fflush(stdin_file);
     }
+}
+
+static void request_child_exit(server_subproc & proc) {
+    request_child_cmd(proc, CMD_ROUTER_TO_CHILD_EXIT);
 }
 
 // single-threaded, watching all child processes at once
@@ -55,18 +60,20 @@ struct server_monitor {
     }
 
     ~server_monitor() {
-        push({ cmd_t::QUIT, {}, "", 0, false });
+        push({ cmd_t::QUIT, {}, "", 0, 0, false });
         th.join();
     }
 
     // thread-safe
     // kill_after > 0: force-kill the child after that many seconds
-    void watch(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after = 0) {
+    // replica_id joins the child back to its replica; -1 for measure children
+    void watch(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after, int replica_id = -1) {
         child_t c;
         c.name = name;
         c.proc = std::move(proc);
         c.role = role;
         c.port = port;
+        c.replica_id = replica_id;
         if (kill_after > 0) {
             c.deadline = ggml_time_ms() + (int64_t) kill_after * 1000;
         }
@@ -74,12 +81,17 @@ struct server_monitor {
             SRV_ERR("failed to get stdout/stderr of child process for name=%s\n", name.c_str());
             c.eof = true;
         }
-        push({ cmd_t::WATCH, std::move(c), "", 0, false });
+        push({ cmd_t::WATCH, std::move(c), "", 0, 0, false });
     }
 
     // thread-safe
-    void stop(const std::string & name, int stop_timeout, bool send_exit) {
-        push({ cmd_t::STOP, {}, name, stop_timeout, send_exit });
+    void stop(const std::string & name, int replica_id, int stop_timeout, bool send_exit) {
+        push({ cmd_t::STOP, {}, name, replica_id, stop_timeout, send_exit });
+    }
+
+    // thread-safe: command one replica's child through its normal sleep path
+    void sleep(const std::string & name, int replica_id) {
+        push({ cmd_t::SLEEP, {}, name, replica_id, 0, false });
     }
 
 private:
@@ -88,17 +100,19 @@ private:
         std::shared_ptr<server_subproc> proc;
         server_role_type role = SERVER_ROLE_INSTANCE;
         int port = 0;
+        int replica_id = -1;
         std::string buf[SERVER_SUBPROC_STREAMS]; // partial line of each pipe
         bool eof = false;     // output closed, waiting for the process to be reaped
         int64_t deadline = 0; // force-kill time in ms, 0 when no stop is pending
     };
 
     struct cmd_t {
-        enum { WATCH, STOP, QUIT } type;
+        enum { WATCH, STOP, SLEEP, QUIT } type;
         child_t child;
         std::string name;
-        int  stop_timeout;
-        bool send_exit;
+        int  replica_id = -1;
+        int  stop_timeout = 0;
+        bool send_exit = false;
     };
 
     void push(cmd_t && cmd) {
@@ -122,16 +136,27 @@ private:
                     children.push_back(std::move(cmd.child));
                     break;
                 case cmd_t::STOP:
-                    // the newest child with this name is the one the registry knows
+                    // the newest child with this (name, replica) is the one the registry knows
                     for (auto it = children.rbegin(); it != children.rend(); ++it) {
                         // a measure child has the same name, skip it
-                        if (it->name != cmd.name || it->role == SERVER_ROLE_MEASURE) {
+                        if (it->name != cmd.name || it->replica_id != cmd.replica_id || it->role == SERVER_ROLE_MEASURE) {
                             continue;
                         }
                         if (cmd.send_exit && !it->eof) {
                             request_child_exit(*it->proc);
                         }
                         it->deadline = ggml_time_ms() + (int64_t) cmd.stop_timeout * 1000;
+                        break;
+                    }
+                    break;
+                case cmd_t::SLEEP:
+                    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                        if (it->name != cmd.name || it->replica_id != cmd.replica_id || it->role == SERVER_ROLE_MEASURE) {
+                            continue;
+                        }
+                        if (!it->eof) {
+                            request_child_cmd(*it->proc, CMD_ROUTER_TO_CHILD_SLEEP);
+                        }
                         break;
                     }
                     break;
@@ -189,7 +214,7 @@ private:
             LOG("[%5d] %s", c.port, line.c_str()); // forward log
         } else if (string_starts_with(line, CMD_CHILD_TO_ROUTER_STATE)) {
             LOG_DBG("[%5d] %s", c.port, line.c_str()); // prevent spamming the log
-            models.handle_child_state(c.name, line);
+            models.handle_child_state(c.name, c.replica_id, line);
         } else {
             SRV_WRN("[%5d] unexpected output on the command pipe: %s", c.port, line.c_str());
         }
@@ -241,7 +266,7 @@ private:
                 if (it->eof && !it->proc->is_alive()) {
                     int exit_code = it->proc->join();
                     it->proc->stopped.store(true, std::memory_order_release);
-                    models.on_child_exit(it->name, it->proc, it->role, exit_code);
+                    models.on_child_exit(it->name, it->proc, it->role, it->replica_id, exit_code);
                     SRV_INF("instance name=%s exited with status %d\n", it->name.c_str(), exit_code);
                     it = children.erase(it);
                 } else {
@@ -296,6 +321,19 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_ARG_CONNECT_CODE");
     preset.unset_option("LLAMA_ARG_MCP_SERVERS_CONFIG");
     preset.unset_option("LLAMA_ARG_MCP_SERVERS_JSON");
+    // router-level dupe knobs never reach the children; per-replica device/cpu-range are
+    // injected per child via set_child_env instead
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_MAX");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_DEVICE");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_MIN");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_AFFINITY");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_EVICTION");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_SESSION_HEADER");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_CPU_RANGE");
+    preset.unset_option("LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH");
     if (unset_model_args) {
         preset.unset_option("LLAMA_ARG_MODEL");
         preset.unset_option("LLAMA_ARG_SHARD");
@@ -329,23 +367,24 @@ static std::vector<std::string> get_environment() {
     return env;
 }
 
-void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
-    // update params
-    unset_reserved_args(preset, false);
-    preset.set_option(ctx_preset, "LLAMA_ARG_HOST",  CHILD_ADDR);
-    preset.set_option(ctx_preset, "LLAMA_ARG_PORT",  std::to_string(port));
-    preset.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
+void server_model_meta::update_args(common_preset_context & ctx_preset, const std::string & bin_path, int port, std::vector<std::string> & out) const {
+    // render into a copy, the declared preset stays untouched
+    common_preset rendered = preset;
+    unset_reserved_args(rendered, false);
+    rendered.set_option(ctx_preset, "LLAMA_ARG_HOST",  CHILD_ADDR);
+    rendered.set_option(ctx_preset, "LLAMA_ARG_PORT",  std::to_string(port));
+    rendered.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
     // the child output goes through the router to its terminal, so it follows the router colors
-    preset.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
+    rendered.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
     // TODO: maybe validate preset before rendering ?
     // render args
-    args = preset.to_args(bin_path);
+    out = rendered.to_args(bin_path);
 
     // unified binary dispatches by subcommand, re-inject it right after the
     // binary path so the child starts as 'llama serve ...' not 'llama ...'
     const char * app_cmd = std::getenv("LLAMA_APP_CMD");
     if (app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
-        args.insert(args.begin() + 1, app_cmd);
+        out.insert(out.begin() + 1, app_cmd);
     }
 }
 
@@ -438,11 +477,47 @@ server_models::server_models(
     unfinished_downloads.load();
     load_models();
     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+
+    conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
+            ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
+
+    if (base_params.model_dupe_max > 1 || !base_params.model_dupe_device.empty()) {
+        if (base_params.model_dupe_min > base_params.model_dupe_max) {
+            throw std::runtime_error(string_format(
+                    "model-dupe-min (%d) exceeds model-dupe-max (%d)",
+                    base_params.model_dupe_min, base_params.model_dupe_max));
+        }
+        if (!base_params.model_dupe_device.empty()) {
+            ggml_backend_load_all();
+            std::set<std::string> seen;
+            for (const auto & dev : string_split<std::string>(base_params.model_dupe_device, ',')) {
+                if (seen.count(dev)) {
+                    throw std::runtime_error("model-dupe-device: duplicate device name '" + dev + "'");
+                }
+                seen.insert(dev);
+                if (!ggml_backend_dev_by_name(dev.c_str())) {
+                    throw std::runtime_error("model-dupe-device: unknown device '" + dev + "', see --list-devices");
+                }
+            }
+            dupe_devices = string_split<std::string>(base_params.model_dupe_device, ',');
+        } else {
+            SRV_INF("%s", "model-dupe-max > 1 without --model-dupe-device: replicas share the router device selection, per-replica devices are recommended\n");
+        }
+    }
+
+    if (base_params.model_dupe_sleep_idle_seconds > 0) {
+        dupe_sleep_thread = std::thread([this]() { dupe_sleep_loop(); });
+    }
 }
 
-server_models::~server_models() = default;
+server_models::~server_models() {
+    dupe_sleep_stop.store(true);
+    if (dupe_sleep_thread.joinable()) {
+        dupe_sleep_thread.join();
+    }
+}
 
-void server_models::instance_t::request_exit() const {
+void replica_t::request_exit() const {
     request_child_exit(*subproc);
 }
 
@@ -495,13 +570,23 @@ void server_models::add_model(server_model_meta && meta) {
         }
     }
 
-    meta.update_args(ctx_preset, bin_path); // render args
+    meta.update_args(ctx_preset, bin_path, 0, meta.args); // render for display and measure children
     meta.update_caps(base_params);
     std::string name = meta.name;
-    mapping[name] = instance_t{
-        /* subproc */ std::make_shared<server_subproc>(),
-        /* meta    */ std::move(meta)
-    };
+    instance_t inst;
+    inst.meta = std::move(meta);
+    int n_replicas = std::max(1, base_params.model_dupe_max);
+    if (!dupe_devices.empty()) {
+        n_replicas = std::min(n_replicas, (int) dupe_devices.size());
+    }
+    inst.replicas.resize(n_replicas);
+    for (int i = 0; i < n_replicas; i++) {
+        inst.replicas[i].id = i;
+        if (i < (int) dupe_devices.size()) {
+            inst.replicas[i].device = dupe_devices[i];
+        }
+    }
+    mapping[name] = std::move(inst);
 }
 
 static bool has_sidecar(const std::vector<std::string> & sidecars, const std::string & kind) {
@@ -574,6 +659,25 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
         return e.rfind(key + "=", 0) == 0;
     }), env.end());
     env.push_back(key + "=" + value);
+}
+
+// any replica of the model is up
+static bool instance_running(const server_models::instance_t & inst) {
+    for (const auto & rep : inst.replicas) {
+        if (rep.is_running()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// status of replica 0, the download child slot
+static server_model_status instance_download_status(const std::vector<replica_t> & replicas) {
+    return replicas.empty() ? SERVER_MODEL_STATUS_UNLOADED : replicas[0].status;
+}
+
+static server_model_status instance_download_status(const server_models::instance_t & inst) {
+    return instance_download_status(inst.replicas);
 }
 
 // where the unfinished downloads are remembered, inside the model cache
@@ -723,7 +827,7 @@ void server_models::unfinished_downloads_remove(const std::string & name) {
 bool server_models::remove_sidecar(const std::string & name, const std::string & kind) {
     std::lock_guard<std::mutex> lk(mutex);
     auto it = mapping.find(name);
-    if (it != mapping.end() && (it->second.meta.is_running() || it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING)) {
+    if (it != mapping.end() && (instance_running(it->second) || instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADING)) {
         throw std::invalid_argument("model '" + name + "' is in use, unload it first");
     }
     // a sidecar that only ever landed as a partial is still something removed
@@ -901,22 +1005,11 @@ void server_models::load_models() {
     if (is_first_load) {
         // FIRST LOAD: add all models, then unlock for autoloading
         for (const auto & [name, preset] : final_presets) {
-            server_model_meta meta{
-                /* source        */ get_source(name),
-                /* preset        */ preset,
-                /* name          */ name,
-                /* aliases       */ {},
-                /* tags          */ {},
-                /* port          */ 0,
-                /* status        */ SERVER_MODEL_STATUS_UNLOADED,
-                /* last_used     */ 0,
-                /* args          */ std::vector<std::string>(),
-                /* loaded_info   */ {},
-                /* progress      */ {},
-                /* exit_code     */ 0,
-                /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
-                // /* need_download */ false,
-            };
+            server_model_meta meta;
+            meta.source       = get_source(name);
+            meta.preset       = preset;
+            meta.name         = name;
+            meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
             add_model(std::move(meta));
         }
         apply_stop_timeout();
@@ -951,7 +1044,7 @@ void server_models::load_models() {
         // find running models whose source was removed or whose preset changed
         std::vector<std::string> to_unload;
         for (const auto & [name, inst] : mapping) {
-            if (!inst.meta.is_running()) continue;
+            if (!instance_running(inst)) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) {
                 to_unload.push_back(name); // removed from source
@@ -972,16 +1065,16 @@ void server_models::load_models() {
         cv.wait(lk, [&]() {
             for (const auto & name : to_unload) {
                 auto it = mapping.find(name);
-                if (it != mapping.end() && it->second.meta.is_running()) return false;
+                if (it != mapping.end() && instance_running(it->second)) return false;
             }
             return true;
         });
 
         // erase models no longer in any source
         for (auto it = mapping.begin(); it != mapping.end(); ) {
-            if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADING) {
                 ++it; // download thread is still busy, skip
-            } else if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADED) {
+            } else if (instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADED) {
                 // download finished, safe to erase
                 it = mapping.erase(it);
             } else if (final_presets.find(it->first) == final_presets.end()) {
@@ -994,13 +1087,13 @@ void server_models::load_models() {
 
         // update presets for non-running models still in source
         for (auto & [name, inst] : mapping) {
-            if (inst.meta.is_running()) continue;
+            if (instance_running(inst)) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) continue; // erased above
 
             if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)) {
                 // different args, different memory: measure again
-                inst.meta.memory = {};
+                inst.memory = {};
             }
             inst.meta.preset = it->second;
 
@@ -1038,8 +1131,10 @@ void server_models::load_models() {
                 }
             }
 
-            inst.meta.exit_code = 0; // clear failed state so the model can be reloaded
-            inst.meta.update_args(ctx_preset, bin_path);
+            for (auto & rep : inst.replicas) {
+                rep.exit_code = 0; // clear failed state so the model can be reloaded
+            }
+            inst.meta.update_args(ctx_preset, bin_path, 0, inst.meta.args);
             inst.meta.update_caps(base_params);
         }
 
@@ -1047,22 +1142,11 @@ void server_models::load_models() {
         // reload never spawns an instance
         for (const auto & [name, preset] : final_presets) {
             if (mapping.find(name) == mapping.end()) {
-                server_model_meta meta{
-                    /* source        */ get_source(name),
-                    /* preset        */ preset,
-                    /* name          */ name,
-                    /* aliases       */ {},
-                    /* tags          */ {},
-                    /* port          */ 0,
-                    /* status        */ SERVER_MODEL_STATUS_UNLOADED,
-                    /* last_used     */ 0,
-                    /* args          */ std::vector<std::string>(),
-                    /* loaded_info   */ {},
-                    /* progress      */ {},
-                    /* exit_code     */ 0,
-                    /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
-                    // /* need_download */ false,
-                };
+                server_model_meta meta;
+                meta.source       = get_source(name);
+                meta.preset       = preset;
+                meta.name         = name;
+                meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
                 add_model(std::move(meta));
             }
         }
@@ -1099,15 +1183,6 @@ void server_models::load_startup_models() {
     }
 }
 
-void server_models::update_meta(const std::string & name, const server_model_meta & meta) {
-    std::lock_guard<std::mutex> lk(mutex);
-    auto it = mapping.find(name);
-    if (it != mapping.end()) {
-        it->second.meta = meta;
-    }
-    cv.notify_all(); // notify wait_until_loading_finished
-}
-
 bool server_models::has_model(const std::string & name) {
     std::lock_guard<std::mutex> lk(mutex);
     if (mapping.find(name) != mapping.end()) {
@@ -1121,7 +1196,68 @@ bool server_models::has_model(const std::string & name) {
     return false;
 }
 
-std::optional<server_model_meta> server_models::get_meta(const std::string & name) {
+// aggregate the replica runtime state into the public view; caller must hold mutex
+static server_model_view make_view(const server_models::instance_t & inst) {
+    server_model_view view;
+    view.meta     = inst.meta;
+    view.memory   = inst.memory;
+    view.replicas = inst.replicas;
+    view.args     = inst.meta.args;
+
+    size_t n_loaded = 0;
+    for (const auto & rep : inst.replicas) {
+        view.running = view.running || rep.is_running();
+        if (rep.is_failed()) {
+            view.failed    = true;
+            view.exit_code = rep.exit_code;
+        }
+        if (rep.status == SERVER_MODEL_STATUS_LOADED || rep.status == SERVER_MODEL_STATUS_SLEEPING) {
+            n_loaded++;
+        }
+    }
+
+    // any replica loaded wins, then any loading, else the LRU-most replica's state
+    if (n_loaded > 0) {
+        view.status = SERVER_MODEL_STATUS_LOADED;
+    } else {
+        bool any_loading = false;
+        int64_t lru_used = 0;
+        view.status = SERVER_MODEL_STATUS_UNLOADED;
+        for (const auto & rep : inst.replicas) {
+            if (rep.status == SERVER_MODEL_STATUS_LOADING) {
+                any_loading = true;
+            }
+            if (rep.status != SERVER_MODEL_STATUS_UNLOADED
+                    && (view.status == SERVER_MODEL_STATUS_UNLOADED || rep.last_used < lru_used)) {
+                view.status = rep.status;
+                lru_used    = rep.last_used;
+            }
+        }
+        if (any_loading) {
+            view.status = SERVER_MODEL_STATUS_LOADING;
+        }
+    }
+
+    // display args: a rendered replica arg set when there are several replicas (ports differ)
+    if (inst.replicas.size() > 1) {
+        for (const auto & rep : inst.replicas) {
+            if (!rep.args.empty()) {
+                view.args = rep.args;
+                break;
+            }
+        }
+    }
+
+    for (const auto & rep : inst.replicas) {
+        if (rep.is_ready_or_sleep() && !rep.loaded_info.is_null()) {
+            view.loaded_info = rep.loaded_info;
+            break;
+        }
+    }
+    return view;
+}
+
+std::optional<server_model_view> server_models::get_view(const std::string & name) {
     std::unique_lock<std::mutex> lk(mutex);
     if (need_reload) {
         lk.unlock();
@@ -1130,18 +1266,21 @@ std::optional<server_model_meta> server_models::get_meta(const std::string & nam
     }
 
     auto it = mapping.find(name);
-    if (it != mapping.end()) {
-        return it->second.meta;
-    }
-    for (const auto & [key, inst] : mapping) {
-        if (inst.meta.aliases.count(name)) {
-            return inst.meta;
+    if (it == mapping.end()) {
+        for (auto it2 = mapping.begin(); it2 != mapping.end(); ++it2) {
+            if (it2->second.meta.aliases.count(name)) {
+                it = it2;
+                break;
+            }
         }
     }
-    return std::nullopt;
+    if (it == mapping.end()) {
+        return std::nullopt;
+    }
+    return make_view(it->second);
 }
 
-std::vector<server_model_meta> server_models::get_all_meta() {
+std::vector<server_model_view> server_models::get_all_views() {
     std::unique_lock<std::mutex> lk(mutex);
     if (need_reload) {
         lk.unlock();
@@ -1149,10 +1288,10 @@ std::vector<server_model_meta> server_models::get_all_meta() {
         lk.lock();
     }
 
-    std::vector<server_model_meta> result;
+    std::vector<server_model_view> result;
     result.reserve(mapping.size());
     for (const auto & [name, inst] : mapping) {
-        result.push_back(inst.meta);
+        result.push_back(make_view(inst));
     }
     return result;
 }
@@ -1162,6 +1301,62 @@ void server_models::load(const std::string & name) {
 }
 
 void server_models::load(const std::string & name, const load_options & opts) {
+    // download children never use replicas: they run on replica 0
+    if (opts.custom_meta.has_value()) {
+        load_replica(name, 0, opts);
+        return;
+    }
+    if (!has_model(name)) {
+        throw std::runtime_error("model name=" + name + " is not found");
+    }
+
+    // first UNLOADED replica with a free device, subject to the placement rules
+    int rid = -1;
+    {
+        std::unique_lock<std::mutex> lk(mutex);
+        cv.wait(lk, [this]() { return !is_reloading; });
+        auto & inst = mapping[name];
+        std::vector<std::string> occupied;
+        size_t n_loaded = 0;
+        for (const auto & [other_name, other] : mapping) {
+            for (const auto & r : other.replicas) {
+                if (r.is_running() && !r.device.empty()) {
+                    occupied.push_back(r.device);
+                }
+            }
+        }
+        for (const auto & r : inst.replicas) {
+            if (r.is_running()) {
+                n_loaded++;
+            }
+        }
+        std::vector<int> excluded;
+        for (const auto & r : inst.replicas) {
+            if (sched->has_queue_entry(name, r.id)) {
+                excluded.push_back(r.id);
+            }
+        }
+        rid = server_place_replica(inst.replicas, occupied, std::max(1, base_params.model_dupe_max), n_loaded, excluded);
+        if (rid < 0) {
+            // nothing placeable: any UNLOADED replica, the spawn backstop checks devices
+            for (const auto & r : inst.replicas) {
+                if (r.status != SERVER_MODEL_STATUS_UNLOADED || stopping_models.count(server_replica_key(name, r.id))
+                        || std::find(excluded.begin(), excluded.end(), r.id) != excluded.end()) {
+                    continue;
+                }
+                rid = r.id;
+                break;
+            }
+        }
+    }
+    if (rid < 0) {
+        SRV_INF("model %s is not ready\n", name.c_str());
+        return;
+    }
+    load_replica(name, rid, opts);
+}
+
+void server_models::load_replica(const std::string & name, int replica_id, const load_options & opts) {
     // the fake load time of a model; a download worker loads none
     if (debug_fake_timing && opts.role == SERVER_ROLE_INSTANCE) {
         // do not hold the mutex here, other requests must keep making progress
@@ -1173,7 +1368,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
             throw std::runtime_error("model name=" + name + " is not found");
         }
         if (opts.role == SERVER_ROLE_INSTANCE) {
-            sched->make_room(name);
+            sched->make_room(name, replica_id);
         }
     }
 
@@ -1189,14 +1384,13 @@ void server_models::load(const std::string & name, const load_options & opts) {
     if (opts.role == SERVER_ROLE_DOWNLOAD) {
         auto it = mapping.find(name);
         if (it != mapping.end()) {
-            const auto & cur = it->second.meta;
-            if (cur.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADING) {
                 throw std::invalid_argument("model '" + name + "' is already downloading");
             }
-            if (cur.is_running()) {
+            if (instance_running(it->second)) {
                 throw std::invalid_argument("model '" + name + "' is running, unload it first");
             }
-            if (cur.source != SERVER_MODEL_SOURCE_CACHE) {
+            if (it->second.meta.source != SERVER_MODEL_SOURCE_CACHE) {
                 throw std::invalid_argument("model '" + name + "' already exists");
             }
             SRV_INF("resuming download for model '%s'\n", name.c_str());
@@ -1205,7 +1399,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
         // two downloads writing the same partial would interleave their bytes
         for (const auto & d : unfinished_downloads.get_all()) {
             auto other = mapping.find(d.model);
-            if (d.model == name || other == mapping.end() || other->second.meta.status != SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (d.model == name || other == mapping.end() || instance_download_status(other->second) != SERVER_MODEL_STATUS_DOWNLOADING) {
                 continue;
             }
             for (const auto & p : d.partials) {
@@ -1219,9 +1413,19 @@ void server_models::load(const std::string & name, const load_options & opts) {
         }
     }
 
+    if (opts.custom_meta.has_value() && mapping.find(name) == mapping.end()) {
+        // a download of a model not in the list yet: one replica slot on child role
+        instance_t inst;
+        inst.meta = *opts.custom_meta;
+        inst.replicas.resize(1);
+        inst.replicas[0].id = 0;
+        mapping[name] = std::move(inst);
+    }
+
     auto meta = opts.custom_meta.has_value() ? *opts.custom_meta : mapping[name].meta;
-    if (meta.status != SERVER_MODEL_STATUS_UNLOADED) {
-        SRV_INF("model %s is not ready\n", name.c_str());
+    auto & rep = mapping[name].replicas[replica_id];
+    if (rep.status != SERVER_MODEL_STATUS_UNLOADED) {
+        SRV_INF("model %s replica %d is not ready\n", name.c_str(), replica_id);
         return;
     }
 
@@ -1230,34 +1434,62 @@ void server_models::load(const std::string & name, const load_options & opts) {
     // releasing its lock and this lock_guard acquiring allows multiple
     // threads to each observe capacity and all proceed to load.
     // Download workers do not use models_max slots.
-    if (opts.role == SERVER_ROLE_INSTANCE && sched->limits_exceeded(lk, name, /* verbose */ false)) {
+    if (opts.role == SERVER_ROLE_INSTANCE && sched->limits_exceeded(lk, name, replica_id, /* verbose */ false)) {
         throw std::runtime_error("model limit reached, try again later");
     }
 
-    // prepare new instance info
-    instance_t inst;
-    inst.meta             = meta;
-    inst.meta.port        = common_http_get_free_port();
-    inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
-    inst.meta.loaded_info = json{};
-    inst.meta.last_used   = ggml_time_ms();
+    // device exclusivity backstop: placement prevents this in the normal path
+    if (opts.role == SERVER_ROLE_INSTANCE && !rep.device.empty()) {
+        for (const auto & [other_name, other_inst] : mapping) {
+            for (const auto & other : other_inst.replicas) {
+                if (other.device != rep.device || !other.is_running()) {
+                    continue;
+                }
+                if (other_name == name && other.id == replica_id) {
+                    continue;
+                }
+                throw std::runtime_error("device " + rep.device + " is occupied by replica " + server_replica_key(other_name, other.id));
+            }
+        }
+    }
 
-    if (inst.meta.port <= 0) {
+    // prepare the replica
+    rep.port        = common_http_get_free_port();
+    rep.status      = SERVER_MODEL_STATUS_LOADING;
+    rep.loaded_info = json{};
+    rep.last_used   = ggml_time_ms();
+    rep.last_active = rep.last_used;
+
+    if (rep.port <= 0) {
         throw std::runtime_error("failed to get a port number");
     }
 
-    inst.subproc = std::make_shared<server_subproc>();
+    rep.subproc = std::make_shared<server_subproc>();
     {
-        SRV_INF("spawning server instance with name=%s on port %d\n", inst.meta.name.c_str(), inst.meta.port);
+        SRV_INF("spawning server instance with name=%s on port %d for replica %d\n", meta.name.c_str(), rep.port, replica_id);
 
-        inst.meta.update_args(ctx_preset, bin_path); // render args
+        meta.update_args(ctx_preset, bin_path, rep.port, rep.args); // render args
 
-        std::vector<std::string> child_args = inst.meta.args; // copy
+        std::vector<std::string> child_args = rep.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
+        if (opts.role == SERVER_ROLE_INSTANCE) {
+            // per-replica overrides reach this child only; the child's own arg parse
+            // sees them as defaults, an explicit preset value wins
+            if (!rep.device.empty()) {
+                set_child_env(child_env, "LLAMA_ARG_DEVICE", rep.device);
+            }
+            if (!base_params.model_dupe_cpu_range.empty()) {
+                set_child_env(child_env, "LLAMA_ARG_CPU_RANGE", base_params.model_dupe_cpu_range);
+            }
+            if (!base_params.model_dupe_cpu_range_batch.empty()) {
+                set_child_env(child_env, "LLAMA_ARG_CPU_RANGE_BATCH", base_params.model_dupe_cpu_range_batch);
+            }
+        }
+
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
-            inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
+            rep.status = SERVER_MODEL_STATUS_DOWNLOADING;
             child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_DOWNLOAD));
             child_env.push_back("LLAMA_ARG_HF_REPO=" + name);
 
@@ -1283,11 +1515,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
         for (const auto & arg : child_args) {
             SRV_INF("  %s\n", arg.c_str());
         }
-        inst.meta.args = child_args; // save for debugging
+        rep.args = child_args; // save for debugging
 
         // the child writes its commands to stdout and its logs to stderr
         int options = subprocess_option_no_window;
-        if (!inst.subproc->sproc.create(child_args, options, child_env)) {
+        if (!rep.subproc->sproc.create(child_args, options, child_env)) {
             throw std::runtime_error("failed to spawn server instance");
         }
     }
@@ -1297,43 +1529,53 @@ void server_models::load(const std::string & name, const load_options & opts) {
         unfinished_downloads.add({ name, opts.sidecars, opts.partials });
     }
 
-    // old process should have exited already, but just in case, we clean it up here
-    {
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.subproc && it->second.subproc->is_alive()) {
-            SRV_WRN("old process for model name=%s is still alive, this is unexpected\n", name.c_str());
-            it->second.subproc->terminate(); // force kill
-        }
-    }
-
     notify_sse("model_status", name, {
-        {"status", server_model_status_to_string(inst.meta.status)},
+        {"status", server_model_status_to_string(rep.status)},
+        {"replica", replica_id},
     });
 
-    auto proc = inst.subproc;
-    int  port = inst.meta.port;
-    mapping[name] = std::move(inst);
+    auto proc = rep.subproc;
     if (opts.role == SERVER_ROLE_INSTANCE) {
-        sched->on_spawned(lk, name);
+        metric_replica_spawned.fetch_add(1);
+        sched->on_spawned(lk, name, replica_id);
     }
-    monitor->watch(name, proc, opts.role, port);
+    monitor->watch(name, proc, opts.role, rep.port, 0, replica_id);
     cv.notify_all();
 }
 
-void server_models::request_stop(const std::string & name, bool send_exit) {
+void server_models::request_stop(const std::string & name, int replica_id, bool send_exit) {
     auto it = mapping.find(name);
-    if (it == mapping.end() || stopping_models.count(name)) {
+    if (it == mapping.end() || stopping_models.count(server_replica_key(name, replica_id))) {
         return;
     }
-    stopping_models.insert(name);
-    monitor->stop(name, it->second.meta.stop_timeout, send_exit);
+    stopping_models.insert(server_replica_key(name, replica_id));
+    monitor->stop(name, replica_id, it->second.meta.stop_timeout, send_exit);
 }
 
 void server_models::watch_child(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after) {
     monitor->watch(name, std::move(proc), role, port, kill_after);
 }
 
-void server_models::on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int exit_code) {
+void server_models::evict_replica(const std::string & name, int replica_id, const std::string & owner_hash) {
+    // persist the session state before the context goes away, then drop the binding
+    if (session_store && !owner_hash.empty()) {
+        json state = json{};
+        session_store->persist(name, replica_id, owner_hash, state);
+    }
+    SRV_INF("evicting replica key=%s owner=[%s] for a queued request\n",
+            server_replica_key(name, replica_id).c_str(), owner_hash.c_str());
+    metric_replica_evicted.fetch_add(1);
+    conv_models.forget_replica(name, replica_id);
+    {
+        auto it = mapping.find(name);
+        if (it != mapping.end()) {
+            it->second.replicas[replica_id].owner_hash.clear();
+        }
+    }
+    request_stop(name, replica_id);
+}
+
+void server_models::on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int replica_id, int exit_code) {
     if (role == SERVER_ROLE_MEASURE) {
         sched->on_measure_exit(name, proc, exit_code);
         return;
@@ -1341,49 +1583,104 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
     {
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
-        if (it == mapping.end() || it->second.subproc != proc) {
-            stopping_models.erase(name);
-            return; // entry erased, or a newer instance took the name
+        if (it == mapping.end() || it->second.replicas[replica_id].subproc != proc) {
+            stopping_models.erase(server_replica_key(name, replica_id));
+            return; // entry erased, or a newer instance took the replica
         }
+        // the dead replica owns no session anymore: parked requests fail their ticket check
+        conv_models.forget_replica(name, replica_id);
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
         // instance will be cleaned up on next load_models() call
         std::lock_guard<std::mutex> lk(mutex);
-        stopping_models.erase(name);
+        stopping_models.erase(server_replica_key(name, replica_id));
         cv.notify_all();
     } else {
-        update_status(name, {
+        update_status(name, replica_id, {
             SERVER_MODEL_STATUS_UNLOADED,
             exit_code
         });
+
+        // --model-dupe-min keeps replicas loaded: re-spawn a crashed one, with a backoff
+        if (base_params.model_dupe_min > 0) {
+            std::lock_guard<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it != mapping.end()) {
+                size_t n_running = 0;
+                for (const auto & rep : it->second.replicas) {
+                    if (rep.is_running()) {
+                        n_running++;
+                    }
+                }
+                auto & rep = it->second.replicas[replica_id];
+                const int64_t now = ggml_time_ms();
+                if (n_running < (size_t) base_params.model_dupe_min
+                        && now - rep.last_respawn_ms > 5000) {
+                    rep.last_respawn_ms = now;
+                    std::thread([this, name, replica_id]() {
+                        try {
+                            load_replica(name, replica_id, load_options{});
+                        } catch (const std::exception & e) {
+                            SRV_WRN("re-spawn of replica %s failed: %s\n",
+                                    server_replica_key(name, replica_id).c_str(), e.what());
+                        }
+                    }).detach();
+                }
+            }
+        }
     }
 }
 
 void server_models::unload(const std::string & name) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
-    if (it != mapping.end()) {
-        if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
-            SRV_INF("cancelling download for model name=%s\n", name.c_str());
-            it->second.download_stop_requested = true;
-            it->second.request_exit();
-            // for convenience, we wait the status change here
-            wait(lk, name, [](const server_model_meta & new_meta) {
-                return new_meta.status != SERVER_MODEL_STATUS_DOWNLOADING;
-            });
-        } else if (it->second.meta.is_running()) {
-            SRV_INF("stopping model instance name=%s\n", name.c_str());
-            bool loading = it->second.meta.status == SERVER_MODEL_STATUS_LOADING;
-            if (loading) {
-                // special case: if model is in loading state, unloading means force-killing it
-                SRV_WRN("model name=%s is still loading, force-killing\n", name.c_str());
-                it->second.subproc->terminate();
-            }
-            request_stop(name, !loading);
-            // status change will be handled by the monitor
-        } else {
-            SRV_WRN("model instance name=%s is not running\n", name.c_str());
+    if (it == mapping.end()) {
+        return;
+    }
+    if (instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADING) {
+        SRV_INF("cancelling download for model name=%s\n", name.c_str());
+        auto & rep = it->second.replicas[0];
+        rep.download_stop_requested = true;
+        rep.request_exit();
+        // for convenience, we wait the status change here
+        wait(lk, name, [](const instance_t & inst) {
+            return instance_download_status(inst) != SERVER_MODEL_STATUS_DOWNLOADING;
+        });
+        return;
+    }
+    if (!instance_running(it->second)) {
+        SRV_WRN("model instance name=%s is not running\n", name.c_str());
+        return;
+    }
+    // stop replicas down to --model-dupe-min, LRU first
+    SRV_INF("stopping model instance name=%s\n", name.c_str());
+    std::vector<int> order;
+    for (auto & rep : it->second.replicas) {
+        order.push_back(rep.id);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return it->second.replicas[a].last_used > it->second.replicas[b].last_used;
+    });
+    size_t n_running = 0;
+    for (const auto & rep : it->second.replicas) {
+        if (rep.is_running()) {
+            n_running++;
         }
+    }
+    for (int rid : order) {
+        auto & rep = it->second.replicas[rid];
+        if (!rep.is_running() || n_running <= (size_t) std::max(0, base_params.model_dupe_min)) {
+            continue;
+        }
+        bool loading = rep.status == SERVER_MODEL_STATUS_LOADING;
+        if (loading) {
+            // special case: if the replica is in loading state, unloading means force-killing it
+            SRV_WRN("model name=%s replica=%d is still loading, force-killing\n", name.c_str(), rid);
+            rep.subproc->terminate();
+        }
+        request_stop(name, rid, !loading);
+        n_running--;
+        // status change will be handled by the monitor
     }
 }
 
@@ -1391,17 +1688,22 @@ void server_models::unload_all() {
     std::unique_lock<std::mutex> lk(mutex);
     sched->cancel_measurements(lk);
     for (auto & [name, inst] : mapping) {
-        if (inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+        if (instance_download_status(inst) == SERVER_MODEL_STATUS_DOWNLOADING) {
             SRV_INF("cancelling download for model name=%s\n", name.c_str());
-            inst.download_stop_requested = true;
-            inst.request_exit();
-        } else if (inst.meta.is_running()) {
-            SRV_INF("stopping model instance name=%s\n", name.c_str());
-            bool loading = inst.meta.status == SERVER_MODEL_STATUS_LOADING;
-            if (loading) {
-                inst.subproc->terminate();
+            auto & rep = inst.replicas[0];
+            rep.download_stop_requested = true;
+            rep.request_exit();
+        }
+        for (auto & rep : inst.replicas) {
+            if (!rep.is_running()) {
+                continue;
             }
-            request_stop(name, !loading);
+            SRV_INF("stopping model instance name=%s replica=%d\n", name.c_str(), rep.id);
+            bool loading = rep.status == SERVER_MODEL_STATUS_LOADING;
+            if (loading) {
+                rep.subproc->terminate();
+            }
+            request_stop(name, rep.id, !loading);
         }
     }
     // wait for every child to exit, the monitor force-kills the ones that ignore the exit command
@@ -1410,7 +1712,7 @@ void server_models::unload_all() {
             return false;
         }
         for (const auto & [name, inst] : mapping) {
-            if (inst.meta.is_running() || inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (instance_running(inst) || instance_download_status(inst) == SERVER_MODEL_STATUS_DOWNLOADING) {
                 return false;
             }
         }
@@ -1418,18 +1720,18 @@ void server_models::unload_all() {
     });
 }
 
-void server_models::update_status(const std::string & name, const update_status_args & args) {
+void server_models::update_status(const std::string & name, int replica_id, const update_status_args & args) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
-        auto & meta = it->second.meta;
-        meta.status      = args.status;
-        meta.exit_code   = args.exit_code;
+        auto & rep = it->second.replicas[replica_id];
+        rep.status    = args.status;
+        rep.exit_code = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
-            stopping_models.erase(name);
+            stopping_models.erase(server_replica_key(name, replica_id));
         }
         if (!args.loaded_info.is_null()) {
-            meta.loaded_info = args.loaded_info;
+            rep.loaded_info = args.loaded_info;
             // the child replaces both arrays in full; a bad or missing value changes nothing
             if (args.loaded_info.contains("architecture") && args.loaded_info.at("architecture").is_object()) {
                 const json & child_arch = args.loaded_info.at("architecture");
@@ -1447,21 +1749,34 @@ void server_models::update_status(const std::string & name, const update_status_
                         modalities.push_back(m.get<std::string>());
                     }
                     if (valid) {
-                        meta.architecture[key] = std::move(modalities);
+                        it->second.meta.architecture[key] = std::move(modalities);
                     }
                 }
             }
         }
         if (!args.progress.is_null()) {
-            meta.progress = args.progress;
+            rep.progress = args.progress;
         }
         switch (args.status) {
-            case SERVER_MODEL_STATUS_LOADED:   sched->on_ready(lk, name, args.memory); break;
-            case SERVER_MODEL_STATUS_SLEEPING: sched->on_sleeping(lk, name);           break;
-            case SERVER_MODEL_STATUS_UNLOADED: sched->on_unloaded(lk, name);           break;
-            default:                                                                   break;
+            case SERVER_MODEL_STATUS_LOADED:   sched->on_ready(lk, name, replica_id, args.memory); break;
+            case SERVER_MODEL_STATUS_SLEEPING: sched->on_sleeping(lk, name, replica_id);           break;
+            case SERVER_MODEL_STATUS_UNLOADED: sched->on_unloaded(lk, name, replica_id);           break;
+            default:                                                                             break;
         }
-        // a model that comes up idle or goes down changes the slot count for queued requests
+        if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
+            // effective memory describes a running instance: drop it with the last replica
+            bool any_running = false;
+            for (const auto & r : it->second.replicas) {
+                if (r.is_running()) {
+                    any_running = true;
+                    break;
+                }
+            }
+            if (!any_running) {
+                it->second.memory.effective.reset();
+            }
+        }
+        // a replica that comes up idle or goes down changes the slot count for queued requests
         sched->tick(lk);
     }
     // broadcast status change to SSE
@@ -1469,6 +1784,9 @@ void server_models::update_status(const std::string & name, const update_status_
         json data = {
             {"status", server_model_status_to_string(args.status)},
         };
+        if (it != mapping.end() && it->second.replicas.size() > 1) {
+            data["replica"] = replica_id; // admin surface only, public /v1/models stays replica-free
+        }
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             data["exit_code"] = args.exit_code;
         }
@@ -1494,11 +1812,12 @@ void server_models::update_download_progress(const std::string & name, const com
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
         if (it != mapping.end()) {
+            auto & rep = it->second.replicas[0]; // the download child runs on replica 0
             if (done) {
                 // mark the instance to be erased on next load_models() call
-                it->second.meta.status = SERVER_MODEL_STATUS_DOWNLOADED;
+                rep.status = SERVER_MODEL_STATUS_DOWNLOADED;
                 need_reload = true;
-                stopped = it->second.download_stop_requested;
+                stopped = rep.download_stop_requested;
 
                 // a download that failed keeps its tag: its partial files are still
                 // there and re-posting the tag resumes them
@@ -1506,7 +1825,7 @@ void server_models::update_download_progress(const std::string & name, const com
                     unfinished_downloads.forget(name);
                 }
             } else {
-                json & info = it->second.meta.loaded_info;
+                json & info = rep.loaded_info;
                 if (!info.contains("progress")) {
                     info["progress"] = json{};
                 }
@@ -1514,7 +1833,7 @@ void server_models::update_download_progress(const std::string & name, const com
                     {"done",  progress.downloaded},
                     {"total", progress.total},
                 };
-                curr = it->second.meta.loaded_info; // copy
+                curr = rep.loaded_info; // copy
             }
         }
     }
@@ -1546,25 +1865,35 @@ bool server_models::remove(const std::string & name) {
         throw std::runtime_error("model name=" + name + " is not removable (not from cache)");
     }
 
-    if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+    if (instance_download_status(it->second) == SERVER_MODEL_STATUS_DOWNLOADING) {
         // cancel in-flight download
         SRV_INF("cancelling download for model name=%s\n", name.c_str());
-        it->second.download_stop_requested = true;
-        it->second.request_exit();
-    } else if (it->second.meta.is_running()) {
-        // stop running instance
+        auto & rep = it->second.replicas[0];
+        rep.download_stop_requested = true;
+        rep.request_exit();
+    } else if (instance_running(it->second)) {
+        // stop running replicas
         SRV_INF("stopping model instance name=%s\n", name.c_str());
-        bool loading = it->second.meta.status == SERVER_MODEL_STATUS_LOADING;
-        if (loading) {
-            it->second.subproc->terminate();
+        for (auto & rep : it->second.replicas) {
+            if (!rep.is_running()) {
+                continue;
+            }
+            bool loading = rep.status == SERVER_MODEL_STATUS_LOADING;
+            if (loading) {
+                rep.subproc->terminate();
+            }
+            request_stop(name, rep.id, !loading);
         }
-        request_stop(name, !loading);
     }
 
-    // wait until the child is gone
-    wait(lk, name, [](const server_model_meta & meta) {
-        return meta.status == SERVER_MODEL_STATUS_UNLOADED
-            || meta.status == SERVER_MODEL_STATUS_DOWNLOADED;
+    // wait until every child is gone
+    wait(lk, name, [](const instance_t & inst) {
+        for (const auto & rep : inst.replicas) {
+            if (rep.is_running() || rep.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+                return false;
+            }
+        }
+        return true;
     });
 
     // load_models() may have erased the entry during the wait; the files go under the
@@ -1579,16 +1908,16 @@ bool server_models::remove(const std::string & name) {
     return true;
 }
 
-void server_models::wait(const std::string & name, std::function<bool(const server_model_meta &)> predicate) {
+void server_models::wait(const std::string & name, std::function<bool(const instance_t &)> predicate) {
     std::unique_lock<std::mutex> lk(mutex);
     wait(lk, name, predicate);
 }
 
-void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const server_model_meta &)> predicate) {
+void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const instance_t &)> predicate) {
     cv.wait(lk, [this, &name, &predicate]() {
         auto it = mapping.find(name);
         if (it != mapping.end()) {
-            return predicate(it->second.meta);
+            return predicate(it->second);
 
         }
         // model was removed from mapping by another code path (e.g. load_models()).
@@ -1597,45 +1926,81 @@ void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & 
     });
 }
 
-bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
+// the replica a request targets: the explicit one, or for rid < 0 the first ready
+// idle replica, falling back to the first ready one. caller must hold mutex
+static const replica_t * pick_target_replica(const server_models::instance_t & inst, int rid) {
+    if (rid >= 0 && rid < (int) inst.replicas.size()) {
+        return &inst.replicas[rid];
+    }
+    const replica_t * busy = nullptr;
+    for (const auto & rep : inst.replicas) {
+        if (!rep.is_ready_or_sleep()) {
+            continue;
+        }
+        if (rep.req_count == 0) {
+            return &rep;
+        }
+        if (!busy) {
+            busy = &rep;
+        }
+    }
+    return busy;
+}
+
+bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop, int * out_replica, bool * out_reserved) {
+    auto view = get_view(name);
+    if (!view.has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
     }
-    bool stopping;
+
+    int rid = out_replica ? *out_replica : -1;
+
+    // fast path: a ready idle replica takes requests right away
     {
         std::lock_guard<std::mutex> lk(mutex);
-        stopping = stopping_models.count(name) > 0;
-    }
-    if (!stopping && meta->is_ready()) {
-        return false; // ready for taking requests
-    }
-    if (!stopping && meta->status == SERVER_MODEL_STATUS_SLEEPING) {
-        return false; // child is sleeping but still running; new request will wake it up
+        auto it = mapping.find(name);
+        if (it != mapping.end()) {
+            const auto * rep = pick_target_replica(it->second, rid);
+            if (rep && rep->is_ready_or_sleep() && rep->req_count == 0
+                    && !stopping_models.count(server_replica_key(name, rep->id))) {
+                if (out_replica) {
+                    *out_replica = rep->id;
+                }
+                return false;
+            }
+        }
     }
 
     bool queued   = false;
     bool did_load = false;
+    int  reserved_id = -1; // replica this request holds a req_count reservation on
     {
         std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED) {
-            // the queue entry protects the model from eviction until its waiters leave
-            sched->join(lk, name);
-            sched->tick(lk);
-            queued = true;
+        if (it != mapping.end()) {
+            const auto * rep = pick_target_replica(it->second, rid);
+            if (!rep || !rep->is_ready_or_sleep() || rep->req_count > 0) {
+                // the queue entry protects the replica from eviction until its waiters leave;
+                // a ready-but-busy owner is waited on locally, it is not rebalanced
+                sched->join(lk, name, rid);
+                sched->tick(lk);
+                queued = true;
+            }
         }
     }
 
     // while queued, this is also where the load happens: the head of the queue does it
     SRV_INF("waiting until model name=%s is fully loaded...\n", name.c_str());
     std::unique_lock<std::mutex> lk(mutex);
-    auto leave_queue = [this, &queued, &lk, &name]() {
+    auto leave_queue = [this, &queued, &lk, &name, &rid]() {
         if (queued) {
-            sched->leave(lk, name);
+            sched->leave(lk, name, rid);
             queued = false;
         }
     };
+    const int64_t queue_timeout_ms = base_params.model_dupe_queue_timeout > 0
+            ? (int64_t) base_params.model_dupe_queue_timeout * 1000 : 0;
+    const int64_t queue_start_ms = ggml_time_ms();
 
     try {
         bool saw_loading = false;
@@ -1644,10 +2009,30 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             if (it == mapping.end()) {
                 break; // removed by another code path, nothing to wait for
             }
-            if (stopping_models.count(name)) {
-                // a stopping instance takes no new request, the next instance serves it
+            auto & inst = it->second;
+            const auto * rep = pick_target_replica(inst, rid);
+            if (!rep && rid >= 0) {
+                break; // the explicit replica vanished, caller reports "not running"
+            }
+            // rid < 0 with no ready replica: stay in line for a load to bring one up
+            const int target_id = rep ? rep->id : -1;
+            // with no ready replica a load in progress is only visible as LOADING: keep
+            // waiting on it instead of falling through to the UNLOADED break below
+            server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
+            if (rep) {
+                status = rep->status;
+            } else {
+                for (const auto & r : inst.replicas) {
+                    if (r.status == SERVER_MODEL_STATUS_LOADING) {
+                        status = SERVER_MODEL_STATUS_LOADING;
+                        break;
+                    }
+                }
+            }
+            if (rep && stopping_models.count(server_replica_key(name, target_id))) {
+                // a stopping replica takes no new request, the next one serves it
                 if (!queued) {
-                    sched->join(lk, name);
+                    sched->join(lk, name, rid);
                     sched->tick(lk);
                     queued = true;
                 }
@@ -1657,10 +2042,32 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 cv.wait_for(lk, std::chrono::milliseconds(200));
                 continue;
             }
-            const server_model_status status = it->second.meta.status;
-
             if (status == SERVER_MODEL_STATUS_LOADED || status == SERVER_MODEL_STATUS_SLEEPING) {
-                break;
+                if (status == SERVER_MODEL_STATUS_LOADED && rep->req_count > 0 && rep->id != reserved_id) {
+                    // busy: wait for it to go idle, on this replica when explicit
+                    if (!queued) {
+                        sched->join(lk, name, rid);
+                        sched->tick(lk);
+                        queued = true;
+                    }
+                } else {
+                    if (out_replica) {
+                        *out_replica = target_id;
+                    }
+                    // hold the slot before releasing the lock: a waiter woken by the same
+                    // notify must not also observe the replica as ready and idle
+                    auto rit = mapping.find(name);
+                    if (rit != mapping.end() && reserved_id < 0
+                            && rit->second.replicas[target_id].status == status
+                            && rit->second.replicas[target_id].req_count == 0) {
+                        rit->second.replicas[target_id].req_count++;
+                        reserved_id = target_id;
+                        if (out_reserved) {
+                            *out_reserved = true;
+                        }
+                    }
+                    break;
+                }
             }
             if (status == SERVER_MODEL_STATUS_DOWNLOADING || status == SERVER_MODEL_STATUS_DOWNLOADED) {
                 break; // do not wait on a download child
@@ -1670,7 +2077,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             } else if (status == SERVER_MODEL_STATUS_UNLOADED) {
                 if (did_load || saw_loading) {
                     // a spawn happened and the instance came back down
-                    if (it->second.meta.is_failed()) {
+                    if (rep && rep->is_failed()) {
                         throw std::runtime_error("model name=" + name + " failed to load");
                     }
                     break; // unloaded by another code path, caller reports "not running"
@@ -1686,12 +2093,16 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             }
 
             // our turn: our model is at the head, and a slot really did free up
-            if (status == SERVER_MODEL_STATUS_UNLOADED && sched->try_claim(lk, name)) {
+            if (status == SERVER_MODEL_STATUS_UNLOADED && sched->try_claim(lk, name, rid)) {
                 lk.unlock();
                 bool ok = true;
                 try {
                     SRV_INF("slot available, loading queued model name=%s\n", name.c_str());
-                    load(name);
+                    if (rid >= 0) {
+                        load_replica(name, rid, load_options{});
+                    } else {
+                        load(name);
+                    }
                     did_load = true;
                 } catch (const std::exception & e) {
                     // lost a race for the slot, stay in line and retry
@@ -1699,43 +2110,106 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     ok = false;
                 }
                 lk.lock();
-                sched->claim_done(lk, name, ok);
+                sched->claim_done(lk, name, rid, ok);
+                if (ok && reserved_id < 0) {
+                    // hold the slot from the moment the load lands, even while the child is
+                    // still LOADING: a waiter woken by the ready notify must not snatch it
+                    auto rit = mapping.find(name);
+                    if (rit != mapping.end()) {
+                        for (auto & r : rit->second.replicas) {
+                            if ((r.status == SERVER_MODEL_STATUS_LOADING || r.status == SERVER_MODEL_STATUS_LOADED)
+                                    && r.req_count == 0 && (rid < 0 || r.id == rid)) {
+                                r.req_count++;
+                                reserved_id = r.id;
+                                if (out_replica) {
+                                    *out_replica = r.id;
+                                }
+                                if (out_reserved) {
+                                    *out_reserved = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
                 sched->tick(lk);
                 continue;
+            }
+
+            // the timeout measures waiting for a turn; a load we already started is not cut off
+            if (queue_timeout_ms > 0 && !did_load && ggml_time_ms() - queue_start_ms > queue_timeout_ms) {
+                throw server_queue_timeout_error();
             }
 
             cv.wait_for(lk, std::chrono::milliseconds(200));
         }
     } catch (...) {
+        if (reserved_id >= 0) {
+            auto rit = mapping.find(name);
+            if (rit != mapping.end() && rit->second.replicas[reserved_id].req_count > 0) {
+                rit->second.replicas[reserved_id].req_count--;
+            }
+            reserved_id = -1;
+        }
         leave_queue();
         sched->tick(lk); // a slot freed for this waiter goes to the next one
         throw;
     }
     leave_queue();
 
+    if (out_replica) {
+        auto it = mapping.find(name);
+        if (it != mapping.end()) {
+            const auto * rep = pick_target_replica(it->second, rid);
+            if (rep) {
+                *out_replica = rep->id;
+            }
+        }
+    }
+
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
-        throw std::runtime_error("model name=" + name + " is not found");
+void server_models::release_reserved(const std::string & name, int replica_id) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()
+            && it->second.replicas[replica_id].req_count > 0) {
+        it->second.replicas[replica_id].req_count--;
     }
-    if (!meta->is_running()) {
-        throw std::invalid_argument("model name=" + name + " is not running");
-    }
+}
+
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, int replica_id, bool update_last_used, bool detached, bool reserved) {
+    // resolve the target replica: explicit, else the first ready idle one
+    int rid = replica_id;
     {
         std::unique_lock<std::mutex> lk(mutex);
-        if (update_last_used) {
-            mapping[name].meta.last_used = ggml_time_ms();
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            throw std::runtime_error("model name=" + name + " is not found");
         }
-        mapping[name].req_count++;
+        const auto * rep = pick_target_replica(it->second, rid);
+        if (!rep || !rep->is_running()) {
+            throw std::invalid_argument("model name=" + name + " is not running");
+        }
+        rid = rep->id;
+        if (update_last_used) {
+            it->second.replicas[rid].last_used = ggml_time_ms();
+        }
+        if (!reserved) {
+            it->second.replicas[rid].req_count++;
+        }
     }
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
-    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+    int port = 0;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        port = mapping[name].replicas[rid].port;
+    }
+    SRV_TRC("proxying request to model %s replica %d on port %d\n", name.c_str(), rid, port);
     std::string proxy_path = req.path;
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
@@ -1744,7 +2218,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             method,
             "http",
             CHILD_ADDR,
-            meta->port,
+            port,
             proxy_path,
             child_request_headers(req.headers),
             req.body,
@@ -1757,21 +2231,24 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             base_params.timeout_write
             );
 
-    proxy->cleanup = [this, name]() {
+    proxy->cleanup = [this, name, rid]() {
         std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
+        if (it != mapping.end() && it->second.replicas[rid].req_count > 0) {
+            auto & rep = it->second.replicas[rid];
+            rep.req_count--;
+            rep.last_active = ggml_time_ms();
+            if (rep.req_count == 0) {
                 sched->tick(lk);
             }
+            cv.notify_all(); // wake requests queued on this replica going idle
         }
     };
 
     return proxy;
 }
 
-void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name) {
+void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, int replica_id, bool reserved) {
     auto send_error = [&conn](const std::string & message) {
         conn.send(safe_json_to_str(json {
             {"type", "error"},
@@ -1780,19 +2257,30 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         conn.close();
     };
 
-    auto meta = get_meta(name);
-    if (!meta.has_value() || !meta->is_running()) {
-        send_error("model name=" + name + " is not running");
-        return;
-    }
+    int rid = replica_id;
+    int port = 0;
     {
         std::unique_lock<std::mutex> lk(mutex);
-        mapping[name].meta.last_used = ggml_time_ms();
-        mapping[name].req_count++;
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            send_error("model name=" + name + " is not running");
+            return;
+        }
+        const auto * rep = pick_target_replica(it->second, rid);
+        if (!rep || !rep->is_running()) {
+            send_error("model name=" + name + " is not running");
+            return;
+        }
+        rid = rep->id;
+        port = rep->port;
+        it->second.replicas[rid].last_used = ggml_time_ms();
+        if (!reserved) {
+            it->second.replicas[rid].req_count++;
+        }
     }
-    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying websocket to model %s replica %d on port %d\n", name.c_str(), rid, port);
 
-    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(meta->port) + req.path;
+    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(port) + req.path;
     if (!req.query_string.empty()) {
         url += '?' + req.query_string;
     }
@@ -1839,15 +2327,18 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
 
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
-    if (it != mapping.end() && it->second.req_count > 0) {
-        it->second.req_count--;
-        if (it->second.req_count == 0) {
+    if (it != mapping.end() && it->second.replicas[rid].req_count > 0) {
+        auto & rep = it->second.replicas[rid];
+        rep.req_count--;
+        rep.last_active = ggml_time_ms();
+        if (rep.req_count == 0) {
             sched->tick(lk);
         }
+        cv.notify_all();
     }
 }
 
-void server_models::handle_child_state(const std::string & name, const std::string & raw_input) {
+void server_models::handle_child_state(const std::string & name, int replica_id, const std::string & raw_input) {
     server_state state;
     json payload;
 
@@ -1869,7 +2360,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                     std::lock_guard<std::mutex> lk(mutex);
                     auto it = mapping.find(name);
                     if (it != mapping.end()) {
-                        return it->second.request_exit();
+                        return it->second.replicas[0].request_exit();
                     }
                 };
                 if (result == "download_finished") {
@@ -1888,7 +2379,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
             } break;
         case SERVER_STATE_LOADING:
             {
-                update_status(name, {
+                update_status(name, replica_id, {
                     SERVER_MODEL_STATUS_LOADING,
                     0,
                     nullptr, // no loaded_info yet
@@ -1911,7 +2402,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                     }
                     info.erase("memory");
                 }
-                update_status(name, {
+                update_status(name, replica_id, {
                     SERVER_MODEL_STATUS_LOADED,
                     0,
                     // note: payload can be empty if this is a wakeup from sleep
@@ -1922,7 +2413,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
             } break;
         case SERVER_STATE_SLEEPING:
             {
-                update_status(name, { SERVER_MODEL_STATUS_SLEEPING });
+                update_status(name, replica_id, { SERVER_MODEL_STATUS_SLEEPING });
             } break;
         default:
             // should never happen, but just in case
@@ -1930,9 +2421,165 @@ void server_models::handle_child_state(const std::string & name, const std::stri
     }
 }
 
+void server_models::bind_owner(const std::string & name, int replica_id, const std::string & key) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end()) {
+        it->second.replicas[replica_id].owner_hash = key;
+    }
+}
+
+void server_models::unbind_owner(const std::string & name, int replica_id, const std::string & key) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end() && it->second.replicas[replica_id].owner_hash == key) {
+        it->second.replicas[replica_id].owner_hash.clear();
+    }
+}
+
+void server_models::release_session(const std::string & key) {
+    if (key.empty()) {
+        return;
+    }
+    auto entry = conv_models.lookup(key);
+    conv_models.forget(key);
+    if (!entry.has_value() || entry->replica_id < 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(entry->model);
+    if (it != mapping.end() && it->second.replicas[entry->replica_id].owner_hash == key) {
+        it->second.replicas[entry->replica_id].owner_hash.clear();
+    }
+}
+
+int server_models::place_replica(const std::string & name, const std::string & key) {
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end()) {
+        return -1;
+    }
+    auto & inst = it->second;
+
+    // devices held by live replicas of any model
+    std::vector<std::string> occupied;
+    size_t n_loaded = 0;
+    for (const auto & [other_name, other] : mapping) {
+        for (const auto & r : other.replicas) {
+            if (r.is_running()) {
+                if (!r.device.empty()) {
+                    occupied.push_back(r.device);
+                }
+                if (other_name == name) {
+                    n_loaded++;
+                }
+            }
+        }
+    }
+
+    // a replica with a queued waiter or an in-flight load is spoken for, even while it
+    // still reads UNLOADED (the spawn happens under the load queue, not here)
+    std::vector<int> excluded;
+    for (const auto & r : inst.replicas) {
+        if (sched->has_queue_entry(name, r.id)) {
+            excluded.push_back(r.id);
+        }
+    }
+    int rid = server_place_replica(inst.replicas, occupied, std::max(1, base_params.model_dupe_max), n_loaded, excluded);
+    if (rid >= 0) {
+        return rid;
+    }
+
+    // nothing free: evict the LRU idle replica (persist hook inside), it gets re-spawned over
+    auto victim = sched->pick_victim(lk);
+    if (victim.empty()) {
+        return -1; // everything busy, the caller queues
+    }
+    evict_replica(victim.name, victim.replica_id, victim.owner_hash);
+
+    // wait for the exit to be recorded before the caller binds its session on this replica:
+    // the exit handler forgets the replica's tracker entries, which would erase the fresh
+    // binding and fail the ticket check
+    const std::string victim_key = server_replica_key(victim.name, victim.replica_id);
+    const int64_t deadline = ggml_time_ms() + 30000;
+    while (ggml_time_ms() < deadline) {
+        auto vit = mapping.find(victim.name);
+        if (vit != mapping.end()
+                && !vit->second.replicas[victim.replica_id].is_running()
+                && stopping_models.count(victim_key) == 0) {
+            break;
+        }
+        cv.wait_for(lk, std::chrono::milliseconds(100));
+    }
+    return victim.replica_id;
+}
+
+void server_models::log_placement(const std::string & key, const std::string & name, int replica_id) {
+    std::string device;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it != mapping.end()) {
+            device = it->second.replicas[replica_id].device;
+        }
+    }
+    SRV_INF("Session [%s] -> Model [%s] -> Replica [%d] -> Device [%s] at [%" PRId64 "]\n",
+            key.c_str(), name.c_str(), replica_id, device.c_str(), ggml_time_ms());
+}
+
+void server_models::command_replica_sleep(const std::string & name, const replica_t & rep) {
+    // persist before the context goes away, ownership is kept across sleep
+    if (session_store && !rep.owner_hash.empty()) {
+        json state = json{};
+        session_store->persist(name, rep.id, rep.owner_hash, state);
+    }
+    metric_replica_sleep.fetch_add(1);
+    monitor->sleep(name, rep.id);
+}
+
+void server_models::dupe_sleep_loop() {
+    while (!dupe_sleep_stop.load()) {
+        std::unique_lock<std::mutex> lk(mutex);
+        cv.wait_for(lk, std::chrono::milliseconds(500));
+        const int64_t idle_ms = (int64_t) base_params.model_dupe_sleep_idle_seconds * 1000;
+        if (idle_ms <= 0) {
+            continue;
+        }
+        const int64_t now = ggml_time_ms();
+        for (auto & [name, inst] : mapping) {
+            // replicas at or below --model-dupe-min are never slept
+            size_t n_running = 0;
+            for (const auto & rep : inst.replicas) {
+                if (rep.is_running()) {
+                    n_running++;
+                }
+            }
+            if ((int) n_running <= base_params.model_dupe_min) {
+                continue;
+            }
+            for (auto & rep : inst.replicas) {
+                if (rep.status != SERVER_MODEL_STATUS_LOADED || rep.req_count != 0) {
+                    continue;
+                }
+                if (stopping_models.count(server_replica_key(name, rep.id))) {
+                    continue;
+                }
+                if (sched->find_any(name)) {
+                    continue; // a queued request wants this model
+                }
+                if (now - rep.last_active <= idle_ms) {
+                    continue;
+                }
+                command_replica_sleep(name, rep);
+            }
+        }
+    }
+}
+
 //
 // server_models_routes
 //
+
 
 // RAII wrapper similar to server_response_reader, but doesn't use server_queue
 static std::atomic<int> sse_client_id_counter = 0;
@@ -1985,18 +2632,47 @@ static bool router_validate_model(std::string & name, server_models & models, bo
         res_err(res, format_error_response("model name is missing from the request", ERROR_TYPE_INVALID_REQUEST));
         return false;
     }
-    auto meta = models.get_meta(name);
-    if (!meta.has_value()) {
+    auto view = models.get_view(name);
+    if (!view.has_value()) {
         res_err(res, format_error_response(string_format("model '%s' not found", name.c_str()), ERROR_TYPE_INVALID_REQUEST));
         return false;
     }
     // resolve alias to canonical model name
-    name = meta->name;
-    if (!models_autoload && !meta->is_running()) {
+    name = view->meta.name;
+    if (!models_autoload && !view->running) {
         res_err(res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
         return false;
     }
     return true;
+}
+
+// case-insensitive scan for one header name, same contract as
+// server_stream_conv_id_from_headers but with a configurable name
+static std::string conv_id_from_headers_named(const std::map<std::string, std::string> & headers, const std::string & target) {
+    std::string lower_target = target;
+    for (auto & c : lower_target) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    for (const auto & [hk, hv] : headers) {
+        if (hk.size() != lower_target.size()) {
+            continue;
+        }
+        bool match = true;
+        for (size_t i = 0; i < hk.size(); ++i) {
+            char c = hk[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = char(c + 32);
+            }
+            if (c != lower_target[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return hv;
+        }
+    }
+    return std::string();
 }
 
 static bool is_autoload(const common_params & params, const server_http_req & req) {
@@ -2028,23 +2704,33 @@ static std::string encode_qs(const std::string & in) {
 }
 
 // resolve the child that owns a conversation's stream session via the conv_id -> model map
-// populated when the POST was routed. single map lookup then a meta lookup, no polling, no
-// parsing of the conv id. returns nullopt when nothing maps, the caller answers not found and
-// the client recovers
-static std::optional<server_model_meta> resolve_child_for_conv(
+// populated when the POST was routed. single map lookup on the hashed session key, then the
+// owning replica's port, no polling and no parsing of the conv id. returns nullopt when nothing
+// maps, the caller answers not found and the client recovers
+struct conv_owner_t {
+    std::string name;
+    int         replica_id;
+    int         port;
+};
+
+static std::optional<conv_owner_t> resolve_child_for_conv(
         server_models & models, const std::string & conversation_id) {
     if (conversation_id.empty()) {
         return std::nullopt;
     }
-    auto tracked = models.conv_models.lookup(conversation_id);
+    auto tracked = models.conv_models.lookup(server_session_key_of(conversation_id));
     if (!tracked.has_value()) {
         return std::nullopt;
     }
-    auto meta = models.get_meta(*tracked);
-    if (meta.has_value() && meta->is_ready()) {
-        return meta;
+    auto view = models.get_view(tracked->model);
+    if (!view.has_value() || tracked->replica_id < 0 || tracked->replica_id >= (int) view->replicas.size()) {
+        return std::nullopt; // legacy -1 entries have no fixed owner child
     }
-    return std::nullopt;
+    const auto & rep = view->replicas[tracked->replica_id];
+    if (!rep.is_ready_or_sleep()) {
+        return std::nullopt;
+    }
+    return conv_owner_t { view->meta.name, tracked->replica_id, rep.port };
 }
 
 void server_models_routes::init_routes() {
@@ -2091,10 +2777,12 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
+        int rid = -1;
+        bool reserved = false;
         if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
+            models.ensure_model_ready(name, req.should_stop, &rid, &reserved);
         }
-        return models.proxy_request(req, method, name, false);
+        return models.proxy_request(req, method, name, rid, false, false, reserved);
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
@@ -2109,10 +2797,12 @@ void server_models_routes::init_routes() {
             conn.close();
             return;
         }
+        int rid = -1;
+        bool reserved = false;
         if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
+            models.ensure_model_ready(name, req.should_stop, &rid, &reserved);
         }
-        models.proxy_ws(req, conn, name);
+        models.proxy_ws(req, conn, name, rid, reserved);
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -2124,42 +2814,103 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        // remember which child serves this conversation so the stream routes can route straight
-        // to it without polling, keyed on the exact conv id from the header. registered before
-        // the load wait so a stop issued while the model loads can erase the entry and cancel
-        // this request instead of leaving an orphan generation
-        std::string conv_id = server_stream_conv_id_from_headers(req.headers);
-        uint64_t ticket = models.conv_models.remember(conv_id, name);
-        // a dead socket must not cancel a session request, only a stop does (checked right below)
+
+        // the session key is the hashed, length-limited header value; the raw value is
+        // never stored or logged
+        std::string key = models.session_key_of(
+                conv_id_from_headers_named(req.headers, params.model_dupe_session_header));
+
+        if (params.model_dupe_affinity && !key.empty()) {
+            // ttl expiry releases the entry and the owner binding it held
+            if (auto stale = models.conv_models.take_if_expired(key, ggml_time_ms())) {
+                models.unbind_owner(stale->model, stale->replica_id, key);
+            }
+            // affinity hit: the owning replica serves the session again
+            auto entry = models.conv_models.lookup(key);
+            if (entry.has_value() && entry->model == name && entry->replica_id >= 0) {
+                auto view = models.get_view(name);
+                if (view.has_value() && entry->replica_id < (int) view->replicas.size()
+                        && view->replicas[entry->replica_id].is_ready_or_sleep()) {
+                    uint64_t ticket = models.conv_models.remember(key, name, entry->replica_id);
+                    auto should_stop = ticket == 0 ? req.should_stop : nullptr;
+                    int rid = entry->replica_id;
+                    bool reserved = false;
+                    bool waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
+                    if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
+                        models.release_reserved(name, rid);
+                        res_err(error_res, format_error_response(
+                                "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
+                        return error_res;
+                    }
+                    models.log_placement(key, name, rid);
+                    models.metric_affinity_hits.fetch_add(1);
+                    return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved);
+                }
+                // owner dead or unloaded: fall through to placement
+            }
+
+            // new or orphaned session: place, bind, then load if needed
+            int rid = models.place_replica(name, key);
+            uint64_t ticket = models.conv_models.remember(key, name, rid);
+            if (rid >= 0) {
+                models.bind_owner(name, rid, key);
+            }
+            auto should_stop = ticket == 0 ? req.should_stop : nullptr;
+            bool reserved = false;
+            bool waited = false;
+            try {
+                waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
+            } catch (...) {
+                // abandoned before it was served: no child-side session to preserve
+                models.unbind_owner(name, rid, key);
+                models.conv_models.forget(key);
+                throw;
+            }
+            // place may have queued the request (rid -1): record the replica ensure resolved
+            if (rid >= 0) {
+                ticket = models.conv_models.remember(key, name, rid);
+                models.bind_owner(name, rid, key);
+            }
+            if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
+                models.release_reserved(name, rid);
+                res_err(error_res, format_error_response(
+                        "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            models.log_placement(key, name, rid);
+            models.metric_affinity_misses.fetch_add(1);
+            return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved);
+        }
+
+        // legacy path: no session header, byte-identical to the pre-dupe behavior
+        uint64_t ticket = models.conv_models.remember(key, name, -1);
         auto should_stop = ticket == 0 ? req.should_stop : nullptr;
-        bool waited = autoload && models.ensure_model_ready(name, should_stop);
-        if (ticket != 0 && !models.conv_models.alive(conv_id, ticket)) {
-            SRV_INF("request for conv_id=%s cancelled while model name=%s was loading\n",
-                    conv_id.c_str(), name.c_str());
+        int rid = -1;
+        bool reserved = false;
+        bool waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
+        if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
+            models.release_reserved(name, rid);
             res_err(error_res, format_error_response(
                     "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
             return error_res;
         }
-        // a session request that waited for a load detaches from the client socket: the
-        // client may have dropped during the wait (page reload) and the session buffer must
-        // still receive the generation for a later resume
-        return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+        return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved); // update last usage for POST request only
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
-        auto meta = models.get_meta(name);
-        if (!meta.has_value()) {
+        auto view = models.get_view(name);
+        if (!view.has_value()) {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_NOT_FOUND));
             return res;
         }
-        if (meta->is_running()) {
+        if (view->running) {
             res_err(res, format_error_response("model is already running", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        models.load(meta->name);
+        models.load(view->meta.name);
         res_ok(res, {{"success", true}});
         return res;
     };
@@ -2171,18 +2922,19 @@ void server_models_routes::init_routes() {
         }
         auto res = std::make_unique<server_http_res>();
         json models_json = json::array();
-        auto all_models = models.get_all_meta();
+        auto all_views = models.get_all_views();
         std::time_t t = std::time(0);
         // a download on its way has no files to resolve yet, only the kinds it pulls
         const auto unfinished = models.unfinished_downloads_get();
 
-        for (const auto & meta : all_models) {
+        for (const auto & view : all_views) {
+            const auto & meta = view.meta;
             if (meta.hidden) {
                 continue; // cache model deduplicated by a preset
             }
             json status {
-                {"value",  server_model_status_to_string(meta.status)},
-                {"args",   meta.args},
+                {"value",  server_model_status_to_string(view.status)},
+                {"args",   view.args},
             };
             if (!meta.preset.name.empty()) {
                 common_preset preset_copy = meta.preset;
@@ -2193,8 +2945,8 @@ void server_models_routes::init_routes() {
                 preset_copy.unset_option("LLAMA_ARG_TAGS");
                 status["preset"] = preset_copy.to_ini();
             }
-            if (meta.is_failed()) {
-                status["exit_code"] = meta.exit_code;
+            if (view.failed) {
+                status["exit_code"] = view.exit_code;
                 status["failed"]    = true;
             }
 
@@ -2218,7 +2970,7 @@ void server_models_routes::init_routes() {
             }
 
             if (models.sched->memory_enabled()) {
-                model_info["memory"] = meta.memory.to_json();
+                model_info["memory"] = view.memory.to_json();
             }
 
             // the sidecars a model has on disk, resolved as -hf would load them, for a
@@ -2228,7 +2980,7 @@ void server_models_routes::init_routes() {
                 [&](const server_unfinished_download & d) { return d.model == meta.name; });
             const std::string hf_repo = model_hf_repo(meta);
 
-            if (it_unfinished != unfinished.end() && meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (it_unfinished != unfinished.end() && instance_download_status(view.replicas) == SERVER_MODEL_STATUS_DOWNLOADING) {
                 model_info["sidecars"] = it_unfinished->sidecars;
             } else if (!hf_repo.empty()) {
                 const json cached = cached_sidecars(hf_repo);
@@ -2251,8 +3003,8 @@ void server_models_routes::init_routes() {
             }
 
             // merge with loaded_info from the child process if available
-            if (meta.is_running()) {
-                for (auto it = meta.loaded_info.begin(); it != meta.loaded_info.end(); ++it) {
+            if (view.running) {
+                for (auto it = view.loaded_info.begin(); it != view.loaded_info.end(); ++it) {
                     if (!model_info.contains(it.key())) {
                         model_info[it.key()] = it.value();
                     }
@@ -2298,16 +3050,16 @@ void server_models_routes::init_routes() {
         auto res = std::make_unique<server_http_res>();
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
-        auto model = models.get_meta(name);
-        if (!model.has_value()) {
+        auto view = models.get_view(name);
+        if (!view.has_value()) {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!model->is_running() && model->status != SERVER_MODEL_STATUS_DOWNLOADING) {
+        if (!view->running && instance_download_status(view->replicas) != SERVER_MODEL_STATUS_DOWNLOADING) {
             res_err(res, format_error_response("model is not running", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        models.unload(model->name);
+        models.unload(view->meta.name);
         res_ok(res, {{"success", true}});
         return res;
     };
@@ -2414,15 +3166,15 @@ void server_models_routes::init_routes() {
             res_err(res, format_error_response("Missing conversation id in path", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        std::optional<server_model_meta> owner = resolve_child_for_conv(models, conv_id);
+        std::optional<conv_owner_t> owner = resolve_child_for_conv(models, conv_id);
         if (!owner.has_value()) {
             // a registered conv whose model is still loading earns a retry: the session appears
             // once the load ends and the pending request reaches the child
-            auto tracked = models.conv_models.lookup(conv_id);
-            auto meta = tracked.has_value() ? models.get_meta(*tracked) : std::nullopt;
-            bool transient = meta.has_value() && (meta->status == SERVER_MODEL_STATUS_LOADING ||
-                                                  meta->status == SERVER_MODEL_STATUS_DOWNLOADING ||
-                                                  meta->status == SERVER_MODEL_STATUS_DOWNLOADED);
+            auto tracked = models.conv_models.lookup(models.session_key_of(conv_id));
+            auto view = tracked.has_value() ? models.get_view(tracked->model) : std::nullopt;
+            bool transient = view.has_value() && (view->status == SERVER_MODEL_STATUS_LOADING ||
+                                                  view->status == SERVER_MODEL_STATUS_DOWNLOADING ||
+                                                  view->status == SERVER_MODEL_STATUS_DOWNLOADED);
             if (transient) {
                 res_err(res, format_error_response("Stream owner model is loading, retry later", ERROR_TYPE_UNAVAILABLE));
             } else {
@@ -2523,6 +3275,8 @@ void server_models_routes::init_routes() {
         }
         std::string child_path = "/v1/stream?conv_id=" + encode_qs(conv_id);
         auto owner = resolve_child_for_conv(models, conv_id);
+        // the raw conv id is untrusted: only the hashed key is stored or logged
+        std::string key = models.session_key_of(conv_id);
         if (owner.has_value()) {
             httplib::Client cli(CHILD_ADDR, owner->port);
             cli.set_connection_timeout(0, STREAM_LOOKUP_TIMEOUT_MS * 1000);
@@ -2530,19 +3284,56 @@ void server_models_routes::init_routes() {
             cli.set_write_timeout(0, STREAM_LOOKUP_TIMEOUT_MS * 1000);
             auto resp = cli.Delete(child_path.c_str());
             (void) resp; // the child logs its own miss when the session is unknown there
-        } else if (auto tracked = models.conv_models.lookup(conv_id); tracked.has_value()) {
-            // the entry exists but its model is still loading: the forget below erases it,
+        } else if (auto tracked = models.conv_models.lookup(key); tracked.has_value()) {
+            // the entry exists but its model is still loading: the release below erases it,
             // which cancels the request parked in proxy_post before the generation starts
-            SRV_INF("router stop for conv_id=%s while model name=%s is loading, cancelling the pending request\n",
-                    conv_id.c_str(), tracked->c_str());
+            SRV_INF("router stop for session [%s] while model name=%s is loading, cancelling the pending request\n",
+                    key.c_str(), tracked->model.c_str());
         } else {
-            SRV_WRN("router stop for unknown conv_id=%s, no owning child in the conv map\n",
-                    conv_id.c_str());
+            SRV_WRN("router stop for unknown session [%s], no owning child in the conv map\n",
+                    key.c_str());
         }
         // drop the tracking entry, the session is being torn down
-        models.conv_models.forget(conv_id);
+        models.release_session(key);
         res->status = 204;
         res->content_type = "application/json";
+        return res;
+    };
+
+    this->get_router_metrics = [this](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        std::stringstream out;
+
+        auto add = [&out](const char * type, const char * name, const char * desc, double value) {
+            out << "# HELP llamacpp:" << name << " " << desc << "\n"
+                << "# TYPE llamacpp:" << name << " " << type << "\n"
+                << "llamacpp:" << name << " " << (int64_t) value << "\n";
+        };
+
+        add("counter", "router_session_affinity_hits_total",   "Requests routed to their owning replica", (double) models.metric_affinity_hits.load());
+        add("counter", "router_session_affinity_misses_total", "Requests placed on a new replica",        (double) models.metric_affinity_misses.load());
+        add("counter", "router_replica_spawned_total",          "Replica children spawned",                (double) models.metric_replica_spawned.load());
+        add("counter", "router_replica_evicted_total",          "Replicas evicted for queued requests",    (double) models.metric_replica_evicted.load());
+        add("counter", "router_replica_sleep_forced_total",     "Replicas put to sleep by the router",     (double) models.metric_replica_sleep.load());
+
+        // labeled gauges: one time series per replica
+        std::string labels;
+        for (const auto & view : models.get_all_views()) {
+            for (const auto & rep : view.replicas) {
+                if (!rep.is_running()) {
+                    continue;
+                }
+                labels = "{model=\"" + view.meta.name + "\", replica=\"" + std::to_string(rep.id)
+                       + "\", device=\"" + rep.device + "\"}";
+                out << "llamacpp:router_replica_req_count"    << labels << " " << rep.req_count    << "\n"
+                    << "llamacpp:router_replica_last_used_ms" << labels << " " << rep.last_used    << "\n"
+                    << "llamacpp:router_replica_state"        << labels << " " << (int) rep.status << "\n";
+            }
+        }
+
+        res->status = 200;
+        res->content_type = "text/plain; version=0.0.4";
+        res->data = out.str();
         return res;
     };
 }

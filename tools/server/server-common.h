@@ -172,6 +172,8 @@ struct server_tokens {
 
     using prefix_hash = std::array<uint8_t, 32>; // SHA-256
 
+    using prompt_hash = prefix_hash;
+
 private: // disallow accessing these members directly, risking out-of-sync
 
     // map a **start** index in tokens to the image chunk
@@ -273,6 +275,9 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // hash of the text tokens and the media ids
+    prompt_hash get_hash() const;
 
     const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
 
@@ -521,6 +526,24 @@ struct server_slot_stats {
     }
 
     json to_json() const;
+};
+
+// for /metrics, the counters restart when the model is loaded again after sleeping
+struct server_prompt_cache_disk_stats {
+    uint64_t n_saves      = 0; // files written
+    uint64_t n_loads      = 0; // files read
+    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+    uint64_t size_saved   = 0; // in bytes
+    uint64_t size_loaded  = 0; // in bytes
+    uint64_t t_save       = 0; // in microseconds
+    uint64_t t_load       = 0; // in microseconds
+
+    uint64_t n_writes_dropped = 0; // write queue overflow, the prompt was not saved
+    uint64_t n_crc_errors     = 0; // file sections rejected by the CRC
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
 };
 
 // shared between server_context_impl and server_task_result_*
@@ -802,6 +825,7 @@ static inline server_role_type server_role_type_from_str(const std::string & str
 // lines on the child's stdin (router -> child) and stdout (child -> router),
 // see server_role::setup() and server_role::notify_to_router()
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
+#define CMD_ROUTER_TO_CHILD_SLEEP "cmd_router_to_child:sleep"
 #define CMD_CHILD_TO_ROUTER_STATE "cmd_child_to_router:state:" // followed by json string
 
 // address a child binds to: the router may listen on 0.0.0.0, but reaches its children locally

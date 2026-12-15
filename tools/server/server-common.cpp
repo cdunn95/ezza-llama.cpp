@@ -9,6 +9,8 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-models.h"
+#include "server-router-cmd.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -2408,12 +2410,100 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                 shutdown_handler(0);
                 break;
             }
+            if (line.find(CMD_ROUTER_TO_CHILD_SLEEP) != std::string::npos) {
+                if (server_run_sleep_command_handler()) {
+                    SRV_INF("%s", "sleep command received from the router\n");
+                }
+            }
         }
         if (eof) {
             SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
             exit(1);
         }
     });
+}
+
+// pure decision functions shared with the component test, defined here so the test
+// binary (which links server-context only) can use them
+std::string server_replica_key(const std::string & name, int replica_id) {
+    return name + "#" + std::to_string(replica_id);
+}
+
+std::string server_session_key_of(const std::string & raw) {
+    if (raw.empty()) {
+        return "";
+    }
+    // the value is untrusted: length-limit it, then hash; only the hash is stored or logged
+    const std::string limited = raw.substr(0, 256);
+    return hash_sha256_hex(limited.data(), limited.size()).substr(0, 16);
+}
+
+int server_place_replica(const std::vector<replica_t> & replicas,
+                         const std::vector<std::string> & occupied_devices,
+                         int dupe_max, size_t n_loaded,
+                         const std::vector<int> & excluded) {
+    // 1. unassigned idle replica, id order
+    for (const auto & rep : replicas) {
+        if (rep.owner_hash.empty() && rep.is_ready_or_sleep()) {
+            return rep.id;
+        }
+    }
+    // 2. spawn up to dupe_max on a replica whose device is free
+    if ((size_t) n_loaded < (size_t) std::max(dupe_max, 1)) {
+        for (const auto & rep : replicas) {
+            if (rep.status != SERVER_MODEL_STATUS_UNLOADED) {
+                continue;
+            }
+            if (std::find(excluded.begin(), excluded.end(), rep.id) != excluded.end()) {
+                continue; // an in-flight load or a queued waiter already holds it
+            }
+            if (rep.device.empty() || std::find(occupied_devices.begin(), occupied_devices.end(), rep.device) == occupied_devices.end()) {
+                return rep.id;
+            }
+        }
+    }
+    return -1;
+}
+
+int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates) {
+    int best = -1;
+    for (size_t i = 0; i < candidates.size(); i++) {
+        const auto & c = candidates[i];
+        if (c.req_count != 0 || !c.ready_or_sleep || c.stopping || c.queued) {
+            continue;
+        }
+        if (best < 0) {
+            best = (int) i;
+            continue;
+        }
+        const auto & b = candidates[best];
+        // class A (unowned) before class B (owned), LRU within each class
+        if (c.owned != b.owned) {
+            if (!c.owned) {
+                best = (int) i;
+            }
+        } else if (c.last_used < b.last_used) {
+            best = (int) i;
+        }
+    }
+    return best;
+}
+
+static std::mutex g_sleep_command_mtx;
+static std::function<void()> g_sleep_command_handler;
+
+void server_set_sleep_command_handler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lk(g_sleep_command_mtx);
+    g_sleep_command_handler = std::move(handler);
+}
+
+bool server_run_sleep_command_handler() {
+    std::lock_guard<std::mutex> lk(g_sleep_command_mtx);
+    if (!g_sleep_command_handler) {
+        return false;
+    }
+    g_sleep_command_handler();
+    return true;
 }
 
 void server_role::notify_to_router(const std::string & state, const json & payload) {

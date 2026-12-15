@@ -88,45 +88,61 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
         || count_running() < (size_t) models.base_params.models_max;
 }
 
-std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
+server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
-    std::string victim;
-    int64_t victim_last_used = 0;
+    const int dupe_min = models.base_params.model_dupe_min;
+    std::vector<victim_candidate_t> candidates;
+    std::vector<std::pair<std::string, int>> keys; // parallel to candidates
     for (const auto & m : models.mapping) {
-        // a busy model is mid-request, one still coming up has no request to finish
-        if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep()) {
+        // replicas at or below --model-dupe-min are never evicted
+        size_t n_running = 0;
+        for (const auto & rep : m.second.replicas) {
+            if (rep.is_running()) {
+                n_running++;
+            }
+        }
+        if ((int) n_running <= dupe_min) {
             continue;
         }
-        // already on its way out, or a queued request wants it
-        if (models.stopping_models.count(m.first) || find(m.first)) {
-            continue;
-        }
-        if (victim.empty() || m.second.meta.last_used < victim_last_used) {
-            victim           = m.first;
-            victim_last_used = m.second.meta.last_used;
+        for (const auto & rep : m.second.replicas) {
+            candidates.push_back(victim_candidate_t {
+                /* key           */ server_replica_key(m.first, rep.id),
+                /* last_used     */ rep.last_used,
+                /* ready_or_sleep*/ rep.is_ready_or_sleep(),
+                /* req_count     */ rep.req_count,
+                /* stopping      */ models.stopping_models.count(server_replica_key(m.first, rep.id)) > 0,
+                /* queued        */ find(m.first, rep.id) != nullptr || find_any(m.first),
+                /* owned         */ !rep.owner_hash.empty(),
+            });
+            keys.emplace_back(m.first, rep.id);
         }
     }
-    return victim;
+    const int idx = server_pick_victim_order(candidates);
+    if (idx < 0) {
+        return {};
+    }
+    auto it = models.mapping.find(keys[idx].first);
+    return victim_t { keys[idx].first, keys[idx].second, it->second.replicas[keys[idx].second].owner_hash };
 }
 
-void server_models_sched::join(std::unique_lock<std::mutex> & lk, const std::string & model_id) {
+void server_models_sched::join(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
-    if (entry_t * e = find(model_id)) {
+    if (entry_t * e = find(model_id, replica_id)) {
         e->n_waiters++;
-        SRV_INF("request for name=%s joined the queue, %d waiting\n", model_id.c_str(), e->n_waiters);
+        SRV_INF("request for name=%s replica=%d joined the queue, %d waiting\n", model_id.c_str(), replica_id, e->n_waiters);
         return;
     }
-    queue.push_back({ model_id, 1, false });
-    SRV_INF("request for name=%s queued at position %zu\n",
-            model_id.c_str(), queue.size());
+    queue.push_back({ model_id, replica_id, 1, false });
+    SRV_INF("request for name=%s replica=%d queued at position %zu\n",
+            model_id.c_str(), replica_id, queue.size());
 }
 
-void server_models_sched::leave(std::unique_lock<std::mutex> & lk, const std::string & model_id) {
+void server_models_sched::leave(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
     for (auto it = queue.begin(); it != queue.end(); ++it) {
-        if (it->model_id == model_id) {
+        if (it->model_id == model_id && it->replica_id == replica_id) {
             if (--it->n_waiters <= 0) {
-                queue.erase(it); // last one waiting for this model went away
+                queue.erase(it); // last one waiting for this entry went away
             }
             return;
         }
@@ -138,29 +154,29 @@ bool server_models_sched::queue_empty(std::unique_lock<std::mutex> & lk) {
     return queue.empty();
 }
 
-bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id) {
+bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
-    if (queue.empty() || queue.front().model_id != model_id || queue.front().loading) {
+    if (queue.empty() || queue.front().model_id != model_id || queue.front().replica_id != replica_id || queue.front().loading) {
         return false;
     }
     if (!has_capacity(lk)) {
         return false;
     }
-    // over the memory margin with every running model busy: wait for one to go idle
-    if (memory_enabled() && limits_exceeded(lk, model_id, /* verbose */ false) && pick_victim(lk).empty()) {
+    // over the memory margin with every running replica busy: wait for one to go idle
+    if (memory_enabled() && limits_exceeded(lk, model_id, replica_id, /* verbose */ false) && pick_victim(lk).empty()) {
         return false;
     }
     queue.front().loading = true;
     return true;
 }
 
-void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, bool ok) {
+void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok) {
     check_lock(lk);
     if (ok) {
         return;
     }
     for (auto it = queue.begin(); it != queue.end(); ++it) {
-        if (it->model_id == model_id) {
+        if (it->model_id == model_id && it->replica_id == replica_id) {
             it->loading = false;
             return;
         }
@@ -175,44 +191,67 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_running  = 0;
     int n_stopping = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
-            n_running++;
-            if (models.stopping_models.count(m.first)) {
-                n_stopping++;
+        for (const auto & rep : m.second.replicas) {
+            if (rep.is_running()) {
+                n_running++;
+                if (models.stopping_models.count(server_replica_key(m.first, rep.id))) {
+                    n_stopping++;
+                }
             }
         }
     }
     int n_needed  = 0;
     int n_claimed = 0; // claimed the slot, but load() has not spawned yet
     for (const auto & e : queue) {
+        // an entry whose replica is already up only waits for it to go idle, no slot needed
+        auto it = models.mapping.find(e.model_id);
+        const replica_t * rep = nullptr;
+        if (it != models.mapping.end() && e.replica_id >= 0 && e.replica_id < (int) it->second.replicas.size()) {
+            rep = &it->second.replicas[e.replica_id];
+        }
+        if (rep && rep->is_ready_or_sleep()) {
+            continue;
+        }
         if (!e.loading) {
             n_needed++;
             continue;
         }
-        auto it = models.mapping.find(e.model_id);
-        if (it != models.mapping.end() && !it->second.meta.is_running()) {
+        if (!rep || !rep->is_running()) {
             n_claimed++;
         }
     }
     int n_free = models.base_params.models_max - n_running + n_stopping - n_claimed;
-    while (n_free < n_needed) {
-        std::string victim = pick_victim(lk);
+    // n_free can go negative while a claimed load spawns: never evict without a real need
+    while (n_needed > 0 && n_free < n_needed) {
+        victim_t victim = pick_victim(lk);
         if (victim.empty()) {
-            return; // all remaining models are busy, wait for a request to end
+            return; // all remaining replicas are busy, wait for a request to end
         }
-        SRV_INF("evicting idle LRU name=%s for a queued request\n", victim.c_str());
-        models.request_stop(victim);
+        models.evict_replica(victim.name, victim.replica_id, victim.owner_hash);
         n_free++;
     }
 }
 
-server_models_sched::entry_t * server_models_sched::find(const std::string & model_id) {
+bool server_models_sched::has_queue_entry(const std::string & model_id, int replica_id) {
+    return find(model_id, replica_id) != nullptr;
+}
+
+server_models_sched::entry_t * server_models_sched::find(const std::string & model_id, int replica_id) {
     for (auto & e : queue) {
-        if (e.model_id == model_id) {
+        if (e.model_id == model_id && e.replica_id == replica_id) {
             return &e;
         }
     }
     return nullptr;
+}
+
+bool server_models_sched::find_any(const std::string & model_id) {
+    for (const auto & e : queue) {
+        if (e.model_id == model_id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
@@ -222,8 +261,10 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
-            count++;
+        for (const auto & rep : m.second.replicas) {
+            if (rep.is_running()) {
+                count++;
+            }
         }
     }
     return count;
@@ -233,7 +274,7 @@ size_t server_models_sched::count_running() {
 // loading a model
 //
 
-bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, bool verbose) {
+bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose) {
     if (!has_capacity(lk)) {
         return true;
     }
@@ -246,8 +287,13 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     }
     bool any_running = false;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
-            any_running = true;
+        for (const auto & rep : m.second.replicas) {
+            if (rep.is_running()) {
+                any_running = true;
+                break;
+            }
+        }
+        if (any_running) {
             break;
         }
     }
@@ -266,14 +312,14 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     return any_running;
 }
 
-void server_models_sched::make_room(const std::string & name) {
+void server_models_sched::make_room(const std::string & name, int replica_id) {
     if (memory_enabled()) {
         // the measure result decides what to unload
         std::unique_lock<std::mutex> lk(models.mutex);
         enqueue_measure(name, /* front */ true);
         auto measured = [this, &name]() {
             auto it = models.mapping.find(name);
-            return it == models.mapping.end() || it->second.meta.memory.is_settled();
+            return it == models.mapping.end() || it->second.memory.is_settled();
         };
         if (!measured()) {
             SRV_INF("waiting for the memory measurement of model name=%s\n", name.c_str());
@@ -282,24 +328,26 @@ void server_models_sched::make_room(const std::string & name) {
     }
 
     while (true) {
-        std::string lru_model_name;
+        victim_t victim;
         {
             std::unique_lock<std::mutex> lk(models.mutex);
-            if (!limits_exceeded(lk, name)) {
+            if (!limits_exceeded(lk, name, replica_id)) {
                 return;
             }
-            lru_model_name = pick_victim(lk);
+            victim = pick_victim(lk);
         }
-        if (lru_model_name.empty()) {
-            return; // every running model is busy, load() reports the limit
+        if (victim.empty()) {
+            return; // every running replica is busy, load() reports the limit
         }
-        SRV_INF("limits reached, removing LRU name=%s\n", lru_model_name.c_str());
-        models.unload(lru_model_name);
-        // wait for unload to complete
+        SRV_INF("limits reached, evicting LRU replica %s\n", server_replica_key(victim.name, victim.replica_id).c_str());
+        models.evict_replica(victim.name, victim.replica_id, victim.owner_hash);
+        // wait for the evicted replica to exit
         {
             std::unique_lock<std::mutex> lk(models.mutex);
-            models.cv.wait(lk, [this, &lru_model_name]() {
-                return models.mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
+            models.cv.wait(lk, [this, &victim]() {
+                auto it = models.mapping.find(victim.name);
+                return it == models.mapping.end()
+                    || !it->second.replicas[victim.replica_id].is_running();
             });
         }
     }
@@ -320,12 +368,12 @@ void server_models_sched::measure_unmeasured(std::unique_lock<std::mutex> & lk) 
     }
 }
 
-void server_models_sched::on_spawned(std::unique_lock<std::mutex> & lk, const std::string & name) {
+void server_models_sched::on_spawned(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
     check_lock(lk);
-    reserve(name);
+    reserve(name, replica_id);
 }
 
-void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::optional<server_model_memory> & memory) {
+void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const std::optional<server_model_memory> & memory) {
     check_lock(lk);
     if (!memory_enabled()) {
         return;
@@ -335,15 +383,15 @@ void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std:
         return;
     }
     if (!memory.has_value()) {
-        reserve(name); // woke up from sleep
+        reserve(name, replica_id); // woke up from sleep
         return;
     }
     // use the real usage, not the estimate
-    auto & info = it->second.meta.memory;
+    auto & info = it->second.memory;
     info.effective = memory;
-    release(name);
-    reserve(name);
-    calibrate(*memory, name);
+    release(name, replica_id);
+    reserve(name, replica_id);
+    calibrate(*memory, server_replica_key(name, replica_id));
     if (info.status == SERVER_MODEL_MEMORY_FAILED && info.n_attempts < 2) {
         // the model was maybe not downloaded at measure time, retry
         info.status = SERVER_MODEL_MEMORY_UNMEASURED;
@@ -351,18 +399,14 @@ void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std:
     }
 }
 
-void server_models_sched::on_sleeping(std::unique_lock<std::mutex> & lk, const std::string & name) {
+void server_models_sched::on_sleeping(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
     check_lock(lk);
-    release(name);
+    release(name, replica_id);
 }
 
-void server_models_sched::on_unloaded(std::unique_lock<std::mutex> & lk, const std::string & name) {
+void server_models_sched::on_unloaded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
     check_lock(lk);
-    release(name);
-    auto it = models.mapping.find(name);
-    if (it != models.mapping.end()) {
-        it->second.meta.memory.effective.reset();
-    }
+    release(name, replica_id);
 }
 
 void server_models_sched::cancel_measurements(std::unique_lock<std::mutex> & lk) {
@@ -385,7 +429,7 @@ void server_models_sched::enqueue_measure(const std::string & name, bool front) 
         return;
     }
     auto it = models.mapping.find(name);
-    if (it == models.mapping.end() || it->second.meta.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
+    if (it == models.mapping.end() || it->second.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
         return;
     }
     auto pos = std::find(measure_queue.begin(), measure_queue.end(), name);
@@ -411,10 +455,11 @@ void server_models_sched::measure_next() {
         std::string name = std::move(measure_queue.front());
         measure_queue.pop_front();
         auto it = models.mapping.find(name);
-        if (it == models.mapping.end() || it->second.meta.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
+        if (it == models.mapping.end() || it->second.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
             continue; // removed or measured meanwhile
         }
-        auto & meta = it->second.meta;
+        auto & inst = it->second;
+        auto & meta = inst.meta;
 
         // same args as the instance, --offline: never download
         std::vector<std::string> child_args = meta.args;
@@ -426,12 +471,12 @@ void server_models_sched::measure_next() {
         auto proc = std::make_shared<server_subproc>();
         if (!proc->sproc.create(child_args, subprocess_option_no_window, child_env)) {
             SRV_ERR("failed to spawn measure process for model name=%s\n", name.c_str());
-            meta.memory.status = SERVER_MODEL_MEMORY_FAILED;
+            inst.memory.status = SERVER_MODEL_MEMORY_FAILED;
             continue;
         }
         SRV_INF("measuring memory for model name=%s\n", name.c_str());
-        meta.memory.status = SERVER_MODEL_MEMORY_MEASURING;
-        meta.memory.n_attempts++;
+        inst.memory.status = SERVER_MODEL_MEMORY_MEASURING;
+        inst.memory.n_attempts++;
         measuring    = name;
         measure_proc = proc;
         models.watch_child(name, proc, SERVER_ROLE_MEASURE, 0, MEASURE_TIMEOUT);
@@ -447,12 +492,12 @@ void server_models_sched::on_measure_exit(const std::string & name, const std::s
     measure_proc.reset();
     measuring.clear();
     auto it = models.mapping.find(name);
-    if (it != models.mapping.end() && it->second.meta.memory.status == SERVER_MODEL_MEMORY_MEASURING) {
+    if (it != models.mapping.end() && it->second.memory.status == SERVER_MODEL_MEMORY_MEASURING) {
         // exited without a result: crashed, or killed after the timeout
         SRV_WRN("measure process for model name=%s exited with status %d before reporting, memory limits will not apply to it\n",
             name.c_str(), exit_code);
-        it->second.meta.memory.status = SERVER_MODEL_MEMORY_FAILED;
-        models.notify_sse("model_memory", name, it->second.meta.memory.to_json());
+        it->second.memory.status = SERVER_MODEL_MEMORY_FAILED;
+        models.notify_sse("model_memory", name, it->second.memory.to_json());
     }
     models.cv.notify_all();
     measure_next();
@@ -464,7 +509,7 @@ void server_models_sched::handle_measured(const std::string & name, const json &
     if (it == models.mapping.end()) {
         return;
     }
-    auto & info = it->second.meta.memory;
+    auto & info = it->second.memory;
     const std::string result = json_value(payload, "result", std::string());
 
     bool ok = result == "measured";
@@ -531,18 +576,19 @@ void server_models_sched::calibrate(const server_model_memory & mem, const std::
     }
 }
 
-void server_models_sched::reserve(const std::string & name) {
+void server_models_sched::reserve(const std::string & name, int replica_id) {
     auto it = models.mapping.find(name);
-    if (it == models.mapping.end() || held.count(name)) {
+    const std::string key = server_replica_key(name, replica_id);
+    if (it == models.mapping.end() || held.count(key)) {
         return;
     }
-    const auto & info = it->second.meta.memory;
+    const auto & info = it->second.memory;
     // prefer real usage over the estimate
     const auto & mem = info.effective ? info.effective : info.min;
     if (!mem) {
         return;
     }
-    auto & devs = held[name];
+    auto & devs = held[key];
     for (const auto & d : mem->devices) {
         if (d.is_device() && d.total > 0) {
             devs[d.name] = d.self();
@@ -550,8 +596,8 @@ void server_models_sched::reserve(const std::string & name) {
     }
 }
 
-void server_models_sched::release(const std::string & name) {
-    held.erase(name);
+void server_models_sched::release(const std::string & name, int replica_id) {
+    held.erase(server_replica_key(name, replica_id));
 }
 
 int64_t server_models_sched::available(const std::string & dev) const {
@@ -572,11 +618,11 @@ int64_t server_models_sched::available(const std::string & dev) const {
 std::map<std::string, size_t> server_models_sched::deficit(const std::string & name) const {
     std::map<std::string, size_t> res;
     auto it = models.mapping.find(name);
-    if (it == models.mapping.end() || !it->second.meta.memory.min) {
+    if (it == models.mapping.end() || !it->second.memory.min) {
         return res;
     }
     const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
-    for (const auto & d : it->second.meta.memory.min->devices) {
+    for (const auto & d : it->second.memory.min->devices) {
         // host memory is assumed unlimited, same as --fit
         if (!d.is_device() || d.total == 0) {
             continue;

@@ -9,6 +9,8 @@
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
+struct server_prompt_cache_disk;
+
 // what a cached prompt can give to a new prompt
 struct server_prompt_reuse {
     int32_t   n_past   = 0; // tokens to keep
@@ -83,7 +85,15 @@ struct server_prompt_cache {
         this->limit_tokens = limit_tokens;
     }
 
+    ~server_prompt_cache();
+
     std::list<server_prompt_cache_state> states;
+
+    // optional, the states that are dropped from the RAM are saved there
+    std::unique_ptr<server_prompt_cache_disk> disk;
+
+    // the lora config at startup, the disk only holds the states made with it
+    std::vector<common_adapter_lora_info> lora_disk;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -98,9 +108,21 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // n_ctx_slot: longer prompts are not loaded from the disk
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
     void update();
+
+    // saves all the states to disk, they stay in the RAM
+    void flush_to_disk();
+
+private:
+    void save_to_disk(server_prompt_cache_state & state, bool move_data);
+
+    void pop_oldest();
+
+    // moves the best match from the disk to the RAM, the f_keep/f_sim matcher then consumes it
+    void load_from_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot);
 };
 
 // what the scheduler needs to know about a slot

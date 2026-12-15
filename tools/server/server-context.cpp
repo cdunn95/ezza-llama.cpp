@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-cache-disk.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -379,7 +380,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1161,7 +1162,31 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    void destroy() {
+    // keeps the prompts for the next start, the idle slots included
+    void flush_prompt_cache(bool on_sleep) {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        if (on_sleep ? !params_base.cache_save_on_sleep : !params_base.cache_save_on_exit) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_save(*prompt_cache);
+            }
+        }
+
+        prompt_cache->flush_to_disk();
+
+        // the write queue is drained before the model is freed
+        prompt_cache->disk->drain();
+    }
+
+    void destroy(bool on_sleep = false) {
+        flush_prompt_cache(on_sleep);
+
         spec.reset();
         spec_init.reset();
 
@@ -1185,7 +1210,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
-            destroy();
+            destroy(true);
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
@@ -1645,8 +1670,32 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            if (!params_base.cache_disk_path.empty()) {
+                prompt_cache->lora_disk = params_base.lora_adapters;
+
+                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
+
+                server_prompt_cache_disk_params disk_params;
+                disk_params.dir           = params_base.cache_disk_path;
+                disk_params.compat        = server_prompt_cache_disk_compat(params_base);
+                disk_params.limit_size    = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+                disk_params.ram_mib       = params_base.cache_disk_ram_mib;
+                disk_params.min_tokens    = params_base.cache_disk_min_tokens;
+                disk_params.idle_seconds  = params_base.cache_disk_idle_seconds;
+                disk_params.io_threads    = params_base.cache_disk_io_threads;
+                disk_params.min_free_mib  = params_base.cache_disk_min_free_mib;
+                disk_params.ttl_seconds   = params_base.cache_disk_ttl_seconds;
+                disk_params.has_mtmd      = mctx != nullptr;
+
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(disk_params);
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+
+            if (!params_base.cache_disk_path.empty()) {
+                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
+            }
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
@@ -3166,6 +3215,10 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+
+                    if (prompt_cache && prompt_cache->disk) {
+                        res->cache_disk = prompt_cache->disk->get_stats();
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -5308,7 +5361,8 @@ struct server_res_generator : server_res_spipe {
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
-        if (!bypass_sleep) {
+        // wake the queue whenever it is actually sleeping, e.g. after a router-forced sleep
+        if (sleep_idle_seconds >= 0 || queue_tasks.is_sleeping()) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
         }

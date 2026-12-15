@@ -670,6 +670,17 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+    int32_t   cache_disk_max_size_mib = -1;  // -1 = no limit
+    size_t    cache_disk_ram_mib      = 512; // staging budget of the disk write queue, per process
+    size_t    cache_disk_min_tokens   = 64;  // prompts with fewer tokens are not saved to disk
+    int       cache_disk_idle_seconds = 30;  // disk writer idle gate, 0 = write immediately
+    int       cache_disk_io_threads   = 1;   // disk writer threads, 1..8
+    bool      cache_save_on_unload    = true; // alias of the sleep gate at this baseline
+    bool      cache_save_on_sleep     = true;
+    bool      cache_save_on_exit      = true;
+    size_t    cache_disk_min_free_mib = 0;   // skip the disk write below this free space, 0 = off
+    int       cache_disk_ttl_seconds  = 0;   // delete disk cache files older than this, 0 = off
 
     // llama-connect params
     bool        server_connect      = false;
@@ -732,6 +743,19 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+
+    // router model duplication (session-affine replicas)
+    std::string model_dupe_device      = "";       // comma-separated, ordered, per replica
+    int         model_dupe_max         = 1;        // max replicas of one model (1 = disabled)
+    int         model_dupe_min         = 0;        // min replicas kept loaded (0 = on demand)
+    bool        model_dupe_affinity    = true;
+    std::string model_dupe_eviction    = "lru";
+    int         model_dupe_queue_timeout = 0;      // seconds, 0 = no timeout
+    std::string model_dupe_session_header = "x-conversation-id";
+    int         model_dupe_affinity_ttl   = -1;    // seconds, -1 = disabled
+    int         model_dupe_sleep_idle_seconds = -1;// router-side, per replica
+    std::string model_dupe_cpu_range       = "";   // per-replica CPU affinity
+    std::string model_dupe_cpu_range_batch = "";
 
     bool log_json = false;
 
