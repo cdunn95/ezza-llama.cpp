@@ -3358,7 +3358,10 @@ void server_models_routes::init_routes() {
             httplib::Client cli(CHILD_ADDR, *child_metrics_port);
             cli.set_connection_timeout(0, METRICS_PROXY_TIMEOUT_MS * 1000);
             cli.set_read_timeout(0, METRICS_PROXY_TIMEOUT_MS * 1000);
-            auto resp = cli.Get("/metrics");
+            // children enforce their own --api-key: forward the client credentials, same as the other proxies
+            const auto child_headers = child_request_headers(req.headers);
+            httplib::Headers headers(child_headers.begin(), child_headers.end());
+            auto resp = cli.Get("/metrics", headers);
             // unreachable or metrics-disabled child: keep the router-only output
             if (resp && resp->status == 200) {
                 if (!resp->body.empty() && resp->body.back() != '\n') {
