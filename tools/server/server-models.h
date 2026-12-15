@@ -402,6 +402,7 @@ private:
     std::atomic<int64_t> metric_replica_spawned { 0 };
     std::atomic<int64_t> metric_replica_evicted { 0 };
     std::atomic<int64_t> metric_ownership_swap { 0 };
+    std::atomic<int64_t> metric_session_restore { 0 };
     std::atomic<int64_t> metric_replica_sleep   { 0 };
 
     // periodic idle-sleep check; the per-model key decides, so the thread always runs
@@ -473,6 +474,10 @@ public:
 
     // one SRV_INF placement line, hashed key only
     void log_placement(const std::string & key, const std::string & name, int replica_id);
+
+    // a rejoining session lands on a replica that slept or was reloaded: surface a
+    // persisted state record if one exists, the child's cache tiers decide the reuse
+    void signal_session_restore(const std::string & name, int replica_id, const std::string & key);
 
     struct load_options {
         server_role_type role = SERVER_ROLE_INSTANCE;

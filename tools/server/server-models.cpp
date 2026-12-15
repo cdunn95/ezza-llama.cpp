@@ -546,6 +546,8 @@ server_models::server_models(
     conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
             ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
 
+    session_store = std::make_unique<server_session_store_record>();
+
     // the loop applies a per-model idle override, so it runs even when the global value is off
     dupe_sleep_thread = std::thread([this]() { dupe_sleep_loop(); });
 }
@@ -1683,6 +1685,8 @@ void server_models::evict_replica(const std::string & name, int replica_id, cons
     // persist the session state before the context goes away, then drop the binding
     if (session_store && !owner_hash.empty()) {
         json state = json{};
+        state["hook"] = "evict";
+        state["ts_ms"] = ggml_time_ms();
         session_store->persist(name, replica_id, owner_hash, state);
     }
     SRV_INF("evicting replica key=%s owner=[%s] for a queued request\n",
@@ -2671,6 +2675,18 @@ int server_models::place_replica(const std::string & name, const std::string & k
     return victim.replica_id;
 }
 
+void server_models::signal_session_restore(const std::string & name, int replica_id, const std::string & key) {
+    if (!session_store || key.empty()) {
+        return;
+    }
+    json state = json{};
+    if (session_store->restore(name, replica_id, key, state)) {
+        metric_session_restore.fetch_add(1);
+        SRV_INF("session restore record for model=%s replica=%d owner=[%s]\n",
+                name.c_str(), replica_id, key.c_str());
+    }
+}
+
 void server_models::log_placement(const std::string & key, const std::string & name, int replica_id) {
     std::string device;
     {
@@ -2688,6 +2704,8 @@ void server_models::command_replica_sleep(const std::string & name, const replic
     // persist before the context goes away, ownership is kept across sleep
     if (session_store && !rep.owner_hash.empty()) {
         json state = json{};
+        state["hook"] = "sleep";
+        state["ts_ms"] = ggml_time_ms();
         session_store->persist(name, rep.id, rep.owner_hash, state);
     }
     metric_replica_sleep.fetch_add(1);
@@ -3001,6 +3019,11 @@ void server_models_routes::init_routes() {
                         res_err(error_res, format_error_response(
                                 "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
                         return error_res;
+                    }
+                    // the session rejoins a slept replica: surface its persisted record,
+                    // the child's cache tiers decide what is actually reused on the next prompt
+                    if (view->replicas[entry->replica_id].status == SERVER_MODEL_STATUS_SLEEPING) {
+                        models.signal_session_restore(name, entry->replica_id, key);
                     }
                     models.log_placement(key, name, rid);
                     models.metric_affinity_hits.fetch_add(1);
@@ -3493,6 +3516,7 @@ void server_models_routes::init_routes() {
         add("counter", "router_replica_spawned_total",          "Replica children spawned",                (double) models.metric_replica_spawned.load());
         add("counter", "router_replica_evicted_total",          "Replicas evicted for queued requests",    (double) models.metric_replica_evicted.load());
         add("counter", "router_replica_ownership_swap_total",   "Session ownership handed over on a loaded replica", (double) models.metric_ownership_swap.load());
+        add("counter", "router_session_restore_total",          "Rejoining sessions with a persisted state record",  (double) models.metric_session_restore.load());
         add("counter", "router_replica_sleep_forced_total",     "Replicas put to sleep by the router",     (double) models.metric_replica_sleep.load());
 
         // labeled gauges: one time series per replica
