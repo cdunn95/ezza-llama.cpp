@@ -137,7 +137,7 @@ struct server_models_sched {
     // true if loading (name, rid) now exceeds models_max or the memory margin
     bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose = true);
 
-    // one structured log line per failed admission decision, no behavior change
+    // one structured log line per failed admission decision, debug-gated: the queue calls this per tick
     void log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason);
 
     // wait for the measure of name, then evict idle LRU replicas until it fits; call without models.mutex
@@ -208,6 +208,9 @@ struct server_models_sched {
     void reserve(const std::string & name, int replica_id); // count the replica's memory (effective, else min)
     void release(const std::string & name, int replica_id);
     int64_t available(const std::string & dev) const; // total - external - what the instances hold
-    // bytes missing per device to load name at its min, empty if it fits
-    std::map<std::string, size_t> deficit(const std::string & name) const;
+    // bytes missing per device to load the replica at its min, empty if it fits;
+    // a replica with a designated device is checked against that device only
+    std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;
+    // false when no running replica holds memory on a deficit device, so no eviction can free it
+    bool eviction_can_resolve(const std::string & name, int replica_id) const;
 };

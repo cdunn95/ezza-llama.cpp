@@ -307,7 +307,7 @@ void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk
         }
     }
     std::string mem;
-    const auto missing = deficit(name);
+    const auto missing = deficit(name, replica_id);
     if (it != models.mapping.end() && it->second.memory.min) {
         for (const auto & d : it->second.memory.min->devices) {
             if (!d.is_device() || d.total == 0 || device_memory.find(d.name) == device_memory.end()) {
@@ -333,7 +333,7 @@ void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk
         }
     }
     const auto victim = pick_victim(lk);
-    SRV_INF("admission_failed model=%s replica=%d target_device=%s reason=%s capacity_ok=%s models_max=%d running=%zu loading=%d sleeping=%d stopping=%d memory[%s] victim=%s resolves=%s\n",
+    SRV_DBG("admission_failed model=%s replica=%d target_device=%s reason=%s capacity_ok=%s models_max=%d running=%zu loading=%d sleeping=%d stopping=%d memory[%s] victim=%s resolves=%s\n",
         name.c_str(), replica_id, device.c_str(), reason, has_capacity(lk) ? "yes" : "no",
         models.base_params.models_max, count_running(), n_loading, n_sleeping, n_stopping,
         mem.empty() ? "n/a" : mem.c_str(),
@@ -349,7 +349,7 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     if (!memory_enabled()) {
         return false;
     }
-    const auto missing = deficit(name);
+    const auto missing = deficit(name, replica_id);
     if (missing.empty()) {
         return false;
     }
@@ -404,6 +404,12 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
         {
             std::unique_lock<std::mutex> lk(models.mutex);
             if (!limits_exceeded(lk, name, replica_id)) {
+                return;
+            }
+            // evicting replicas that hold nothing on the deficit devices cannot free the memory
+            if (has_capacity(lk) && !eviction_can_resolve(name, replica_id)) {
+                SRV_INF("replica %s is short on its designated device and no running replica holds memory there, not evicting\n",
+                        server_replica_key(name, replica_id).c_str());
                 return;
             }
             victim = pick_victim(lk);
@@ -702,16 +708,25 @@ int64_t server_models_sched::available(const std::string & dev) const {
     return dm->second.total - dm->second.external - n_held;
 }
 
-std::map<std::string, size_t> server_models_sched::deficit(const std::string & name) const {
+std::map<std::string, size_t> server_models_sched::deficit(const std::string & name, int replica_id) const {
     std::map<std::string, size_t> res;
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || !it->second.memory.min) {
         return res;
     }
+    std::string device;
+    if (replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
+        device = it->second.replicas[replica_id].device;
+    }
     const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
     for (const auto & d : it->second.memory.min->devices) {
         // host memory is assumed unlimited, same as --fit
         if (!d.is_device() || d.total == 0) {
+            continue;
+        }
+        // a designated-device replica says nothing about the other devices;
+        // its own model's reservations on them stay counted where they live
+        if (!device.empty() && d.name != device) {
             continue;
         }
         if (device_memory.find(d.name) == device_memory.end()) {
@@ -723,4 +738,19 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
         }
     }
     return res;
+}
+
+bool server_models_sched::eviction_can_resolve(const std::string & name, int replica_id) const {
+    const auto missing = deficit(name, replica_id);
+    if (missing.empty()) {
+        return true; // a capacity rejection, eviction frees slots
+    }
+    for (const auto & [key, devs] : held) {
+        for (const auto & [dev, bytes] : devs) {
+            if (missing.count(dev)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
