@@ -1600,6 +1600,52 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             }
         }
 
+        if (opts.role == SERVER_ROLE_INSTANCE && meta.dupe_max > 1) {
+            // the disk budget is global: the replicas share one cache dir and each trims it
+            // to its own limit, so each child gets budget/dupe_max, conservative on a shared dir
+            std::string val;
+            bool via_args = false;
+            for (size_t i = 0; i + 1 < child_args.size(); i++) {
+                if (child_args[i] == "--cache-disk-max-size") {
+                    val = child_args[i + 1]; // the child arg parse keeps the last value
+                    via_args = true;
+                }
+            }
+            if (!via_args) {
+                // the child parses LLAMA_PERSISTENT_KV_MB after LLAMA_ARG_CACHE_DISK_MAX_SIZE, so it wins
+                for (const char * key : { "LLAMA_PERSISTENT_KV_MB", "LLAMA_ARG_CACHE_DISK_MAX_SIZE" }) {
+                    const std::string prefix = std::string(key) + "=";
+                    for (const auto & e : child_env) {
+                        if (e.rfind(prefix, 0) == 0) {
+                            val = e.substr(prefix.size());
+                            break;
+                        }
+                    }
+                    if (!val.empty()) {
+                        break;
+                    }
+                }
+            }
+            int budget = -1;
+            try {
+                budget = std::stoi(val);
+            } catch (...) {}
+            if (budget > 0) {
+                const int per_child = std::max(1, budget / meta.dupe_max);
+                if (via_args) {
+                    for (size_t i = 0; i + 1 < child_args.size(); i++) {
+                        if (child_args[i] == "--cache-disk-max-size") {
+                            child_args[i + 1] = std::to_string(per_child);
+                        }
+                    }
+                } else {
+                    set_child_env(child_env, "LLAMA_PERSISTENT_KV_MB", std::to_string(per_child));
+                }
+                SRV_INF("model %s: disk cache budget %d MiB split over %d replicas, %d MiB per child\n",
+                        meta.name.c_str(), budget, meta.dupe_max, per_child);
+            }
+        }
+
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             rep.status = SERVER_MODEL_STATUS_DOWNLOADING;
             child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_DOWNLOAD));
