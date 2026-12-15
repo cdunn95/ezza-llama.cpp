@@ -799,6 +799,20 @@ void server_prompt_cache_disk::flush() {
     cv.wait(lk, [this] { return jobs_pending.empty() && n_writing == 0; });
 }
 
+bool server_prompt_cache_disk::is_idle(int idle_seconds) const {
+    if (idle_seconds <= 0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(mutex);
+    return ggml_time_us() - t_last_activity >= int64_t(idle_seconds) * 1000000;
+}
+
+bool server_prompt_cache_disk::is_committed(const server_tokens & tokens) const {
+    std::lock_guard<std::mutex> lk(mutex);
+    const std::string name = make_name(compat, tokens.get_hash());
+    return std::any_of(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name; });
+}
+
 void server_prompt_cache_disk::drain() {
     {
         std::lock_guard<std::mutex> lk(mutex);
@@ -916,6 +930,18 @@ void server_prompt_cache::flush_to_disk() {
 
     for (auto & state : states) {
         save_to_disk(state, false);
+    }
+}
+
+void server_prompt_cache::flush_new_to_disk() {
+    if (!disk) {
+        return;
+    }
+
+    for (auto & state : states) {
+        if (!disk->is_committed(state.prompt.tokens)) {
+            save_to_disk(state, false);
+        }
     }
 }
 

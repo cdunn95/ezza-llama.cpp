@@ -389,6 +389,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
+                // idle tick on the loop thread, the lock is retaken at the top of the loop
+                lock.unlock();
+                if (callback_idle) {
+                    callback_idle();
+                }
                 // otherwise, loop again to check sleeping condition
             }
         }

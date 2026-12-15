@@ -1184,6 +1184,26 @@ private:
         prompt_cache->disk->drain();
     }
 
+    // periodic durability sweep: the idle slots' states go to disk, they stay in the RAM,
+    // the states whose file is already committed are skipped
+    void sweep_prompt_cache_to_disk() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        if (!prompt_cache->disk->is_idle(params_base.cache_disk_idle_seconds)) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_save(*prompt_cache);
+            }
+        }
+
+        prompt_cache->flush_new_to_disk();
+    }
+
     void destroy(bool on_sleep = false) {
         flush_prompt_cache(on_sleep);
 
@@ -1752,6 +1772,9 @@ private:
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
+        });
+        queue_tasks.on_idle([this]() {
+            sweep_prompt_cache_to_disk();
         });
         queue_tasks.on_slot_reset([this]() {
             // the router handed the session ownership to another session: publish the

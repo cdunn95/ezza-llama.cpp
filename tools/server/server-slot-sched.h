@@ -116,6 +116,9 @@ struct server_prompt_cache {
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
 
+    // saves the states that are not committed to disk yet, the periodic sweep uses it
+    void flush_new_to_disk();
+
 private:
     void save_to_disk(server_prompt_cache_state & state, bool move_data);
 

@@ -102,6 +102,12 @@ struct server_prompt_cache_disk {
     // waits until the queued writes are done, the cache stays usable
     void flush();
 
+    // true when the cache saw no activity for idle_seconds, <= 0 = always true
+    bool is_idle(int idle_seconds) const;
+
+    // true when a file of these exact tokens is already committed
+    bool is_committed(const server_tokens & tokens) const;
+
     // waits for the writer threads to finish the queued writes, the cache is not usable after this
     void drain();
 

@@ -47,6 +47,7 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::function<void(void)>                 callback_slot_reset;
+    std::function<void(void)>                 callback_idle;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -154,6 +155,12 @@ public:
     // Register the function run for a router-forced slot reset; the caller holds mutex_tasks
     void on_slot_reset(std::function<void()> callback) {
         callback_slot_reset = std::move(callback);
+    }
+
+    // Register the function run on the loop thread while it waits with no work, about once
+    // per second, not holding mutex_tasks; e.g. the periodic prompt cache durability sweep
+    void on_idle(std::function<void()> callback) {
+        callback_idle = std::move(callback);
     }
 
 private:
