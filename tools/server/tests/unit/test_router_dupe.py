@@ -240,12 +240,11 @@ def test_ownership_persists_across_turns_and_forced_sleep(monkeypatch, tmp_path)
     assert _metric_sum(metrics, "router_replica_spawned_total") == 1
 
 
-# S7/S14 + persist-before-evict hook: the fifth session evicts the LRU idle owner.
-# The default session store is a no-op, so the hook is asserted through the eviction
-# metric and log marker; ordering (persist before request_stop) is enforced in C++
-# per spec 3.2 step 3 and re-asserted by the cache team's store tests.
+# S7/S14 + spec section 6 ownership handoff: the fifth session takes over the LRU
+# idle replica through an ownership swap, the weights stay loaded and no process is
+# evicted; the store hook records the handoff metadata child-side.
 
-def test_fifth_session_evicts_lru_idle_owner(monkeypatch, tmp_path):
+def test_fifth_session_takes_over_lru_idle_owner(monkeypatch, tmp_path):
     server = _router(monkeypatch, tmp_path, models_max=4, max=4)
     server.start()
 
@@ -257,13 +256,14 @@ def test_fifth_session_evicts_lru_idle_owner(monkeypatch, tmp_path):
 
     assert _chat(server, conv="c4").status_code == 200
     metrics = _metrics(server)
-    assert _metric_sum(metrics, "router_replica_evicted_total") == 1
-    assert _metric_sum(metrics, "router_replica_spawned_total") == 5
-    assert _log(server).count("evicting replica") == 1
+    assert _metric_sum(metrics, "router_replica_ownership_swap_total") == 1
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 4
+    assert _log(server).count("ownership swap model=") == 1
 
-    # the evicted session re-places on its next turn instead of failing
+    # the handed-out session re-places on its next turn instead of failing
     assert _chat(server, conv="c0").status_code == 200
-    assert _metric_sum(_metrics(server), "router_replica_evicted_total") == 2
+    assert _metric_sum(_metrics(server), "router_replica_ownership_swap_total") == 2
 
 
 # S15/S26 queueing: with every replica busy a new session queues and nothing busy is evicted
@@ -659,6 +659,48 @@ def test_duplicate_child_args_carry_designated_device(monkeypatch, tmp_path):
         "instance child did not receive the designated device"
     assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=measure role=measure args_device=CPU\b", log), \
         "measure child did not receive the designated device"
+
+
+# Ownership swap: a second session hands over a loaded replica without a reload,
+# the outgoing session re-places on its next turn
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc child scan")
+def test_ownership_swap_without_reload(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.start()
+
+    assert _chat(server, conv="swap-a").status_code == 200
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 1
+    pids_before = set(_child_pids(server.process.pid))
+    assert len(pids_before) == 1
+
+    assert _chat(server, conv="swap-b").status_code == 200
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_ownership_swap_total") == 1
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 1, "swap spawned a new child"
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0
+    assert set(_child_pids(server.process.pid)) == pids_before, "swap reloaded the child process"
+    assert "ownership swap model=" in _log(server)
+
+    # the handed-out session re-places on its next turn: its tracker entry was released
+    assert _chat(server, conv="swap-a").status_code == 200
+    assert _metric_sum(_metrics(server), "router_replica_ownership_swap_total") == 2
+
+
+# A rejoining session that wakes a slept replica sees its persisted state record
+
+def test_sleep_wake_surfaces_restore_record(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1, sleep_idle_seconds=1)
+    server.start()
+
+    assert _chat(server, conv="wake").status_code == 200
+    slept = _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_sleep_forced_total") >= 1)
+    assert slept, "replica was not put to sleep"
+
+    assert _chat(server, conv="wake").status_code == 200
+    assert _metric_sum(_metrics(server), "router_session_restore_total") >= 1, \
+        "the rejoining session did not surface its persisted state record"
 
 
 # S3 follow-up: with a list, the replicas take the positional devices, replica 0 first
