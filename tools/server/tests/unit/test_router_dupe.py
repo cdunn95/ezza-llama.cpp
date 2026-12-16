@@ -829,6 +829,18 @@ def test_conflicting_cache_dir_limits_rejected():
     assert "SRV_WRN(\"models '%s' and '%s' share the disk cache dir" not in models
 
 
+def test_unbind_owner_guards_unplaced_session():
+    # a queued session that times out reaches timeout cleanup with replica_id -1:
+    # unbind_owner must bounds-check like release_reserved, before any indexing
+    models = _src(SRC_MODELS)
+    fn = models[models.index("void server_models::unbind_owner"):]
+    fn = fn[:fn.index("\n}\n")]
+    guard = fn.index("replica_id >= 0")
+    size = fn.index("replica_id < (int) it->second.replicas.size()")
+    first_index = fn.index("replicas[replica_id]")
+    assert guard < first_index and size < first_index
+
+
 def test_graph_reuse_metric_counter():
     # D6: the counter is declared, accumulated from llama_perf_context and rendered
     assert "uint64_t n_graph_reused = 0;" in _src(SRC_COMMON_H)

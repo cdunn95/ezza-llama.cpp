@@ -2729,7 +2729,10 @@ void server_models::bind_owner(const std::string & name, int replica_id, const s
 void server_models::unbind_owner(const std::string & name, int replica_id, const std::string & key) {
     std::lock_guard<std::mutex> lk(mutex);
     auto it = mapping.find(name);
-    if (it != mapping.end() && it->second.replicas[replica_id].owner_hash == key) {
+    // replica_id can be -1: a queued session with no replica yet, or an expired entry
+    // recorded before placement resolved
+    if (it != mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()
+            && it->second.replicas[replica_id].owner_hash == key) {
         it->second.replicas[replica_id].owner_hash.clear();
     }
 }
