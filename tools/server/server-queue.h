@@ -19,6 +19,7 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool req_slot_reset = false; // router ownership handoff, see request_slot_reset()
+    int64_t t_slot_reset_req_us = 0; // when the reset was requested, guards against late tasks
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -46,7 +47,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
-    std::function<void(void)>                 callback_slot_reset;
+    std::function<void(int64_t)>              callback_slot_reset; // arg: t_slot_reset_req_us
     std::function<void(void)>                 callback_idle;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
@@ -78,7 +79,8 @@ public:
     // publish the idle slots' state and clear them, on the start_loop() thread
     void request_slot_reset() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
-        req_slot_reset = true;
+        req_slot_reset      = true;
+        t_slot_reset_req_us = ggml_time_us();
         condition_tasks.notify_all();
     }
 
@@ -153,7 +155,8 @@ public:
     }
 
     // Register the function run for a router-forced slot reset; the caller holds mutex_tasks
-    void on_slot_reset(std::function<void()> callback) {
+    // the arg is the time the reset was requested, in ggml_time_us()
+    void on_slot_reset(std::function<void(int64_t)> callback) {
         callback_slot_reset = std::move(callback);
     }
 

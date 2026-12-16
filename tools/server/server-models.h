@@ -479,7 +479,7 @@ public:
     int place_replica(const std::string & name, const std::string & key, bool * out_reserved = nullptr);
 
     // one SRV_INF placement line, hashed key only
-    void log_placement(const std::string & key, const std::string & name, int replica_id);
+    void log_placement(const std::string & key, const std::string & name, int replica_id, const std::string & why);
 
     // a rejoining session lands on a replica that slept or was reloaded: surface a
     // persisted state record if one exists, the child's cache tiers decide the reuse

@@ -42,6 +42,7 @@ struct server_session_store_record : server_session_store {
                     oldest = it;
                 }
             }
+            SRV_DBG("session record %s dropped at the %zu record cap\n", oldest->first.c_str(), limit);
             records.erase(oldest);
         }
         records[model + "#" + owner_hash] = record_t { ggml_time_ms(), state };

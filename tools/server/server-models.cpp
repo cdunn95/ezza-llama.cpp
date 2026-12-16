@@ -404,6 +404,30 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
             rendered.unset_option("LLAMA_ARG_TENSOR_SPLIT");
         }
         rendered.unset_option("LLAMA_ARG_MAIN_GPU");
+        // an inherited draft device would pull the MTP draft back onto the original's device,
+        // the arg has no env so preset get/unset cannot reach it: match on the arg name.
+        // only a value naming the original's own device is dropped, a pool-eligible or
+        // foreign explicit value is intentional and stays
+        for (auto it = rendered.options.begin(); it != rendered.options.end();) {
+            const bool is_draft_dev = std::any_of(it->first.args.begin(), it->first.args.end(),
+                    [](const char * a) { return std::string(a) == "--spec-draft-device"; });
+            if (!is_draft_dev || own_device.empty()) {
+                ++it;
+                continue;
+            }
+            bool own_only = !it->second.empty();
+            for (const auto & part : string_split<std::string>(it->second, ',')) {
+                if (part != own_device) {
+                    own_only = false;
+                    break;
+                }
+            }
+            if (own_only) {
+                it = rendered.options.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     // TODO: maybe validate preset before rendering ?
     // render args
@@ -603,6 +627,14 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
                     meta.name.c_str(), pool, meta.dupe_max - 1, pool + 1);
         }
     }
+
+    std::string pool_str;
+    for (const auto & dev : meta.dupe_devices) {
+        pool_str += (pool_str.empty() ? "" : ",") + dev;
+    }
+    SRV_INF("model '%s' dupe config: max=%d pool=[%s] min=%d sleep_idle=%d\n",
+            meta.name.c_str(), meta.dupe_max, pool_str.empty() ? "none" : pool_str.c_str(),
+            meta.effective_dupe_min(base_params.model_dupe_min), meta.dupe_sleep_idle_seconds);
 }
 
 void server_models::add_model(server_model_meta && meta) {
@@ -670,7 +702,7 @@ void server_models::add_model(server_model_meta && meta) {
     mapping[name] = std::move(inst);
 
     // the size limit is global over the shared cache dir: models sharing a dir with
-    // different positive limits fight over it, warn once per pair
+    // different positive limits fight over it, reject the registration
     auto cache_dir_budget = [](const common_preset & preset) {
         std::string dir, val;
         if (!preset.get_option("LLAMA_PERSISTENT_KV_DIR", dir)) {
@@ -702,8 +734,9 @@ void server_models::add_model(server_model_meta && meta) {
             }
             const auto other_cache = cache_dir_budget(other.meta.preset);
             if (other_cache.first == cache.first && other_cache.second > 0 && other_cache.second != cache.second) {
-                SRV_WRN("models '%s' and '%s' share the disk cache dir '%s' with different size limits (%d vs %d MiB)\n",
-                        name.c_str(), other_name.c_str(), cache.first.c_str(), cache.second, other_cache.second);
+                throw std::runtime_error(string_format(
+                        "models '%s' and '%s' share the disk cache dir '%s' with conflicting size limits (%d vs %d MiB)",
+                        name.c_str(), other_name.c_str(), cache.first.c_str(), cache.second, other_cache.second));
             }
         }
     }
@@ -1584,45 +1617,76 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     // dynamic pool placement: an additional replica takes a free pool device, the previous
     // device of this replica wins when still in the pool and free
     if (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0 && !meta.dupe_devices.empty()) {
-        std::vector<std::string> occupied;
-        for (const auto & [other_name, other_inst] : mapping) {
-            for (const auto & other : other_inst.replicas) {
-                if (other.is_running() && !other.device.empty()) {
-                    occupied.push_back(other.device);
+        std::string placed;
+        for (int attempt = 0; ; attempt++) {
+            std::vector<std::string> occupied;
+            for (const auto & [other_name, other_inst] : mapping) {
+                for (const auto & other : other_inst.replicas) {
+                    if (other.is_running() && !other.device.empty()) {
+                        occupied.push_back(other.device);
+                    }
                 }
             }
-        }
-        const auto is_free = [&occupied](const std::string & dev) {
-            return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
-        };
-        std::string selected;
-        if (!rep.device.empty() && is_free(rep.device)
-                && std::find(meta.dupe_devices.begin(), meta.dupe_devices.end(), rep.device) != meta.dupe_devices.end()) {
-            selected = rep.device;
-        } else {
-            for (const auto & dev : meta.dupe_devices) {
-                if (is_free(dev) && sched->device_accommodates(name, dev)) {
-                    selected = dev;
-                    break;
-                }
-            }
-            if (selected.empty()) {
+            const auto is_free = [&occupied](const std::string & dev) {
+                return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
+            };
+            std::string selected;
+            if (!rep.device.empty() && is_free(rep.device)
+                    && std::find(meta.dupe_devices.begin(), meta.dupe_devices.end(), rep.device) != meta.dupe_devices.end()) {
+                selected = rep.device;
+            } else {
                 for (const auto & dev : meta.dupe_devices) {
-                    if (is_free(dev)) {
+                    if (is_free(dev) && sched->device_accommodates(name, dev)) {
                         selected = dev;
                         break;
                     }
                 }
+                if (selected.empty()) {
+                    // the fallback ignores memory, but a device whose memory cannot be probed
+                    // would fail admission later: keep it out of the selection
+                    for (const auto & dev : meta.dupe_devices) {
+                        if (is_free(dev) && sched->device_measurable(dev)) {
+                            selected = dev;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!selected.empty()) {
+                placed = selected;
+                break;
+            }
+            // retry the selection once after an eviction attempt
+            if (attempt > 0) {
+                break;
+            }
+            // the pool is exhausted: evict one replica holding a pool device above its warm
+            // floor, wait for it to exit, then retry the selection
+            const auto victim = sched->pick_victim_pool(lk, meta.dupe_devices);
+            if (victim.empty()) {
+                break;
+            }
+            SRV_INF("pool of model '%s' is exhausted, evicting replica %s to free a pool device\n",
+                    name.c_str(), server_replica_key(victim.name, victim.replica_id).c_str());
+            evict_replica(victim.name, victim.replica_id, victim.owner_hash);
+            // bounded like the ownership-swap path: on timeout fall through to the throw
+            const int64_t deadline = ggml_time_ms() + 30000;
+            while (ggml_time_ms() < deadline) {
+                auto vit = mapping.find(victim.name);
+                if (vit != mapping.end() && !vit->second.replicas[victim.replica_id].is_running()) {
+                    break;
+                }
+                cv.wait_for(lk, std::chrono::milliseconds(100));
             }
         }
-        if (selected.empty()) {
+        if (placed.empty()) {
             // the throw keeps the request queued for pool capacity instead of spawning
             // off-pool, the queue waiter retries on every state change
             throw std::runtime_error(string_format(
                     "model '%s' replica %d: all %zu pool device(s) are occupied, eligible capacity temporarily unavailable",
                     name.c_str(), replica_id, meta.dupe_devices.size()));
         }
-        rep.device = selected;
+        rep.device = placed;
     }
 
     // Re-check capacity under the lock to prevent concurrent loads from
@@ -1658,6 +1722,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     rep.last_active = rep.last_used;
 
     if (rep.port <= 0) {
+        // do not wedge the replica in LOADING, waiters must be able to retry
+        rep.status = SERVER_MODEL_STATUS_UNLOADED;
+        cv.notify_all();
         throw std::runtime_error("failed to get a port number");
     }
 
@@ -1667,8 +1734,15 @@ void server_models::load_replica(const std::string & name, int replica_id, const
 
         // only pool replicas get their assigned device in the child args, an env would lose
         // to an inherited CLI --device; the original instance renders its real config
-        meta.update_args(ctx_preset, bin_path, rep.port, rep.args,
-                (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0) ? rep.device : std::string()); // render args
+        try {
+            meta.update_args(ctx_preset, bin_path, rep.port, rep.args,
+                    (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0) ? rep.device : std::string()); // render args
+        } catch (...) {
+            // do not wedge the replica in LOADING, waiters must be able to retry
+            rep.status = SERVER_MODEL_STATUS_UNLOADED;
+            cv.notify_all();
+            throw;
+        }
 
         std::vector<std::string> child_args = rep.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
@@ -1718,9 +1792,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                 }
                 return "-";
             };
-            SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s\n",
+            SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s draft_device=%s\n",
                 name.c_str(), replica_id, arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
-                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str());
+                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), arg_value("--spec-draft-device").c_str());
         }
 
         SRV_INF("%s", "spawning server instance with args:\n");
@@ -1732,6 +1806,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         // the child writes its commands to stdout and its logs to stderr
         int options = subprocess_option_no_window;
         if (!rep.subproc->sproc.create(child_args, options, child_env)) {
+            // do not wedge the replica in LOADING, waiters must be able to retry
+            rep.status = SERVER_MODEL_STATUS_UNLOADED;
+            cv.notify_all();
             throw std::runtime_error("failed to spawn server instance");
         }
     }
@@ -2787,7 +2864,7 @@ void server_models::signal_session_restore(const std::string & name, int replica
     }
 }
 
-void server_models::log_placement(const std::string & key, const std::string & name, int replica_id) {
+void server_models::log_placement(const std::string & key, const std::string & name, int replica_id, const std::string & why) {
     std::string device;
     {
         std::lock_guard<std::mutex> lk(mutex);
@@ -2796,8 +2873,8 @@ void server_models::log_placement(const std::string & key, const std::string & n
             device = it->second.replicas[replica_id].device;
         }
     }
-    SRV_INF("Session [%s] -> Model [%s] -> Replica [%d] -> Device [%s] at [%" PRId64 "]\n",
-            key.c_str(), name.c_str(), replica_id, device.c_str(), ggml_time_ms());
+    SRV_INF("Session [%s] -> Model [%s] -> Replica [%d] -> Device [%s] at [%" PRId64 "] why=%s\n",
+            key.c_str(), name.c_str(), replica_id, device.c_str(), ggml_time_ms(), why.c_str());
 }
 
 void server_models::command_replica_sleep(const std::string & name, const replica_t & rep) {
@@ -3094,12 +3171,17 @@ void server_models_routes::init_routes() {
 
         // the session key is the hashed, length-limited header value; the raw value is
         // never stored or logged
-        std::string key = models.session_key_of(
-                conv_id_from_headers_named(req.headers, params.model_dupe_session_header));
+        const std::string conv_id = conv_id_from_headers_named(req.headers, params.model_dupe_session_header);
+        // presence only, never the value: tells a missing header apart from other causes
+        SRV_DBG("proxy_post model=%s session header '%s' present=%s\n",
+                name.c_str(), params.model_dupe_session_header.c_str(), conv_id.empty() ? "no" : "yes");
+        std::string key = models.session_key_of(conv_id);
 
         if (params.model_dupe_affinity && !key.empty()) {
             // ttl expiry releases the entry and the owner binding it held
             if (auto stale = models.conv_models.take_if_expired(key, ggml_time_ms())) {
+                SRV_DBG("session %s expired, unbinding owner of model=%s replica=%d\n",
+                        key.c_str(), stale->model.c_str(), stale->replica_id);
                 models.unbind_owner(stale->model, stale->replica_id, key);
             }
             // affinity hit: the owning replica serves the session again
@@ -3124,7 +3206,7 @@ void server_models_routes::init_routes() {
                     if (view->replicas[entry->replica_id].status == SERVER_MODEL_STATUS_SLEEPING) {
                         models.signal_session_restore(name, entry->replica_id, key);
                     }
-                    models.log_placement(key, name, rid);
+                    models.log_placement(key, name, rid, "affinity-hit");
                     models.metric_affinity_hits.fetch_add(1);
                     return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved);
                 }
@@ -3164,7 +3246,7 @@ void server_models_routes::init_routes() {
                         "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
                 return error_res;
             }
-            models.log_placement(key, name, rid);
+            models.log_placement(key, name, rid, "affinity-miss");
             models.metric_affinity_misses.fetch_add(1);
             return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved);
         }

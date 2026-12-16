@@ -727,3 +727,116 @@ def test_pool_replicas_use_first_fit_device(monkeypatch, tmp_path):
 
     log = _log(server)
     assert re.search(r"spawn_config model=\S+ replica=1 role=instance args_device=ROCm0\b", log)
+
+
+#
+# Source-level checks for the pool-exhaustion / draft-placement remediation.
+# They assert the C++ source carries the required semantics, no router is run.
+
+_SERVER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SRC_MODELS = os.path.join(_SERVER_DIR, "server-models.cpp")
+SRC_SCHED  = os.path.join(_SERVER_DIR, "server-models-sched.cpp")
+
+
+def _src(path):
+    with open(path) as f:
+        return f.read()
+
+
+def test_proxy_post_logs_session_header_presence_only():
+    # FIX 1: presence flag only, the header value must never reach the log
+    lines = _src(SRC_MODELS).splitlines()
+    i = next(i for i, ln in enumerate(lines) if "present=%s" in ln)
+    stmt = "\n".join(lines[i:i + 3])  # the SRV_DBG spans a format line and its args line
+    assert "conv_id.empty()" in stmt
+    assert "conv_id.c_str()" not in stmt
+    assert "conv_id.data()" not in stmt
+
+
+def test_pool_exhaustion_evicts_pool_device_victims_above_floor():
+    # FIX 2: victims hold a pool device and stay above the warm floor, one retry, throw stays
+    sched = _src(SRC_SCHED)
+    fn = sched[sched.index("server_models_sched::pick_victim_pool"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "effective_dupe_min" in fn
+    assert "n_running <= dupe_min" in fn
+    assert "pool_devices" in fn
+    assert "rep.is_running()" in fn  # only running holders can free a device
+    models = _src(SRC_MODELS)
+    assert "sched->pick_victim_pool(lk, meta.dupe_devices)" in models
+    assert "attempt > 0" in models
+
+
+def test_rendered_pool_replica_drops_inherited_draft_device():
+    # FIX 3: matched by arg name (no env exists), erase guarded by all-parts-equal-own_device
+    src = _src(SRC_MODELS)
+    seg = src[src.index("is_draft_dev"):][:1200]
+    assert '"--spec-draft-device"' in seg
+    assert "own_device.empty()" in seg
+    assert "own_only" in seg
+    assert "part != own_device" in seg
+    assert "rendered.options.erase(it)" in seg
+
+
+def test_failed_spawn_resets_loading_status():
+    # FIX 4: both post-LOADING throw sites reset the status and wake waiters
+    lines = _src(SRC_MODELS).splitlines()
+    n = sum(1 for i in range(len(lines) - 1)
+            if "SERVER_MODEL_STATUS_UNLOADED;" in lines[i] and "cv.notify_all();" in lines[i + 1])
+    # port failure, update_args failure, spawn failure
+    assert n == 3, f"expected 3 LOADING resets, found {n}"
+
+
+def test_fallback_selection_skips_unprobeable_devices():
+    # FIX 5: the memory-ignoring fallback keeps unprobeable devices out of the selection
+    models = _src(SRC_MODELS)
+    sched = _src(SRC_SCHED)
+    assert "sched->device_measurable(dev)" in models
+    seg = sched[sched.index("server_models_sched::device_measurable"):]
+    seg = seg[:seg.index("\n}\n")]
+    assert "device_memory.count(device)" in seg
+    assert "probe_available(device)" in seg
+
+
+SRC_QUEUE_H  = os.path.join(_SERVER_DIR, "server-queue.h")
+SRC_QUEUE_CPP = os.path.join(_SERVER_DIR, "server-queue.cpp")
+SRC_CONTEXT  = os.path.join(_SERVER_DIR, "server-context.cpp")
+SRC_COMMON_H = os.path.join(_SERVER_DIR, "server-common.h")
+SRC_TASK     = os.path.join(_SERVER_DIR, "server-task.cpp")
+
+
+def test_slot_reset_is_timestamp_guarded():
+    # F-4: the reset request stamps a local time, the callback skips slots touched after it
+    queue_h = _src(SRC_QUEUE_H)
+    fn = queue_h[queue_h.index("void request_slot_reset()"):]
+    fn = fn[:fn.index("\n    }")]
+    assert "req_slot_reset      = true;" in fn
+    assert "t_slot_reset_req_us = ggml_time_us();" in fn
+    assert "callback_slot_reset(t_slot_reset_req_us);" in _src(SRC_QUEUE_CPP)
+    ctx = _src(SRC_CONTEXT)
+    seg = ctx[ctx.index("on_slot_reset"):]
+    seg = seg[:seg.index("metrics.init();")]
+    assert "(int64_t t_reset_us)" in seg
+    assert "slot.t_last_used >= t_reset_us" in seg
+
+
+def test_conflicting_cache_dir_limits_rejected():
+    # F-7: a second model with a different positive limit for the same dir fails registration
+    models = _src(SRC_MODELS)
+    seg = models[models.index("const auto cache = cache_dir_budget"):]
+    assert "throw std::runtime_error(string_format(" in seg
+    assert "conflicting size limits" in seg
+    assert "SRV_WRN(\"models '%s' and '%s' share the disk cache dir" not in models
+
+
+def test_graph_reuse_metric_counter():
+    # D6: the counter is declared, accumulated from llama_perf_context and rendered
+    assert "uint64_t n_graph_reused = 0;" in _src(SRC_COMMON_H)
+    ctx = _src(SRC_CONTEXT)
+    seg = ctx[ctx.index("void metrics_post_decode"):][:400]
+    assert "metrics.n_graph_reused = " in seg
+    assert "llama_perf_context(ctx_tgt).n_reused" in seg
+    task = _src(SRC_TASK)
+    seg = task[task.index('"n_graph_reused_total"'):]
+    seg = seg[:seg.index("}, {")]
+    assert "metrics.n_graph_reused" in seg

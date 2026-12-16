@@ -107,6 +107,9 @@ struct server_models_sched {
     };
     victim_t pick_victim(std::unique_lock<std::mutex> & lk);
 
+    // pick_victim restricted to replicas holding one of pool_devices, for pool exhaustion
+    victim_t pick_victim_pool(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & pool_devices);
+
     // requests wanting the same (model, replica) share one entry, so they all need only one
     // slot and all get unblocked by the single load that entry performs. replica_id -1 is the
     // legacy any-replica entry, merged by model as before
@@ -146,6 +149,9 @@ struct server_models_sched {
 
     // true when the projected footprint of name fits the device without eviction, for pool placement
     bool device_accommodates(const std::string & name, const std::string & device) const;
+
+    // true when the device has a measured row or its free memory probes successfully
+    bool device_measurable(const std::string & device) const;
 
     //
     // memory accounting (--models-memory-margin), the router resolves the dupe device names and

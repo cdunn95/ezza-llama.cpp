@@ -24,7 +24,7 @@ struct server_prompt_cache_disk_params {
     size_t limit_size   = 0;   // in bytes, 0 = no limit
     size_t ram_mib      = 512; // staging budget of the write queue, per process
     size_t min_tokens   = 64;  // prompts with fewer tokens are not saved
-    int    idle_seconds = 30;  // the writer waits for this much inactivity, 0 = write immediately
+    int    idle_seconds = 30;  // the writer waits this long after queueing a job, 0 = write immediately
     int    io_threads   = 1;   // writer threads sharing one queue, 1..8
     size_t min_free_mib = 0;   // skip the write when the free disk space is below this, 0 = off
     int    ttl_seconds  = 0;   // delete files older than this, 0 = off
@@ -120,7 +120,9 @@ private:
         std::vector<char> tokens_data;
         common_state_data main;
         common_state_data drft;
-        std::vector<char> checkpoints;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+
+        int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
     };
 
     using entry_list = std::list<server_prompt_cache_disk_entry>;

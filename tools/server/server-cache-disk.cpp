@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <regex>
 
 #ifdef _WIN32
 # include <windows.h>
@@ -30,11 +29,55 @@ namespace fs = std::filesystem;
 
 static const char * FILE_EXT = ".cache";
 
-// of any compat id, other files in the directory are left alone
-static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
+static bool is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
 
-// {name}.{pid}.tmp, the pid keeps a fresh tmp of another process apart from a stale one
-static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache(?:\\.[0-9]+)?\\.tmp");
+// {16 hex}-{32 hex}.cache, of any compat id, other files in the directory are left alone
+static bool is_file_name(const std::string & name) {
+    static constexpr size_t len_body = 16 + 1 + 32;
+    static constexpr size_t len_ext  = 6; // ".cache"
+
+    if (name.size() != len_body + len_ext) {
+        return false;
+    }
+
+    for (size_t i = 0; i < len_body; i++) {
+        if (i == 16) {
+            if (name[i] != '-') {
+                return false;
+            }
+        } else if (!is_hex_digit(name[i])) {
+            return false;
+        }
+    }
+
+    return name.substr(len_body) == FILE_EXT;
+}
+
+// is_file_name with an optional ".{pid}" suffix and ".tmp", the pid keeps a fresh tmp of
+// another process apart from a stale one
+static bool is_file_name_tmp(const std::string & name) {
+    static constexpr size_t len_tmp = 4; // ".tmp"
+
+    if (name.size() <= len_tmp) {
+        return false;
+    }
+
+    const std::string stem = name.substr(0, name.size() - len_tmp);
+    const size_t dot       = stem.rfind('.');
+
+    if (dot != std::string::npos) {
+        // the pid part is decimal digits only
+        if (dot + 1 == stem.size() || stem.find_first_not_of("0123456789", dot + 1) != std::string::npos) {
+            return false;
+        }
+
+        return is_file_name(stem.substr(0, dot));
+    }
+
+    return is_file_name(stem);
+}
 
 // a tmp file older than this was left by a killed process
 static const int64_t TMP_MAX_AGE_US = 10 * 1000 * 1000;
@@ -47,16 +90,22 @@ static int current_pid() {
 #endif
 }
 
-// CRC32, ISO-HDLC, the table is built at load time so the writers need no synchronization
+// CRC32, ISO-HDLC, slicing by 8, the tables are built at load time so the readers and writers need no synchronization
 static const auto CRC_TABLE = [] {
-    std::array<uint32_t, 256> table;
+    std::array<std::array<uint32_t, 256>, 8> table{};
 
-    for (uint32_t i = 0; i < table.size(); i++) {
+    for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int j = 0; j < 8; j++) {
             c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
         }
-        table[i] = c;
+        table[0][i] = c;
+    }
+
+    for (int k = 1; k < 8; k++) {
+        for (uint32_t i = 0; i < 256; i++) {
+            table[k][i] = (table[k - 1][i] >> 8) ^ table[0][table[k - 1][i] & 0xff];
+        }
     }
 
     return table;
@@ -66,8 +115,21 @@ static uint32_t crc32_update(uint32_t crc, const void * data, size_t len) {
     const uint8_t * p = (const uint8_t *) data;
 
     crc = ~crc;
+
+    while (len >= 8) {
+        crc = CRC_TABLE[7][(crc ^ p[0]) & 0xff] ^
+              CRC_TABLE[6][(crc >>  8) & 0xff] ^
+              CRC_TABLE[5][(crc >> 16) & 0xff] ^
+              CRC_TABLE[4][(crc >> 24)       ] ^
+              CRC_TABLE[6][p[1]] ^ CRC_TABLE[5][p[2]] ^ CRC_TABLE[4][p[3]] ^ CRC_TABLE[3][p[4]] ^
+              CRC_TABLE[2][p[5]] ^ CRC_TABLE[1][p[6]] ^ CRC_TABLE[0][p[7]];
+
+        p   += 8;
+        len -= 8;
+    }
+
     for (size_t i = 0; i < len; i++) {
-        crc = CRC_TABLE[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+        crc = CRC_TABLE[0][(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     }
 
     return ~crc;
@@ -87,6 +149,19 @@ static std::string make_name(const std::string & compat, const server_tokens::pr
         res += hex[hash[i] & 0xf];
     }
     return res + FILE_EXT;
+}
+
+static server_cache_disk_checkpoint make_ckpt_header(const common_prompt_checkpoint & ckpt) {
+    server_cache_disk_checkpoint res;
+
+    res.n_tokens  = ckpt.n_tokens;
+    res.pos_min   = ckpt.pos_min;
+    res.pos_max   = ckpt.pos_max;
+    res.size_tgt  = ckpt.data_tgt.size();
+    res.size_dft  = ckpt.data_dft.size();
+    res.size_spec = ckpt.data_spec.size();
+
+    return res;
 }
 
 static void read_bytes(std::ifstream & in, void * data, size_t size) {
@@ -185,7 +260,7 @@ void server_prompt_cache_disk::refresh() {
 
         const std::string name = file.path().filename().string();
 
-        if (std::regex_match(name, re_file_name_tmp)) {
+        if (is_file_name_tmp(name)) {
             // another process may be mid-write, only the aged ones are stale
             const auto t_used = file.last_write_time(ec);
             if (fs::file_time_type::clock::now() - t_used > std::chrono::microseconds(TMP_MAX_AGE_US)) {
@@ -194,7 +269,7 @@ void server_prompt_cache_disk::refresh() {
             continue;
         }
 
-        if (!std::regex_match(name, re_file_name)) {
+        if (!is_file_name(name)) {
             continue;
         }
 
@@ -211,6 +286,7 @@ void server_prompt_cache_disk::refresh() {
             if (it != known.end()) {
                 // the header of a known file is not read again
                 entry.tokens = std::move(it->tokens);
+                entry.t_used = it->t_used; // touch() does not write the mtime
                 known.erase(it);
             } else {
                 try {
@@ -264,9 +340,8 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(
 }
 
 void server_prompt_cache_disk::touch(entry_list::iterator it) {
-    std::error_code ec;
+    // the mtime is left alone, refresh() carries the in-memory t_used over for known files
     it->t_used = fs::file_time_type::clock::now();
-    fs::last_write_time(dir / it->name, it->t_used, ec);
 
     entries.splice(entries.end(), entries, it);
 }
@@ -294,31 +369,15 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move
     job.header.size_main     = state.data.main.size();
     job.header.size_drft     = state.data.drft.size();
 
+    // the checkpoint data is shared with the slot, the writer thread serializes it
     for (const auto & ckpt : state.prompt.checkpoints) {
-        server_cache_disk_checkpoint ckpt_header;
-        ckpt_header.n_tokens  = ckpt->n_tokens;
-        ckpt_header.pos_min   = ckpt->pos_min;
-        ckpt_header.pos_max   = ckpt->pos_max;
-        ckpt_header.size_tgt  = ckpt->data_tgt.size();
-        ckpt_header.size_dft  = ckpt->data_dft.size();
-        ckpt_header.size_spec = ckpt->data_spec.size();
+        job.header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
 
-        job.header.size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
-
-        const auto append = [&job](const void * data, size_t size) {
-            job.checkpoints.insert(job.checkpoints.end(), (const char *) data, (const char *) data + size);
-        };
-
-        append(&ckpt_header, sizeof(ckpt_header));
-        append(ckpt->data_tgt.data(), ckpt_header.size_tgt);
-        append(ckpt->data_dft.data(), ckpt_header.size_dft);
-        append(ckpt->data_spec.data(), ckpt_header.size_spec);
+        job.checkpoints.push_back(ckpt);
     }
 
-    job.header.crc_tokens      = crc32_update(0, job.tokens_data.data(), job.tokens_data.size());
-    job.header.crc_main        = crc32_update(0, state.data.main.data(), state.data.main.size());
-    job.header.crc_drft        = crc32_update(0, state.data.drft.data(), state.data.drft.size());
-    job.header.crc_checkpoints = crc32_update(0, job.checkpoints.data(), job.checkpoints.size());
+    // the state and checkpoint CRCs are computed by the writer thread
+    job.header.crc_tokens = crc32_update(0, job.tokens_data.data(), job.tokens_data.size());
 
     job.size_file = sizeof(job.header) + job.header.size_tokens + job.header.size_main + job.header.size_drft + job.header.size_checkpoints;
 
@@ -362,6 +421,8 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move
         jobs_pending.pop_front();
         stats.n_writes_dropped++;
     }
+
+    job.t_queued = ggml_time_us();
 
     jobs_pending_size += job.size_file;
     jobs_pending.push_back(std::move(job));
@@ -535,61 +596,51 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 void server_prompt_cache_disk::janitor() {
     std::error_code ec;
 
-    struct found_file {
-        fs::path path;
+    struct victim {
         std::string name;
         size_t size;
-        fs::file_time_type t_used;
     };
 
-    // the scan is lock-free, only the unlink batch takes the lock
-    std::vector<found_file> files;
+    // the in-memory index stands in for a directory scan, it is refreshed at the start of each batch
+    std::vector<victim> victims_evict;
+    std::vector<victim> victims_ttl;
     size_t total = 0;
-
-    for (const auto & file : fs::directory_iterator(dir, ec)) {
-        if (!file.is_regular_file(ec)) {
-            continue;
-        }
-
-        const std::string name = file.path().filename().string();
-
-        if (!std::regex_match(name, re_file_name)) {
-            continue;
-        }
-
-        files.push_back({ file.path(), name, (size_t) file.file_size(ec), file.last_write_time(ec) });
-        total += files.back().size;
-    }
-
-    std::sort(files.begin(), files.end(), [](const auto & a, const auto & b) {
-        return a.t_used < b.t_used;
-    });
-
-    std::vector<fs::path> victims;
-    std::set<std::string> victim_names;
-    size_t n_evictions = 0;
 
     {
         std::lock_guard<std::mutex> lk(mutex);
 
-        for (const auto & f : files) {
-            if (limit_size > 0 && total + jobs_pending_size > limit_size && in_use.count(f.name) == 0 && !victim_names.count(f.name)) {
-                victims.push_back(f.path);
-                victim_names.insert(f.name);
-                total -= f.size;
-                n_evictions++;
+        for (const auto & entry : entries) {
+            total += entry.size;
+        }
 
-                SRV_TRC(" - making room on disk, removing '%s' (size = %.3f MiB)\n", f.name.c_str(), f.size / (1024.0 * 1024.0));
+        // the entries are oldest first, the in-use files are skipped
+        if (limit_size > 0) {
+            for (const auto & entry : entries) {
+                if (total + jobs_pending_size <= limit_size) {
+                    break;
+                }
+
+                if (in_use.count(entry.name) == 0) {
+                    victims_evict.push_back({ entry.name, entry.size });
+                    total -= entry.size;
+
+                    SRV_TRC(" - making room on disk, removing '%s' (size = %.3f MiB)\n", entry.name.c_str(), entry.size / (1024.0 * 1024.0));
+                }
             }
+        }
 
-            if (params.ttl_seconds > 0 && fs::file_time_type::clock::now() - f.t_used > std::chrono::seconds(params.ttl_seconds) && !victim_names.count(f.name)) {
-                victims.push_back(f.path);
-                victim_names.insert(f.name);
+        if (params.ttl_seconds > 0) {
+            const auto t_thold = fs::file_time_type::clock::now() - std::chrono::seconds(params.ttl_seconds);
+
+            for (const auto & entry : entries) {
+                if (entry.t_used < t_thold) {
+                    victims_ttl.push_back({ entry.name, entry.size });
+                }
             }
         }
     }
 
-    if (victims.empty()) {
+    if (victims_evict.empty() && victims_ttl.empty()) {
         return;
     }
 
@@ -602,20 +653,28 @@ void server_prompt_cache_disk::janitor() {
         return;
     }
 
-    for (const auto & path : victims) {
-        fs::remove(path, ec); // a concurrent eviction of the same file is benign
+    for (const auto & v : victims_evict) {
+        fs::remove(dir / v.name, ec); // a concurrent eviction of the same file is benign
+    }
+
+    for (const auto & v : victims_ttl) {
+        fs::remove(dir / v.name, ec);
     }
 
     lock.close();
 
-    if (n_evictions > 0) {
-        std::lock_guard<std::mutex> lk(mutex);
+    std::lock_guard<std::mutex> lk(mutex);
 
-        stats.n_evictions += n_evictions;
+    for (const auto & v : victims_evict) {
+        entries.remove_if([&v](const auto & e) { return e.name == v.name; });
+    }
 
-        for (const auto & name : victim_names) {
-            entries.remove_if([&name](const auto & e) { return e.name == name; });
-        }
+    for (const auto & v : victims_ttl) {
+        entries.remove_if([&v](const auto & e) { return e.name == v.name; });
+    }
+
+    if (!victims_evict.empty()) {
+        stats.n_evictions += victims_evict.size();
     }
 }
 
@@ -651,11 +710,36 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     fs::permissions(path_tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
 #endif
 
+    // the CRCs are computed here, off the caller's path
+    job.header.crc_main = crc32_update(0, job.main.data(), job.main.size());
+    job.header.crc_drft = crc32_update(0, job.drft.data(), job.drft.size());
+
+    uint32_t crc_checkpoints = 0;
+
+    for (const auto & ckpt : job.checkpoints) {
+        const server_cache_disk_checkpoint ckpt_header = make_ckpt_header(*ckpt);
+
+        crc_checkpoints = crc32_update(crc_checkpoints, &ckpt_header, sizeof(ckpt_header));
+        crc_checkpoints = crc32_update(crc_checkpoints, ckpt->data_tgt.data(), ckpt_header.size_tgt);
+        crc_checkpoints = crc32_update(crc_checkpoints, ckpt->data_dft.data(), ckpt_header.size_dft);
+        crc_checkpoints = crc32_update(crc_checkpoints, ckpt->data_spec.data(), ckpt_header.size_spec);
+    }
+
+    job.header.crc_checkpoints = crc_checkpoints;
+
     bool ok = fwrite(&job.header, sizeof(job.header), 1, f) == 1;
     ok = ok && fwrite(job.tokens_data.data(), 1, job.tokens_data.size(), f) == job.tokens_data.size();
     ok = ok && fwrite(job.main.data(),        1, job.main.size(),        f) == job.main.size();
     ok = ok && fwrite(job.drft.data(),        1, job.drft.size(),        f) == job.drft.size();
-    ok = ok && fwrite(job.checkpoints.data(), 1, job.checkpoints.size(), f) == job.checkpoints.size();
+
+    for (const auto & ckpt : job.checkpoints) {
+        const server_cache_disk_checkpoint ckpt_header = make_ckpt_header(*ckpt);
+
+        ok = ok && fwrite(&ckpt_header, sizeof(ckpt_header), 1, f) == 1;
+        ok = ok && fwrite(ckpt->data_tgt.data(),  1, ckpt_header.size_tgt,  f) == ckpt_header.size_tgt;
+        ok = ok && fwrite(ckpt->data_dft.data(),  1, ckpt_header.size_dft,  f) == ckpt_header.size_dft;
+        ok = ok && fwrite(ckpt->data_spec.data(), 1, ckpt_header.size_spec, f) == ckpt_header.size_spec;
+    }
 
     fflush(f);
     ok = ok && file_fsync(f);
@@ -763,12 +847,15 @@ void server_prompt_cache_disk::writer_loop() {
                     continue;
                 }
 
-                if (params.idle_seconds > 0 && ggml_time_us() - t_last_activity < int64_t(params.idle_seconds)*1000000) {
+                // the batch is written idle_seconds after the oldest job was queued,
+                // sustained load must not starve the writer
+                if (params.idle_seconds > 0 && ggml_time_us() - jobs_pending.front().t_queued < int64_t(params.idle_seconds)*1000000) {
                     continue;
                 }
             }
 
             jobs.swap(jobs_pending);
+            jobs_pending_size = 0; // the swapped-out jobs are no longer pending
             n_writing++;
         }
 
@@ -850,6 +937,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     std::string buf;
 
     compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
+    compat_add(buf, (uint32_t) params.n_ctx);
 
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
@@ -968,8 +1056,22 @@ void server_prompt_cache::load_from_disk(const server_prompt & prompt, const ser
 
     server_prompt_cache_state state;
     if (disk->load(tokens_new, lcp_best, n_ctx_slot, state)) {
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-        state.prompt.lora = lora_disk;
-        states.push_back(std::move(state));
+        // the same tokens are already in the RAM cache, the duplicate is dropped, the update() budget logic bounds the total
+        bool dup = false;
+
+        for (const auto & cur : states) {
+            if (are_lora_equal(cur.prompt.lora, lora_disk) &&
+                    cur.prompt.tokens.size() == state.prompt.tokens.size() &&
+                    cur.prompt.tokens.get_common_prefix(state.prompt.tokens) == (int) state.prompt.tokens.size()) {
+                dup = true;
+                break;
+            }
+        }
+
+        if (!dup) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+            state.prompt.lora = lora_disk;
+            states.push_back(std::move(state));
+        }
     }
 }

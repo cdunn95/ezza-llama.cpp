@@ -329,7 +329,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             if (req_slot_reset) {
                 req_slot_reset = false;
                 if (callback_slot_reset) {
-                    callback_slot_reset();
+                    callback_slot_reset(t_slot_reset_req_us);
                 }
             }
         }

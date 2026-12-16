@@ -33,6 +33,7 @@
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <map>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -1162,6 +1163,9 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    int64_t t_sweep_last_ms = 0;
+    std::map<int, std::pair<int, size_t>> sweep_sigs; // slot id -> prompt shape at the last sweep save
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache(bool on_sleep) {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1195,9 +1199,33 @@ private:
             return;
         }
 
+        // the idle tick is ~1s, the sweep does not need to run that often
+        constexpr int64_t sweep_min_interval_ms = 5000;
+
+        const int64_t t_now_ms = ggml_time_ms();
+
+        if (t_now_ms - t_sweep_last_ms < sweep_min_interval_ms) {
+            return;
+        }
+
+        t_sweep_last_ms = t_now_ms;
+
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
+            if (slot.is_processing()) {
+                continue;
+            }
+
+            // skip the slots whose prompt is unchanged since the last sweep save
+            const std::pair<int, size_t> sig = { slot.prompt.n_tokens(), slot.prompt.checkpoints.size() };
+
+            const auto it_sig = sweep_sigs.find(slot.id);
+
+            if (it_sig != sweep_sigs.end() && it_sig->second == sig) {
+                continue;
+            }
+
+            if (slot.prompt_save(*prompt_cache)) {
+                sweep_sigs[slot.id] = sig;
             }
         }
 
@@ -1206,6 +1234,8 @@ private:
 
     void destroy(bool on_sleep = false) {
         flush_prompt_cache(on_sleep);
+
+        sweep_sigs.clear();
 
         spec.reset();
         spec_init.reset();
@@ -1776,7 +1806,7 @@ private:
         queue_tasks.on_idle([this]() {
             sweep_prompt_cache_to_disk();
         });
-        queue_tasks.on_slot_reset([this]() {
+        queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
             // the router handed the session ownership to another session: publish the
             // idle slots' state to the prompt cache, then clear the slots for the
             // incoming one; the caller holds mutex_tasks
@@ -1785,6 +1815,11 @@ private:
             }
             for (auto & slot : slots) {
                 if (slot.is_processing()) {
+                    continue;
+                }
+                // an incoming task may reach the slots before the reset command does: skip the
+                // slots a task already touched, their state belongs to the new session
+                if (slot.t_last_used >= t_reset_us) {
                     continue;
                 }
                 if (prompt_cache && slot.prompt_save(*prompt_cache)) {
@@ -5229,6 +5264,8 @@ private:
     // has_output is computed by the caller, which also already synchronized the context if it is set
     void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
         metrics.n_decode++;
+        // n_reused is cumulative since the context was created, nothing resets it server-side
+        metrics.n_graph_reused = (uint64_t) std::max(0, llama_perf_context(ctx_tgt).n_reused);
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
                 metrics.n_busy_slots++;

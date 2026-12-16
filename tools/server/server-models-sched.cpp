@@ -126,6 +126,47 @@ server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<
     return victim_t { keys[idx].first, keys[idx].second, it->second.replicas[keys[idx].second].owner_hash };
 }
 
+// pool-exhaustion variant: victims must hold a pool device and stay above their warm floor
+server_models_sched::victim_t server_models_sched::pick_victim_pool(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & pool_devices) {
+    check_lock(lk);
+    std::vector<victim_candidate_t> candidates;
+    std::vector<std::pair<std::string, int>> keys; // parallel to candidates
+    for (const auto & m : models.mapping) {
+        const int dupe_min = m.second.effective_dupe_min(models.base_params.model_dupe_min);
+        size_t n_running = 0;
+        for (const auto & rep : m.second.replicas) {
+            if (rep.is_running()) {
+                n_running++;
+            }
+        }
+        if ((int) n_running <= dupe_min) {
+            continue;
+        }
+        for (const auto & rep : m.second.replicas) {
+            if (!rep.is_running() || rep.device.empty()
+                    || std::find(pool_devices.begin(), pool_devices.end(), rep.device) == pool_devices.end()) {
+                continue;
+            }
+            candidates.push_back(victim_candidate_t {
+                /* key           */ server_replica_key(m.first, rep.id),
+                /* last_used     */ rep.last_used,
+                /* ready_or_sleep*/ rep.is_ready_or_sleep(),
+                /* req_count     */ rep.req_count,
+                /* stopping      */ models.stopping_models.count(server_replica_key(m.first, rep.id)) > 0,
+                /* queued        */ find(m.first, rep.id) != nullptr || find_any(m.first),
+                /* owned         */ !rep.owner_hash.empty(),
+            });
+            keys.emplace_back(m.first, rep.id);
+        }
+    }
+    const int idx = server_pick_victim_order(candidates);
+    if (idx < 0) {
+        return {};
+    }
+    auto it = models.mapping.find(keys[idx].first);
+    return victim_t { keys[idx].first, keys[idx].second, it->second.replicas[keys[idx].second].owner_hash };
+}
+
 void server_models_sched::join(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
     if (entry_t * e = find(model_id, replica_id)) {
@@ -785,6 +826,10 @@ bool server_models_sched::device_accommodates(const std::string & name, const st
         }
     }
     return (int64_t) estimate <= avail_total - margin;
+}
+
+bool server_models_sched::device_measurable(const std::string & device) const {
+    return device_memory.count(device) != 0 || probe_available(device) >= 0;
 }
 
 bool server_models_sched::probe_blocked(const std::string & name, int replica_id) const {
