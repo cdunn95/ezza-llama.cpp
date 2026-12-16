@@ -766,6 +766,28 @@ int64_t server_models_sched::probe_available(const std::string & dev) const {
     return (int64_t) free;
 }
 
+bool server_models_sched::device_accommodates(const std::string & name, const std::string & device) const {
+    auto it = models.mapping.find(name);
+    if (it == models.mapping.end() || !it->second.memory.min) {
+        return true; // unmeasured: nothing to check against, same as deficit()
+    }
+    size_t estimate = 0;
+    for (const auto & d : it->second.memory.min->devices) {
+        if (d.is_device() && d.total > 0) {
+            estimate += d.self();
+        }
+    }
+    const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
+    int64_t avail_total = available(device);
+    if (device_memory.count(device) == 0) {
+        avail_total = probe_available(device);
+        if (avail_total < 0) {
+            return false; // unmeasurable: not a no-eviction candidate
+        }
+    }
+    return (int64_t) estimate <= avail_total - margin;
+}
+
 bool server_models_sched::probe_blocked(const std::string & name, int replica_id) const {
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {

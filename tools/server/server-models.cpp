@@ -503,30 +503,9 @@ server_models::server_models(
         SRV_WRN("using original argv[0] as fallback: %s\n", argv[0]);
     }
 
-    // the dupe settings must be effective before any model is registered: add_model sizes
-    // the replicas from them, and startup models are registered by load_models() below
+    // duplication is per-model now: the router-global dupe keys no longer enable it
     if (base_params.model_dupe_max > 1 || !base_params.model_dupe_device.empty()) {
-        if (base_params.model_dupe_min > base_params.model_dupe_max) {
-            throw std::runtime_error(string_format(
-                    "model-dupe-min (%d) exceeds model-dupe-max (%d)",
-                    base_params.model_dupe_min, base_params.model_dupe_max));
-        }
-        if (!base_params.model_dupe_device.empty()) {
-            ensure_ggml_backends();
-            std::set<std::string> seen;
-            for (const auto & dev : string_split<std::string>(base_params.model_dupe_device, ',')) {
-                if (seen.count(dev)) {
-                    throw std::runtime_error("model-dupe-device: duplicate device name '" + dev + "'");
-                }
-                seen.insert(dev);
-                if (!ggml_backend_dev_by_name(dev.c_str())) {
-                    throw std::runtime_error("model-dupe-device: unknown device '" + dev + "', see --list-devices");
-                }
-            }
-            dupe_devices = string_split<std::string>(base_params.model_dupe_device, ',');
-        } else {
-            SRV_INF("%s", "model-dupe-max > 1 without --model-dupe-device: replicas share the router device selection, per-replica devices are recommended\n");
-        }
+        SRV_WRN("%s", "ignoring the router-global model-dupe-max/-device: duplication is enabled per model by LLAMA_ARG_MODEL_DUPE_MAX and LLAMA_ARG_MODEL_DUPE_DEVICE in the model's preset section, --model-dupe-min stays a global respawn and eviction policy\n");
     }
 
     // the per-replica cpu-range env loses to an inherited --cpu-range in the child args,
@@ -570,11 +549,10 @@ void server_models::ensure_ggml_backends() {
     }
 }
 
-// the per-model dupe keys override the router-global defaults; reject combinations that cannot work
+// the per-model INI keys are the only activation path; the device pool serves additional replicas
 void server_models::resolve_dupe_settings(server_model_meta & meta) {
-    meta.dupe_max                = std::max(1, base_params.model_dupe_max);
+    meta.dupe_max                = 1; // the router-global value is ignored, only the preset enables dupes
     meta.dupe_sleep_idle_seconds = base_params.model_dupe_sleep_idle_seconds;
-    meta.dupe_devices            = dupe_devices;
 
     std::string val;
     if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_MAX", val)) {
@@ -609,16 +587,17 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
         }
         meta.dupe_devices = list;
     }
-    if (!meta.dupe_devices.empty() && (int) meta.dupe_devices.size() != meta.dupe_max) {
-        throw std::runtime_error(string_format(
-                "model '%s': model-dupe-device lists %zu device(s) but model-dupe-max is %d, one device per replica is required",
-                meta.name.c_str(), meta.dupe_devices.size(), meta.dupe_max));
-    }
-    // a duplicate on a different device than the primary is intended; the primary must agree
-    if (!meta.own_device.empty() && !meta.dupe_devices.empty() && meta.own_device != meta.dupe_devices[0]) {
-        throw std::runtime_error(string_format(
-                "model '%s': --device '%s' conflicts with model-dupe-device '%s', the list must start with the model device",
-                meta.name.c_str(), meta.own_device.c_str(), string_join(meta.dupe_devices, ",").c_str()));
+    // the pool is for additional replicas only: report the attainable total, never clamp
+    if (meta.dupe_max > 1 && !meta.dupe_devices.empty()) {
+        size_t pool = meta.dupe_devices.size();
+        if (!meta.own_device.empty()
+                && std::find(meta.dupe_devices.begin(), meta.dupe_devices.end(), meta.own_device) != meta.dupe_devices.end()) {
+            pool--; // the original instance occupies its own device
+        }
+        if (pool < (size_t) meta.dupe_max - 1) {
+            SRV_WRN("model '%s': the device pool leaves %zu device(s) for %d additional replica(s), the attainable total is %zu\n",
+                    meta.name.c_str(), pool, meta.dupe_max - 1, pool + 1);
+        }
     }
 }
 
@@ -680,9 +659,9 @@ void server_models::add_model(server_model_meta && meta) {
     inst.replicas.resize(std::max(1, inst.meta.dupe_max));
     for (int i = 0; i < (int) inst.replicas.size(); i++) {
         inst.replicas[i].id = i;
-        if (i < (int) inst.meta.dupe_devices.size()) {
-            inst.replicas[i].device = inst.meta.dupe_devices[i];
-        }
+    }
+    if (!inst.replicas.empty() && !inst.meta.own_device.empty()) {
+        inst.replicas[0].device = inst.meta.own_device; // the original instance keeps the model device
     }
     mapping[name] = std::move(inst);
 
@@ -1004,6 +983,22 @@ void server_models::load_models() {
     if (!base_params.models_preset.empty()) {
         custom_presets = ctx_preset.load_from_ini(base_params.models_preset, global);
         SRV_TRC("Loaded %zu custom model presets from %s\n", custom_presets.size(), base_params.models_preset.c_str());
+    }
+
+    // the [*] dupe keys do not enable duplication: strip them so per-model config stays distinguishable
+    {
+        bool stripped = false;
+        for (auto it = global.options.begin(); it != global.options.end(); ) {
+            if (it->first.env != nullptr && string_starts_with(it->first.env, "LLAMA_ARG_MODEL_DUPE_")) {
+                it = global.options.erase(it);
+                stripped = true;
+            } else {
+                ++it;
+            }
+        }
+        if (stripped) {
+            SRV_WRN("%s", "ignoring the LLAMA_ARG_MODEL_DUPE_* keys of the global preset section: duplication is enabled per model by LLAMA_ARG_MODEL_DUPE_MAX and LLAMA_ARG_MODEL_DUPE_DEVICE in the model's section\n");
+        }
     }
 
     // cascade, apply global preset first
@@ -1581,6 +1576,49 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         return;
     }
 
+    // dynamic pool placement: an additional replica takes a free pool device, the previous
+    // device of this replica wins when still in the pool and free
+    if (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0 && !meta.dupe_devices.empty()) {
+        std::vector<std::string> occupied;
+        for (const auto & [other_name, other_inst] : mapping) {
+            for (const auto & other : other_inst.replicas) {
+                if (other.is_running() && !other.device.empty()) {
+                    occupied.push_back(other.device);
+                }
+            }
+        }
+        const auto is_free = [&occupied](const std::string & dev) {
+            return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
+        };
+        std::string selected;
+        if (!rep.device.empty() && is_free(rep.device)
+                && std::find(meta.dupe_devices.begin(), meta.dupe_devices.end(), rep.device) != meta.dupe_devices.end()) {
+            selected = rep.device;
+        } else {
+            for (const auto & dev : meta.dupe_devices) {
+                if (is_free(dev) && sched->device_accommodates(name, dev)) {
+                    selected = dev;
+                    break;
+                }
+            }
+            if (selected.empty()) {
+                for (const auto & dev : meta.dupe_devices) {
+                    if (is_free(dev)) {
+                        selected = dev;
+                        break;
+                    }
+                }
+            }
+        }
+        if (selected.empty()) {
+            SRV_WRN("model %s replica %d: every device of the pool is occupied, loading on the router device selection\n",
+                    name.c_str(), replica_id);
+            rep.device.clear();
+        } else {
+            rep.device = selected;
+        }
+    }
+
     // Re-check capacity under the lock to prevent concurrent loads from
     // exceeding models_max. Without this, the window between make_room()
     // releasing its lock and this lock_guard acquiring allows multiple
@@ -1590,8 +1628,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         throw std::runtime_error("model limit reached, try again later");
     }
 
-    // device exclusivity backstop: placement prevents this in the normal path
-    if (opts.role == SERVER_ROLE_INSTANCE && !rep.device.empty()) {
+    // device exclusivity backstop: placement prevents this in the normal path,
+    // the replica-0 device is a placement preference, not an exclusivity claim
+    if (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0 && !rep.device.empty()) {
         for (const auto & [other_name, other_inst] : mapping) {
             for (const auto & other : other_inst.replicas) {
                 if (other.device != rep.device || !other.is_running()) {

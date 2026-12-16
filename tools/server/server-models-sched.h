@@ -144,6 +144,9 @@ struct server_models_sched {
     // wait for the measure of name, then evict idle LRU replicas until it fits; call without models.mutex
     void make_room(const std::string & name, int replica_id);
 
+    // true when the projected footprint of name fits the device without eviction, for pool placement
+    bool device_accommodates(const std::string & name, const std::string & device) const;
+
     //
     // memory accounting (--models-memory-margin), the router resolves the dupe device names and
     // queries the memory of a pinned device that never reported

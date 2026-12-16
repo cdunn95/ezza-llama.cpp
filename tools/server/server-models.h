@@ -83,9 +83,9 @@ struct server_model_meta {
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
 
-    // effective dupe settings, resolved from the model's INI keys over the router-global defaults
+    // effective dupe settings, resolved from the model's INI keys, the router-global ones are ignored
     int   dupe_max = 1; // >= 1
-    std::vector<std::string> dupe_devices; // positional per-replica devices, empty = router default selection
+    std::vector<std::string> dupe_devices; // ordered pool of eligible devices for additional replicas
     int   dupe_sleep_idle_seconds = -1; // <= 0 disables the idle sleep of this model's replicas
     std::string own_device; // the model's own --device before the router CLI overlay, "" when unset
     json architecture = server_model_architecture_json(false, false, false, {"text"});
@@ -112,7 +112,7 @@ struct server_queue_timeout_error : std::runtime_error {
 // one runtime instance of a model; id is 0-based and internal, the public name lives on meta
 struct replica_t {
     int  id = 0;
-    std::string device;                  // from --model-dupe-device, "" = router default
+    std::string device;                  // runtime assignment: model device or pool pick, "" = router default
     std::shared_ptr<server_subproc> subproc;
     int  port = 0;
     server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
@@ -383,10 +383,7 @@ private:
     // notify SSE clients
     void notify_sse(const std::string & event, const std::string & model_id, const json & data = nullptr);
 
-    // --model-dupe-device list, parsed and validated in the ctor
-    std::vector<std::string> dupe_devices;
-
-    // true once ggml_backend_load_all() ran, for the device-name validation of dupe device lists
+    // true once ggml_backend_load_all() ran, for the device-name validation of dupe device pools
     bool backends_loaded = false;
     void ensure_ggml_backends();
 
