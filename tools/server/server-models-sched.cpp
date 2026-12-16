@@ -91,11 +91,11 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
 
 server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
-    const int dupe_min = models.base_params.model_dupe_min;
     std::vector<victim_candidate_t> candidates;
     std::vector<std::pair<std::string, int>> keys; // parallel to candidates
     for (const auto & m : models.mapping) {
-        // replicas at or below --model-dupe-min are never evicted
+        // replicas at or below the warm floor are never evicted
+        const int dupe_min = m.second.effective_dupe_min(models.base_params.model_dupe_min);
         size_t n_running = 0;
         for (const auto & rep : m.second.replicas) {
             if (rep.is_running()) {
@@ -556,10 +556,9 @@ void server_models_sched::measure_next() {
         }
         auto & inst = it->second;
 
-        // same effective args as the replica 0 inference child, --offline: never download
+        // same effective args as the replica 0 inference child, no device override, --offline: never download
         std::vector<std::string> child_args;
-        inst.meta.update_args(models.ctx_preset, models.bin_path, 0, child_args,
-                inst.replicas.empty() ? std::string() : inst.replicas[0].device);
+        inst.meta.update_args(models.ctx_preset, models.bin_path, 0, child_args, std::string());
         child_args.push_back("--offline");
         std::vector<std::string> child_env = models.base_env;
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
@@ -813,7 +812,7 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
     const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
     if (!device.empty()) {
         // a pinned replica loads entirely on its designated device; the measure report
-        // was taken on the replica 0 device, so project the total footprint onto it
+        // renders the model's real config, so project the summed footprint onto it
         bool measured_here = false;
         size_t estimate = 0;
         for (const auto & d : it->second.memory.min->devices) {

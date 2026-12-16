@@ -587,6 +587,10 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
         }
         meta.dupe_devices = list;
     }
+    if (base_params.model_dupe_min > meta.dupe_max) {
+        SRV_WRN("model '%s': global --model-dupe-min %d exceeds its max %d, warm protection clamped to the max\n",
+                meta.name.c_str(), base_params.model_dupe_min, meta.dupe_max);
+    }
     // the pool is for additional replicas only: report the attainable total, never clamp
     if (meta.dupe_max > 1 && !meta.dupe_devices.empty()) {
         size_t pool = meta.dupe_devices.size();
@@ -985,11 +989,12 @@ void server_models::load_models() {
         SRV_TRC("Loaded %zu custom model presets from %s\n", custom_presets.size(), base_params.models_preset.c_str());
     }
 
-    // the [*] dupe keys do not enable duplication: strip them so per-model config stays distinguishable
+    // the [*] dupe enabler keys do not enable duplication: strip them so per-model config stays distinguishable
     {
         bool stripped = false;
         for (auto it = global.options.begin(); it != global.options.end(); ) {
-            if (it->first.env != nullptr && string_starts_with(it->first.env, "LLAMA_ARG_MODEL_DUPE_")) {
+            const std::string env = it->first.env ? it->first.env : "";
+            if (env == "LLAMA_ARG_MODEL_DUPE_MAX" || env == "LLAMA_ARG_MODEL_DUPE_DEVICE") {
                 it = global.options.erase(it);
                 stripped = true;
             } else {
@@ -997,7 +1002,7 @@ void server_models::load_models() {
             }
         }
         if (stripped) {
-            SRV_WRN("%s", "ignoring the LLAMA_ARG_MODEL_DUPE_* keys of the global preset section: duplication is enabled per model by LLAMA_ARG_MODEL_DUPE_MAX and LLAMA_ARG_MODEL_DUPE_DEVICE in the model's section\n");
+            SRV_WRN("%s", "ignoring the LLAMA_ARG_MODEL_DUPE_MAX and LLAMA_ARG_MODEL_DUPE_DEVICE keys of the global preset section: duplication is enabled per model by these keys in the model's section\n");
         }
     }
 
@@ -1611,12 +1616,13 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             }
         }
         if (selected.empty()) {
-            SRV_WRN("model %s replica %d: every device of the pool is occupied, loading on the router device selection\n",
-                    name.c_str(), replica_id);
-            rep.device.clear();
-        } else {
-            rep.device = selected;
+            // the throw keeps the request queued for pool capacity instead of spawning
+            // off-pool, the queue waiter retries on every state change
+            throw std::runtime_error(string_format(
+                    "model '%s' replica %d: all %zu pool device(s) are occupied, eligible capacity temporarily unavailable",
+                    name.c_str(), replica_id, meta.dupe_devices.size()));
         }
+        rep.device = selected;
     }
 
     // Re-check capacity under the lock to prevent concurrent loads from
@@ -1659,9 +1665,10 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     {
         SRV_INF("spawning server instance with name=%s on port %d for replica %d\n", meta.name.c_str(), rep.port, replica_id);
 
-        // the designated device goes into the child args: an env would lose to an inherited CLI --device
+        // only pool replicas get their assigned device in the child args, an env would lose
+        // to an inherited CLI --device; the original instance renders its real config
         meta.update_args(ctx_preset, bin_path, rep.port, rep.args,
-                opts.role == SERVER_ROLE_INSTANCE ? rep.device : std::string()); // render args
+                (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0) ? rep.device : std::string()); // render args
 
         std::vector<std::string> child_args = rep.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
@@ -1813,6 +1820,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             std::lock_guard<std::mutex> lk(mutex);
             auto it = mapping.find(name);
             if (it != mapping.end()) {
+                const int dupe_min = it->second.effective_dupe_min(base_params.model_dupe_min);
                 size_t n_running = 0;
                 for (const auto & rep : it->second.replicas) {
                     if (rep.is_running()) {
@@ -1821,7 +1829,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
                 }
                 auto & rep = it->second.replicas[replica_id];
                 const int64_t now = ggml_time_ms();
-                if (n_running < (size_t) base_params.model_dupe_min
+                if (n_running < (size_t) dupe_min
                         && now - rep.last_respawn_ms > 5000) {
                     rep.last_respawn_ms = now;
                     std::thread([this, name, replica_id]() {
@@ -1876,7 +1884,7 @@ void server_models::unload(const std::string & name) {
     }
     for (int rid : order) {
         auto & rep = it->second.replicas[rid];
-        if (!rep.is_running() || n_running <= (size_t) std::max(0, base_params.model_dupe_min)) {
+        if (!rep.is_running() || n_running <= (size_t) std::max(0, it->second.effective_dupe_min(base_params.model_dupe_min))) {
             continue;
         }
         bool loading = rep.status == SERVER_MODEL_STATUS_LOADING;
@@ -2312,8 +2320,13 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     }
                     did_load = true;
                 } catch (const std::exception & e) {
-                    // lost a race for the slot, stay in line and retry
-                    SRV_WRN("queued load of name=%s did not go through: %s\n", name.c_str(), e.what());
+                    // lost a race for the slot, stay in line and retry; pool exhaustion is
+                    // transient, the retry cycle would spam the log with it
+                    if (std::string(e.what()).find("eligible capacity temporarily unavailable") == std::string::npos) {
+                        SRV_WRN("queued load of name=%s did not go through: %s\n", name.c_str(), e.what());
+                    } else {
+                        SRV_DBG("queued load of name=%s waits for pool capacity\n", name.c_str());
+                    }
                     ok = false;
                 }
                 lk.lock();
@@ -2810,14 +2823,14 @@ void server_models::dupe_sleep_loop() {
             if (idle_ms <= 0) {
                 continue;
             }
-            // replicas at or below --model-dupe-min are never slept
+            // replicas at or below the warm floor are never slept
             size_t n_running = 0;
             for (const auto & rep : inst.replicas) {
                 if (rep.is_running()) {
                     n_running++;
                 }
             }
-            if ((int) n_running <= base_params.model_dupe_min) {
+            if ((int) n_running <= inst.effective_dupe_min(base_params.model_dupe_min)) {
                 continue;
             }
             for (auto & rep : inst.replicas) {
@@ -3011,7 +3024,6 @@ void server_models_routes::init_routes() {
                 {"role",                 "router"},
                 {"max_instances",        params.models_max},
                 {"models_autoload",      params.models_autoload},
-                {"model_dupe_max",       params.model_dupe_max},
                 {"model_dupe_min",       params.model_dupe_min},
                 // this is a dummy response to make sure the UI doesn't break
                 {"model_alias", "llama-server"},

@@ -194,7 +194,8 @@ requires_4_rocm = pytest.mark.skipif(
 # second round is all affinity hits, no replica ids leak into the public surface
 
 def test_four_sessions_land_on_four_replicas(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=4, max=4)
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 4\n")
     server.start()
 
     convs = [f"conv-{i}" for i in range(4)]
@@ -221,7 +222,8 @@ def test_four_sessions_land_on_four_replicas(monkeypatch, tmp_path):
 # S12/S20: ownership survives idle turns and a router-forced sleep; the wake hits the owner
 
 def test_ownership_persists_across_turns_and_forced_sleep(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2, sleep_idle_seconds=1)
+    server = _router(monkeypatch, tmp_path, models_max=2, sleep_idle_seconds=1)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     assert _chat(server, conv="turns").status_code == 200
@@ -242,7 +244,8 @@ def test_ownership_persists_across_turns_and_forced_sleep(monkeypatch, tmp_path)
 # evicted; the store hook records the handoff metadata child-side.
 
 def test_fifth_session_takes_over_lru_idle_owner(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=4, max=4)
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 4\n")
     server.start()
 
     for i in range(4):
@@ -266,7 +269,8 @@ def test_fifth_session_takes_over_lru_idle_owner(monkeypatch, tmp_path):
 # S15/S26 queueing: with every replica busy a new session queues and nothing busy is evicted
 
 def test_queue_when_all_active(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     b0 = _Bg(lambda: _tokenize(server, conv="a")).start()
@@ -294,7 +298,8 @@ def test_queue_when_all_active(monkeypatch, tmp_path):
 # S15: the same session firing concurrently queues locally on its owner, no rebalance
 
 def test_same_session_concurrent_requests_keep_ownership(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     first = _Bg(lambda: _tokenize(server, conv="same")).start()
@@ -319,7 +324,8 @@ def test_same_session_concurrent_requests_keep_ownership(monkeypatch, tmp_path):
 # S16: a socket drop without DELETE keeps ownership
 
 def test_socket_drop_keeps_ownership(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     conv = "drop-me"
@@ -346,7 +352,8 @@ def test_socket_drop_keeps_ownership(monkeypatch, tmp_path):
 # S17: DELETE /v1/stream releases ownership; the next turn re-places on the freed replica
 
 def test_delete_releases_ownership(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     conv = "released"
@@ -391,7 +398,8 @@ def test_cancel_while_queued_keeps_ownership(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc child scan")
 def test_child_crash_invalidates_ownership_and_replaces(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     assert _chat(server, conv="crash-a").status_code == 200
@@ -421,7 +429,8 @@ def test_child_crash_invalidates_ownership_and_replaces(monkeypatch, tmp_path):
 # S2: replicas count as N against --models-max; a second model queues while both are busy
 
 def test_models_max_counts_replicas(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     b0 = _Bg(lambda: _tokenize(server, conv="a")).start()
@@ -445,20 +454,22 @@ def test_models_max_counts_replicas(monkeypatch, tmp_path):
     assert _status(server, MODEL_B) == "loaded"
 
 
-# S4: malformed --model-dupe-device lists are rejected at startup
+# S4: malformed per-model device pools are rejected at registration
 
 @pytest.mark.parametrize("devices", ["ROCm0,ROCm0", "NoSuchDevice0"])
 def test_startup_rejects_bad_device_lists(monkeypatch, tmp_path, devices):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
-    monkeypatch.setenv(DUPE_ENV["device"], devices)
-    with pytest.raises(RuntimeError):  # server exits before /health comes up
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "bad.ini",
+        f"[{MODEL_B}]\nmodel-dupe-device = {devices}\n")
+    with pytest.raises(RuntimeError):  # rejected while the model list is registered
         server.start(timeout_seconds=30)
 
 
 # S22: a long untrusted header value is hashed and length-limited; the raw never hits the log
 
 def test_long_header_is_hashed_and_not_logged(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     # 4096: above the 256-byte key truncation, below the 8192-byte per-line header
@@ -493,7 +504,8 @@ def test_queue_timeout_returns_503(monkeypatch, tmp_path):
 # S23: an expired affinity entry re-places the session on its next turn
 
 def test_affinity_ttl_replaces_stale_binding(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2, affinity_ttl=1)
+    server = _router(monkeypatch, tmp_path, models_max=2, affinity_ttl=1)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     assert _chat(server, conv="ttl").status_code == 200
@@ -508,7 +520,8 @@ def test_affinity_ttl_replaces_stale_binding(monkeypatch, tmp_path):
 # S24/S25: router metrics surface and the placement log line format
 
 def test_metrics_and_placement_log_format(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
     server.start()
 
     assert _chat(server, conv="fmt").status_code == 200
@@ -534,39 +547,41 @@ def test_metrics_and_placement_log_format(monkeypatch, tmp_path):
         assert f"llamacpp:{name}" in metrics, f"{name} missing from /metrics"
 
 
-# S3 (multi-GPU): each replica lands on its own device from --model-dupe-device
+# S3 (multi-GPU): pool replicas pick distinct pool devices at load time
 
 @requires_4_rocm
 def test_per_replica_device_assignment(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=4, max=4,
-                     device="ROCm0,ROCm1,ROCm2,ROCm3")
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "pool.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 4\nmodel-dupe-device = ROCm0,ROCm1,ROCm2,ROCm3\n")
     server.start()
 
     for i in range(4):
         assert _chat(server, conv=f"dev-{i}").status_code == 200
 
-    series = _metric_series(_metrics(server), "router_replica_state")
+    log = _log(server)
+    pool = {"ROCm0", "ROCm1", "ROCm2", "ROCm3"}
     devices = set()
-    for ln in series:
-        m = re.search(r'device="([^"]*)"', ln)
-        assert m and m.group(1), "replica state series without a device label"
+    for i in range(1, 4):  # replica 0 keeps the model device, pool replicas pick from the pool
+        m = re.search(rf"spawn_config model=\S+ replica={i} role=instance args_device=(\S+)", log)
+        assert m and m.group(1) in pool, f"replica {i} did not pick a pool device: {m.group(1) if m else None}"
         devices.add(m.group(1))
-    assert len(devices) == 4, f"expected 4 distinct devices, got {devices}"
+    assert len(devices) == 3, f"expected 3 distinct pool devices, got {devices}"
 
 
 def test_props_expose_dupe_config(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2, min=0)
+    server = _router(monkeypatch, tmp_path, models_max=2, min=0)
     server.start()
 
     res = server.make_request("GET", "/props")
     assert res.status_code == 200
     props = res.body if isinstance(res.body, dict) else json.loads(res.body)
-    assert props["model_dupe_max"] == 2
+    assert "model_dupe_max" not in props  # no longer a router-global enabler
     assert props["model_dupe_min"] == 0
 
 
 def test_metrics_model_param_appends_child_metrics(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=2)
+    server = _router(monkeypatch, tmp_path, models_max=2)
     server.start()
 
     assert _chat(server, conv="child-metrics").status_code == 200
@@ -584,21 +599,21 @@ def _write_preset(tmp_path, name, body) -> str:
     return str(path)
 
 
-# Constructor ordering: the dupe settings must be effective before the startup
-# models are registered, or a startup model never gets its positional device
+# A startup model's additional replicas pick a pool device at load time
 
-def test_startup_model_gets_positional_device(monkeypatch, tmp_path):
-    monkeypatch.setenv(DUPE_ENV["max"], 1)
-    monkeypatch.setenv(DUPE_ENV["device"], "CPU")
+def test_startup_model_pool_placement(monkeypatch, tmp_path):
     server = _router(monkeypatch, tmp_path, models_max=2)
     server.models_preset = _write_preset(tmp_path, "startup.ini",
-        f"[{MODEL_B}]\nload-on-startup = 1\n")
+        f"[{MODEL_B}]\nload-on-startup = 1\nmodel-dupe-max = 2\nmodel-dupe-device = CPU\n")
     server.start()
 
+    assert _chat(server, model=MODEL_B, conv="pool-a").status_code == 200
+    assert _chat(server, model=MODEL_B, conv="pool-b").status_code == 200
+
     spawned = _wait_until(lambda: re.search(
-        rf"spawn_config model={re.escape(MODEL_B)} replica=0 role=instance args_device=CPU\b",
+        rf"spawn_config model={re.escape(MODEL_B)} replica=1 role=instance args_device=CPU\b",
         _log(server)))
-    assert spawned, "startup model replica was not spawned on the positional device"
+    assert spawned, "startup model replica was not spawned on the pool device"
 
 
 # Per-model INI keys override the router-global defaults; the keys never reach the children
@@ -627,35 +642,33 @@ def test_per_model_dupe_overrides(monkeypatch, tmp_path):
         "per-model dupe keys leaked into the child args"
 
 
-# An explicit device list must hold exactly one device per replica, global or per model
+# A pool smaller than the configured replicas reports the attainable total, never rejects
 
-@pytest.mark.parametrize("per_model", [False, True])
-def test_dupe_device_list_length_mismatch_rejected(monkeypatch, tmp_path, per_model):
-    if per_model:
-        server = _router(monkeypatch, tmp_path, models_max=2)
-        server.models_preset = _write_preset(tmp_path, "mismatch.ini",
-            f"[{MODEL_B}]\nmodel-dupe-max = 2\nmodel-dupe-device = CPU\n")
-    else:
-        server = _router(monkeypatch, tmp_path, models_max=2, max=2)
-        monkeypatch.setenv(DUPE_ENV["device"], "CPU")
-    with pytest.raises(RuntimeError):  # rejected while the model list is registered
-        server.start(timeout_seconds=30)
+def test_pool_capacity_shortfall_warns(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=3)
+    server.models_preset = _write_preset(tmp_path, "short.ini",
+        f"[{MODEL_B}]\nmodel-dupe-max = 3\nmodel-dupe-device = CPU\n")
+    server.start()
+    assert re.search(r"the attainable total is 2", _log(server))
 
 
-# The duplicate child renders its designated device into the child args, the measure
-# child with it (the measure path used to run the raw unrendered meta args)
+# The pool replica renders its assigned device into the child args, the measure
+# child renders the model's real config without a device override
 
 def test_duplicate_child_args_carry_designated_device(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=2, max=1, device="CPU")
+    server = _router(monkeypatch, tmp_path, models_max=2)
+    server.models_preset = _write_preset(tmp_path, "device.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 2\nmodel-dupe-device = CPU\n")
     server.start()
 
-    assert _chat(server, model=MODEL_A).status_code == 200
+    assert _chat(server, model=MODEL_A, conv="first").status_code == 200
+    assert _chat(server, model=MODEL_A, conv="second").status_code == 200
 
     log = _log(server)
-    assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=0 role=instance args_device=CPU\b", log), \
-        "instance child did not receive the designated device"
-    assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=measure role=measure args_device=CPU\b", log), \
-        "measure child did not receive the designated device"
+    assert re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=1 role=instance args_device=CPU\b", log), \
+        "pool replica did not receive the assigned device"
+    assert not re.search(rf"spawn_config model={re.escape(MODEL_A)} replica=measure role=measure args_device=\S", log), \
+        "measure child must render the model's real config without a device override"
 
 
 # Ownership swap: a second session hands over a loaded replica without a reload,
@@ -700,17 +713,17 @@ def test_sleep_wake_surfaces_restore_record(monkeypatch, tmp_path):
         "the rejoining session did not surface its persisted state record"
 
 
-# S3 follow-up: with a list, the replicas take the positional devices, replica 0 first
+# S3 follow-up: pool replicas take pool devices, first fit in order
 
 @requires_4_rocm
-def test_replica_devices_are_positional(monkeypatch, tmp_path):
-    server = _router(monkeypatch, tmp_path, models_max=4, max=2,
-                     device="ROCm0,ROCm1")
+def test_pool_replicas_use_first_fit_device(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "pool.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 2\nmodel-dupe-device = ROCm0,ROCm1\n")
     server.start()
 
     for conv in ["pos-a", "pos-b"]:
         assert _chat(server, model=MODEL_A, conv=conv).status_code == 200
 
     log = _log(server)
-    assert re.search(r"spawn_config model=\S+ replica=0 role=instance args_device=ROCm0\b", log)
-    assert re.search(r"spawn_config model=\S+ replica=1 role=instance args_device=ROCm1\b", log)
+    assert re.search(r"spawn_config model=\S+ replica=1 role=instance args_device=ROCm0\b", log)

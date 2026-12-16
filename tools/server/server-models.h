@@ -88,6 +88,11 @@ struct server_model_meta {
     std::vector<std::string> dupe_devices; // ordered pool of eligible devices for additional replicas
     int   dupe_sleep_idle_seconds = -1; // <= 0 disables the idle sleep of this model's replicas
     std::string own_device; // the model's own --device before the router CLI overlay, "" when unset
+
+    // the global --model-dupe-min is warm protection: clamp it to this model's max
+    int effective_dupe_min(int global_min) const {
+        return std::min(global_min, dupe_max);
+    }
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
@@ -228,6 +233,8 @@ public:
         std::vector<replica_t> replicas;     // size = the model's effective dupe max, 1 when disabled
         // memory measurement state, shared by the replicas of one model
         server_model_memory_info memory = {};
+
+        int effective_dupe_min(int global_min) const { return meta.effective_dupe_min(global_min); }
     };
 
 private:
