@@ -2372,6 +2372,15 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                             *out_reserved = true;
                         }
                     }
+                    // the reservation must sit on the replica the caller is handed back
+                    if (rit != mapping.end() && reserved_id >= 0 && reserved_id != target_id) {
+                        auto & src = rit->second.replicas[reserved_id];
+                        if (src.req_count > 0) {
+                            src.req_count--;
+                        }
+                        rit->second.replicas[target_id].req_count++;
+                        reserved_id = target_id;
+                    }
                     break;
                 }
             }
@@ -2473,7 +2482,18 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
         if (it != mapping.end()) {
             const auto * rep = pick_target_replica(it->second, rid);
             if (rep) {
+                // the reservation must sit on the replica the caller is handed back
+                if (reserved_id >= 0 && reserved_id != rep->id) {
+                    auto & src = it->second.replicas[reserved_id];
+                    if (src.req_count > 0) {
+                        src.req_count--;
+                    }
+                    it->second.replicas[rep->id].req_count++;
+                    reserved_id = rep->id;
+                }
                 *out_replica = rep->id;
+            } else if (reserved_id >= 0) {
+                *out_replica = reserved_id;
             }
         }
     }
