@@ -507,6 +507,10 @@ def test_child_crash_invalidates_ownership_and_replaces(monkeypatch, tmp_path):
     # the public model entry survived the crash
     assert _status(server, MODEL_A) == "loaded"
 
+    # every reservation released exactly once across the crash + re-place: gauge at baseline
+    _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_req_count") == 0, timeout=30)
+    assert _metric_sum(_metrics(server), "router_replica_req_count") == 0
+
 
 # S2: replicas count as N against --models-max; a second model queues while both are busy
 
@@ -1002,3 +1006,74 @@ def test_graph_reuse_metric_counter():
     seg = task[task.index('"n_graph_reused_total"'):]
     seg = seg[:seg.index("}, {")]
     assert "metrics.n_graph_reused" in seg
+
+
+# O1 reservation race: deterministic reproduce-first. the admission seam runs a competing
+# placement in the bind->handoff window. the freshly bound replica carries a reservation, so
+# it stays off the ownership-swap list and the request is admitted. pre-fix the reservation
+# is released at bind, the competing placement steals the replica, and the request is rejected.
+
+def test_fresh_bind_not_reclaimable_during_handoff(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_SERVER_DEBUG_ADMISSION_SEAM", "seam-competing-session")
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1, min=1)
+    server.start()
+
+    # session A warms and owns the single replica, then goes idle (req_count back to 0)
+    assert _chat(server, conv="owner-a").status_code == 200
+    _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_req_count") == 0, timeout=30)
+
+    # session B swaps A's idle replica; the seam probes the window while B holds its reservation
+    res = _chat(server, conv="fresh-b")
+    assert res.status_code == 200, \
+        f"freshly bound replica reclaimed during handoff: {res.status_code} {res.body}"
+
+    # B's reservation and the seam's competing probe both released: gauge back at baseline
+    assert _metric_sum(_metrics(server), "router_replica_req_count") == 0
+
+
+# O1 exactly-once release under load: repeated high-concurrency arrival churn leaves the
+# reservation gauge at baseline, so every request released its reservation exactly once.
+
+def test_arrival_churn_keeps_req_count_at_baseline(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=3, max=3)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 3\n")
+    server.start()
+
+    threads = [_Bg(lambda i=i: _chat(server, conv=f"churn-{i % 5}")).start() for i in range(24)]
+    for th in threads:
+        th.join(timeout=180)
+
+    _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_req_count") == 0, timeout=30)
+    assert _metric_sum(_metrics(server), "router_replica_req_count") == 0
+
+
+# O1 case 6: an explicit client cancel (DELETE /v1/stream ticket kill) lands in the
+# bind->handoff window while the reservation is held. the request surfaces the stop-cause
+# status (not a reclaim/supersede) and the reservation is released exactly once.
+
+def test_cancel_during_handoff_releases_reservation(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_SERVER_DEBUG_ADMISSION_CANCEL", "1")
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.start()
+
+    res = _chat(server, conv="cancelled-session")
+    assert res.status_code == 400, f"expected stop-cause 400, got {res.status_code}"
+    assert "cancelled by a stop" in json.dumps(res.body), f"wrong message: {res.body}"
+
+    _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_req_count") == 0, timeout=30)
+    assert _metric_sum(_metrics(server), "router_replica_req_count") == 0
+
+
+# O1 case 7: a connection failure at the proxy handoff. the reservation is released exactly
+# once via proxy cleanup (gauge baseline) and no leak/misrouted state is left.
+
+def test_proxy_failure_releases_reservation(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_SERVER_DEBUG_ADMISSION_PROXY_FAIL", "1")
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.start()
+
+    res = _chat(server, conv="proxy-fail-session")
+    assert res.status_code != 200, "expected the proxy connection to fail"
+
+    _wait_until(lambda: _metric_sum(_metrics(server), "router_replica_req_count") == 0, timeout=30)
+    assert _metric_sum(_metrics(server), "router_replica_req_count") == 0
