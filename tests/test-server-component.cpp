@@ -355,6 +355,9 @@ static void test_server_prompt_cache_disk(testing & t) {
         disk.flush();
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+        // the identical second save is skipped, the write counts quantify the dedup
+        t.assert_equal("one file written", (uint64_t) 1, disk.get_stats().n_saves);
+        t.assert_equal("duplicate write skipped", (uint64_t) 1, disk.get_stats().n_writes_dedup);
     }
 
     {

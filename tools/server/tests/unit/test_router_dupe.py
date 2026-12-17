@@ -754,28 +754,33 @@ def test_proxy_post_logs_session_header_presence_only():
 
 
 def test_pool_exhaustion_evicts_pool_device_victims_above_floor():
-    # FIX 2: victims hold a pool device and stay above the warm floor, one retry, throw stays
+    # FIX 2: victims hold one of the restricted devices and stay above the warm floor,
+    # one retry, throw stays. the restriction serves the pool exhaustion and the
+    # deficit-device eviction of make_room, both go through pick_victim_devices
     sched = _src(SRC_SCHED)
-    fn = sched[sched.index("server_models_sched::pick_victim_pool"):]
+    fn = sched[sched.index("server_models_sched::pick_victim_devices"):]
     fn = fn[:fn.index("\n}\n")]
     assert "effective_dupe_min" in fn
     assert "n_running <= dupe_min" in fn
-    assert "pool_devices" in fn
+    assert "devices.begin()" in fn and "devices.end()" in fn
     assert "rep.is_running()" in fn  # only running holders can free a device
     models = _src(SRC_MODELS)
-    assert "sched->pick_victim_pool(lk, meta.dupe_devices)" in models
+    assert "sched->pick_victim_devices(lk, inst.meta.dupe_devices)" in models
     assert "attempt > 0" in models
+    assert "pick_victim_devices(lk, deficit_devices)" in sched  # P0-2: device-specific deficits
 
 
-def test_rendered_pool_replica_drops_inherited_draft_device():
-    # FIX 3: matched by arg name (no env exists), erase guarded by all-parts-equal-own_device
+def test_rendered_pool_replica_draft_device_follows_target():
+    # P1-4: the draft arg has no env, it is matched by any of its accepted aliases and
+    # rendered onto the assigned target device, only for a designated replica: replica 0
+    # keeps its configured placement. the diagnostic matches the rendered aliases too
     src = _src(SRC_MODELS)
-    seg = src[src.index("is_draft_dev"):][:1200]
+    seg = src[src.index("is_draft_dev"):][:800]
     assert '"--spec-draft-device"' in seg
-    assert "own_device.empty()" in seg
-    assert "own_only" in seg
-    assert "part != own_device" in seg
-    assert "rendered.options.erase(it)" in seg
+    assert "val = device" in seg
+    assert "own_only" not in seg  # the old own_device-only erase is replaced
+    assert src.index("val = device") > src.index("if (!device.empty())")
+    assert '"--spec-draft-device", "-devd", "--device-draft"' in src
 
 
 def test_failed_spawn_resets_loading_status():
