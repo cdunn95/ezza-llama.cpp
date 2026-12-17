@@ -392,7 +392,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 // idle tick on the loop thread, the lock is retaken at the top of the loop
                 lock.unlock();
                 if (callback_idle) {
+                    const int64_t t_idle0 = server_kv_trace() ? ggml_time_us() : 0;
                     callback_idle();
+                    if (server_kv_trace()) {
+                        SRV_DBG("__KV_TRACE__ idle callback us=%lld\n", (long long) (ggml_time_us() - t_idle0));
+                    }
                 }
                 // otherwise, loop again to check sleeping condition
             }

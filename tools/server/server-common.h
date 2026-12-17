@@ -40,6 +40,16 @@ using json = common_json;
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+// timing probes for the persistence path, off unless LLAMA_KV_TRACE is set, the gate is
+// read once so the default cost is one bool load per probe site
+static inline bool server_kv_trace() {
+    static const bool on = []() {
+        const char * v = std::getenv("LLAMA_KV_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
 using raw_buffer = std::vector<uint8_t>;
 
 template <typename T>

@@ -56,11 +56,13 @@ struct server_prompt {
 };
 
 struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
+    // immutable shared ownership of the extracted snapshot: a disk writer holds the same
+    // buffer, the reuse path clears it in place only while this entry is the sole owner
+    std::shared_ptr<common_state_data> main;
+    std::shared_ptr<common_state_data> drft;
 
     size_t size() const {
-        return main.size() + drft.size();
+        return (main ? main->size() : 0) + (drft ? drft->size() : 0);
     }
 };
 
@@ -120,7 +122,7 @@ struct server_prompt_cache {
     void flush_new_to_disk();
 
 private:
-    void save_to_disk(server_prompt_cache_state & state, bool move_data);
+    void save_to_disk(server_prompt_cache_state & state);
 
     void pop_oldest();
 

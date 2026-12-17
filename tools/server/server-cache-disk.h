@@ -97,10 +97,10 @@ struct server_prompt_cache_disk {
 
     server_prompt_cache_disk_stats get_stats() const;
 
-    // stage the state for the writer thread, move_data: the state data may be moved out of the state
+    // stage the state for the writer thread, the state data is shared, never copied
     // returns false when the state is skipped or the queue is over the staging budget
-    bool save(server_prompt_cache_state & state, bool move_data = false);
-    bool save(server_prompt_cache_state && state, bool move_data = false);
+    bool save(server_prompt_cache_state & state);
+    bool save(server_prompt_cache_state && state);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share more tokens than this
@@ -126,8 +126,10 @@ private:
         server_cache_disk_header header;
 
         std::vector<char> tokens_data;
-        common_state_data main;
-        common_state_data drft;
+        // immutable shared ownership of the extracted snapshot, same pattern as the
+        // checkpoints: the writer keeps the buffers alive without a multi-GiB copy
+        std::shared_ptr<const common_state_data> main;
+        std::shared_ptr<const common_state_data> drft;
         std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
         int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
@@ -182,6 +184,11 @@ private:
     std::atomic<bool> stopping = false;
 
     std::vector<std::thread> writers;
+
+    // identities with a job in flight, save() refuses to queue a duplicate so only one
+    // job per identity is ever writing and renaming
+    std::set<std::string> names_writing;
+    std::atomic<uint64_t> next_tmp_serial { 0 };
 
     common_file_lock lock;
 

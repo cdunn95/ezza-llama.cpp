@@ -364,13 +364,19 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        const int64_t t_alloc0 = server_kv_trace() ? ggml_time_us() : 0;
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const int64_t t_ext0 = server_kv_trace() ? ggml_time_us() : 0;
+        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main->data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft->data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (server_kv_trace()) {
+            SRV_DBG("__KV_TRACE__ prompt_save id=%d alloc_us=%lld extract_us=%lld main=%zu drft=%zu\n",
+                    id, (long long) (t_ext0 - t_alloc0), (long long) (ggml_time_us() - t_ext0), cur_size_tgt, cur_size_dft);
+        }
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
@@ -1164,7 +1170,7 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     int64_t t_sweep_last_ms = 0;
-    std::map<int, std::pair<int, size_t>> sweep_sigs; // slot id -> prompt shape at the last sweep save
+    std::map<int, std::pair<server_tokens::prompt_hash, size_t>> sweep_sigs; // slot id -> prompt content hash at the last sweep save
 
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache(bool on_sleep) {
@@ -1215,8 +1221,9 @@ private:
                 continue;
             }
 
-            // skip the slots whose prompt is unchanged since the last sweep save
-            const std::pair<int, size_t> sig = { slot.prompt.n_tokens(), slot.prompt.checkpoints.size() };
+            // skip the slots whose prompt is unchanged since the last sweep save, the
+            // token hash distinguishes same-shape prompts, it is the disk cache identity
+            const std::pair<server_tokens::prompt_hash, size_t> sig = { slot.prompt.tokens.get_hash(), slot.prompt.checkpoints.size() };
 
             const auto it_sig = sweep_sigs.find(slot.id);
 
@@ -4699,7 +4706,11 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
+                        const int64_t t_ckpt0 = server_kv_trace() ? ggml_time_us() : 0;
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        if (server_kv_trace()) {
+                            SLT_DBG(slot, "__KV_TRACE__ create_checkpoint us=%lld\n", (long long) (ggml_time_us() - t_ckpt0));
+                        }
                     }
                 }
 

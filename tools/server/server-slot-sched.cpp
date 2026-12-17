@@ -132,13 +132,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    common_state_data state_data_tgt;
-    common_state_data state_data_dft;
+    auto state_data_tgt = std::make_shared<common_state_data>();
+    auto state_data_dft = std::make_shared<common_state_data>();
 
     // check if we can allocate enough memory for the new state
     try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
+        state_data_tgt->resize(state_size_tgt);
+        state_data_dft->resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
@@ -215,36 +215,46 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
         {
-            auto & data = it_best->data.main;
+            const auto & data = it_best->data.main;
 
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            const size_t size = data->size();
+            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data->data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu, it does not fit the current context size\n", size);
 
                 return false;
             }
 
-            data.clear();
-            data.shrink_to_fit();
+            // a disk writer may still reference the snapshot: release our reference in
+            // that case, the job keeps the buffer alive until the write completes
+            if (data.use_count() == 1) {
+                const_cast<common_state_data &>(*data).clear();
+                const_cast<common_state_data &>(*data).shrink_to_fit();
+            } else {
+                it_best->data.main = nullptr;
+            }
         }
 
         {
-            auto & data = it_best->data.drft;
+            const auto & data = it_best->data.drft;
 
-            if (!data.empty()) {
+            if (data && !data->empty()) {
                 GGML_ASSERT(ctx_dft);
 
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+                const size_t size = data->size();
+                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data->data(), size, id_slot, 0);
                 if (n != size) {
                     SRV_WRN("failed to restore draft state with size %zu, it does not fit the current context size\n", size);
 
                     return false;
                 }
 
-                data.clear();
-                data.shrink_to_fit();
+                if (data.use_count() == 1) {
+                    const_cast<common_state_data &>(*data).clear();
+                    const_cast<common_state_data &>(*data).shrink_to_fit();
+                } else {
+                    it_best->data.drft = nullptr;
+                }
             }
         }
 

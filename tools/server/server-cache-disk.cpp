@@ -356,10 +356,11 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move_data) {
+bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
+    const int64_t t_save0 = server_kv_trace() ? ggml_time_us() : 0;
     const auto & tokens = state.prompt.tokens;
 
-    if (tokens.empty() || state.data.main.empty() || tokens.size() < params.min_tokens) {
+    if (tokens.empty() || !state.data.main || state.data.main->empty() || tokens.size() < params.min_tokens) {
         return false;
     }
 
@@ -376,8 +377,8 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move
     job.header.n_tokens      = tokens.size();
     job.header.n_checkpoints = state.prompt.checkpoints.size();
     job.header.size_tokens   = job.tokens_data.size();
-    job.header.size_main     = state.data.main.size();
-    job.header.size_drft     = state.data.drft.size();
+    job.header.size_main     = state.data.main->size();
+    job.header.size_drft     = state.data.drft ? state.data.drft->size() : 0;
 
     // the checkpoint data is shared with the slot, the writer thread serializes it
     for (const auto & ckpt : state.prompt.checkpoints) {
@@ -410,18 +411,31 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move
         return false;
     }
 
-    if (move_data) {
-        job.main = std::move(state.data.main);
-        job.drft = std::move(state.data.drft);
-    } else {
-        job.main = state.data.main;
-        job.drft = state.data.drft;
-    }
+    // the snapshot is immutable once extracted, the job shares it instead of copying it
+    job.main = state.data.main;
+    job.drft = state.data.drft;
 
     std::lock_guard<std::mutex> lk(mutex);
 
     if (stopping) {
         return false;
+    }
+
+    // one job per identity at a time: a pending duplicate is replaced by the newer state,
+    // a duplicate whose job is in flight is dropped, two renames of the same name can
+    // then never race and publish divergent content
+    if (names_writing.count(job.name) > 0) {
+        stats.n_writes_dropped++;
+        return false;
+    }
+
+    for (auto it = jobs_pending.begin(); it != jobs_pending.end();) {
+        if (it->name == job.name) {
+            jobs_pending_size -= it->size_file;
+            it = jobs_pending.erase(it);
+        } else {
+            ++it;
+        }
     }
 
     // the queue is bounded, the oldest jobs are dropped to make room: they are re-derivable
@@ -434,16 +448,21 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state, bool move
 
     job.t_queued = ggml_time_us();
 
+    const std::string job_name = job.name; // the job is moved below, the trace needs the name
     jobs_pending_size += job.size_file;
     jobs_pending.push_back(std::move(job));
     t_last_activity = ggml_time_us();
     cv.notify_all();
 
+    if (server_kv_trace()) {
+        SRV_DBG("__KV_TRACE__ save queued '%s' us=%lld\n", job_name.c_str(), (long long) (ggml_time_us() - t_save0));
+    }
+
     return true;
 }
 
-bool server_prompt_cache_disk::save(server_prompt_cache_state && state, bool move_data) {
-    return save(state, move_data);
+bool server_prompt_cache_disk::save(server_prompt_cache_state && state) {
+    return save(state);
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
@@ -526,12 +545,14 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 
         res.prompt.tokens = std::move(cur.tokens);
 
-        res.data.main.resize(header.size_main);
-        res.data.drft.resize(header.size_drft);
+        res.data.main = std::make_shared<common_state_data>();
+        res.data.drft = std::make_shared<common_state_data>();
+        res.data.main->resize(header.size_main);
+        res.data.drft->resize(header.size_drft);
 
         uint32_t crc_main = 0, crc_drft = 0;
-        read_bytes_crc(in, res.data.main.data(), header.size_main, crc_main);
-        read_bytes_crc(in, res.data.drft.data(), header.size_drft, crc_drft);
+        read_bytes_crc(in, res.data.main->data(), header.size_main, crc_main);
+        read_bytes_crc(in, res.data.drft->data(), header.size_drft, crc_drft);
 
         if (crc_main != header.crc_main) {
             throw server_cache_disk_crc_error("crc mismatch in state");
@@ -765,11 +786,17 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / job.name;
-    const fs::path path_tmp = dir / (job.name + "." + std::to_string(current_pid()) + ".tmp");
+    // the serial keeps the tmp names of concurrent writers of one process apart
+    const fs::path path_tmp = dir / (job.name + "." + std::to_string(current_pid()) + "." + std::to_string(next_tmp_serial.fetch_add(1)) + ".tmp");
+
+    // drft may be null, save() computes the header size null-tolerantly
+    static const common_state_data empty_drft;
+    const common_state_data & drft = job.drft ? *job.drft : empty_drft;
 
     // the CRCs are computed here, off the caller's path
-    job.header.crc_main = crc32_update(0, job.main.data(), job.main.size());
-    job.header.crc_drft = crc32_update(0, job.drft.data(), job.drft.size());
+    const int64_t t_crc0 = server_kv_trace() ? ggml_time_us() : 0;
+    job.header.crc_main = crc32_update(0, job.main->data(), job.main->size());
+    job.header.crc_drft = crc32_update(0, drft.data(), drft.size());
 
     uint32_t crc_checkpoints = 0;
 
@@ -783,6 +810,10 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     }
 
     job.header.crc_checkpoints = crc_checkpoints;
+
+    if (server_kv_trace()) {
+        SRV_DBG("__KV_TRACE__ crc us=%lld\n", (long long) (ggml_time_us() - t_crc0));
+    }
 
     // an identical state is already committed: the rewrite is redundant, the newest valid
     // state is the one on disk. the fingerprint compares the full content CRCs, not the
@@ -802,11 +833,15 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     }
 
     // crash-safety ordering: the data is fsynced before the atomic rename makes it visible
+    const int64_t t_io0 = server_kv_trace() ? ggml_time_us() : 0;
     std::error_code ec;
     FILE * f = fopen(path_tmp.string().c_str(), "wb");
 
     if (f == nullptr) {
         SRV_ERR("failed to open '%s': %s\n", path_tmp.string().c_str(), std::strerror(errno));
+
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_writes_dropped++;
         return;
     }
 
@@ -816,8 +851,8 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
     bool ok = fwrite(&job.header, sizeof(job.header), 1, f) == 1;
     ok = ok && fwrite(job.tokens_data.data(), 1, job.tokens_data.size(), f) == job.tokens_data.size();
-    ok = ok && fwrite(job.main.data(),        1, job.main.size(),        f) == job.main.size();
-    ok = ok && fwrite(job.drft.data(),        1, job.drft.size(),        f) == job.drft.size();
+    ok = ok && fwrite(job.main->data(),       1, job.main->size(),       f) == job.main->size();
+    ok = ok && fwrite(drft.data(),            1, drft.size(),            f) == drft.size();
 
     for (const auto & ckpt : job.checkpoints) {
         const server_cache_disk_checkpoint ckpt_header = make_ckpt_header(*ckpt);
@@ -832,9 +867,17 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     ok = ok && file_fsync(f);
     fclose(f);
 
+    if (server_kv_trace()) {
+        SRV_DBG("__KV_TRACE__ write+fsync '%s' us=%lld ok=%d\n", job.name.c_str(),
+                (long long) (ggml_time_us() - t_io0), (int) ok);
+    }
+
     if (!ok) {
         SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
         fs::remove(path_tmp, ec);
+
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_writes_dropped++;
         return;
     }
 
@@ -847,6 +890,9 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     } catch (const std::exception & e) {
         SRV_WRN("failed to deserialize the tokens of '%s': %s\n", job.name.c_str(), e.what());
         fs::remove(path_tmp, ec);
+
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_writes_dropped++;
         return;
     }
 
@@ -862,6 +908,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     }
 
     // the directory lock is held only for the prefix dedup and the rename
+    const int64_t t_lock0 = server_kv_trace() ? ggml_time_us() : 0;
     if (!lock.acquire([&] { return !stopping; })) {
         static bool warned = false;
         if (!warned) {
@@ -890,12 +937,19 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
         }
     }
 
+    if (server_kv_trace()) {
+        SRV_DBG("__KV_TRACE__ dir lock us=%lld\n", (long long) (ggml_time_us() - t_lock0));
+    }
+
     fs::rename(path_tmp, path, ec);
     lock.close();
 
     if (ec) {
         SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
         fs::remove(path_tmp, ec);
+
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_writes_dropped++;
         return;
     }
 
@@ -952,9 +1006,15 @@ void server_prompt_cache_disk::writer_loop() {
             jobs_pending_size = 0; // the swapped-out jobs are no longer pending
             for (const auto & j : jobs) {
                 batch_size += j.size_file; // their tmp files occupy the disk while writing
+                names_writing.insert(j.name);
             }
             writing_size += batch_size;
             n_writing++;
+
+            if (server_kv_trace() && !jobs.empty()) {
+                SRV_DBG("__KV_TRACE__ writer batch n=%zu wait_us=%lld\n", jobs.size(),
+                        (long long) (ggml_time_us() - jobs.front().t_queued));
+            }
         }
 
         {
@@ -965,14 +1025,18 @@ void server_prompt_cache_disk::writer_loop() {
         for (auto & job : jobs) {
             write_job_to_disk(job);
         }
-        jobs.clear();
 
         {
             std::lock_guard<std::mutex> lk(mutex);
+            for (const auto & j : jobs) {
+                names_writing.erase(j.name);
+            }
             n_writing--;
             writing_size -= batch_size;
             cv.notify_all();
         }
+
+        jobs.clear();
 
         if (stopping && jobs_pending.empty()) {
             return;
@@ -1101,13 +1165,13 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
 
 server_prompt_cache::~server_prompt_cache() = default;
 
-void server_prompt_cache::save_to_disk(server_prompt_cache_state & state, bool move_data) {
+void server_prompt_cache::save_to_disk(server_prompt_cache_state & state) {
     // the lora config is not a part of the prompt hash, the disk only holds the states made with the one at startup
     if (!disk || !are_lora_equal(state.prompt.lora, lora_disk)) {
         return;
     }
 
-    disk->save(state, move_data);
+    disk->save(state);
 }
 
 void server_prompt_cache::flush_to_disk() {
@@ -1116,7 +1180,7 @@ void server_prompt_cache::flush_to_disk() {
     }
 
     for (auto & state : states) {
-        save_to_disk(state, false);
+        save_to_disk(state);
     }
 }
 
@@ -1127,14 +1191,14 @@ void server_prompt_cache::flush_new_to_disk() {
 
     for (auto & state : states) {
         if (!disk->is_committed(state.prompt.tokens)) {
-            save_to_disk(state, false);
+            save_to_disk(state);
         }
     }
 }
 
 void server_prompt_cache::pop_oldest() {
     if (disk && are_lora_equal(states.front().prompt.lora, lora_disk)) {
-        disk->save(states.front(), true);
+        disk->save(states.front());
     }
 
     states.pop_front();
