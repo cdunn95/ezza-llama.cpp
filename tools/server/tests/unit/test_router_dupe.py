@@ -636,6 +636,16 @@ def test_queue_timeout_ini_global_section_cascades(monkeypatch, tmp_path):
     busy.assert_ok("busy request")
 
 
+# router-side dupe keys in a model section are ignored: warn instead of silence
+def test_router_side_dupe_key_in_model_section_warns(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 1\nmodel-dupe-min = 2\n")
+    server.start()
+
+    assert "router-side" in _log(server), "a silently-dropped router-side dupe key went unreported"
+
+
 # S23: an expired affinity entry re-places the session on its next turn
 
 def test_affinity_ttl_replaces_stale_binding(monkeypatch, tmp_path):

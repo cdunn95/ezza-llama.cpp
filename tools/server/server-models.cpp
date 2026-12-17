@@ -1034,6 +1034,36 @@ void server_models::load_models() {
         }
     }
 
+    // the router-side dupe keys are read from the CLI/env only: a preset value is a silent no-op
+    {
+        static const std::set<std::string> router_side = {
+            "LLAMA_ARG_MODEL_DUPE_MIN",         "LLAMA_ARG_MODEL_DUPE_AFFINITY",
+            "LLAMA_ARG_MODEL_DUPE_EVICTION",    "LLAMA_ARG_MODEL_DUPE_SESSION_HEADER",
+            "LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL","LLAMA_ARG_MODEL_DUPE_CPU_RANGE",
+            "LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH",
+        };
+        std::vector<std::string> hits;
+        auto scan = [&router_side, &hits](const std::string & section, const common_preset & p) {
+            for (const auto & opt : p.options) {
+                const std::string env = opt.first.env ? opt.first.env : "";
+                if (router_side.count(env) > 0) {
+                    hits.push_back(section + ":" + env);
+                }
+            }
+        };
+        scan("[*]", global);
+        for (const auto & kv : custom_presets) {
+            scan(kv.first.c_str(), kv.second);
+        }
+        if (!hits.empty()) {
+            std::string joined;
+            for (size_t i = 0; i < hits.size(); i++) {
+                joined += (i ? ", " : "") + hits[i];
+            }
+            SRV_WRN("ignoring router-side dupe keys in preset sections (%s): these keys are read from the CLI/env only\n", joined.c_str());
+        }
+    }
+
     // cascade, apply global preset first
     cached_models  = ctx_preset.cascade(global, cached_models);
     local_models   = ctx_preset.cascade(global, local_models);
