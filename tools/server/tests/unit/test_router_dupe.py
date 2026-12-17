@@ -295,6 +295,47 @@ def test_queue_when_all_active(monkeypatch, tmp_path):
     assert _metric_sum(metrics, "router_replica_spawned_total") == 2
 
 
+# D1: the last-resort eviction of place_replica must not victimize an unrelated model:
+# with every A replica busy the idle B replica is the global LRU candidate, but its
+# eviction cannot resolve the A requester's admission, so the requester queues and B survives
+
+def test_last_resort_eviction_spares_unrelated_model(monkeypatch, tmp_path):
+    # models_max leaves global slot headroom: the eviction under test is the place_replica
+    # last-resort fallback, not the queue's global slot accounting
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 2\n\n[{MODEL_B}]\nmodel-dupe-max = 1\n")
+    server.start()
+
+    # B holds one idle replica before A gets busy, it is the only evictable candidate
+    assert _chat(server, model=MODEL_B, conv="b0").status_code == 200
+
+    # FAKE_TIMING holds req_count for ~2 s: both A replicas are busy
+    b0 = _Bg(lambda: _tokenize(server, conv="a0")).start()
+    time.sleep(0.5)
+    b1 = _Bg(lambda: _tokenize(server, conv="a1")).start()
+    time.sleep(0.5)
+
+    queued = _Bg(lambda: _tokenize(server, conv="a2")).start()
+    time.sleep(0.5)
+    assert queued.done_at == 0.0, "queued request did not wait for a free slot"
+
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0, \
+        "unrelated model replica was evicted for a queued requester"
+
+    b0.join()
+    b1.join()
+    queued.join()
+    queued.assert_ok("queued session a2")
+
+    # B still serves after the queue drained
+    assert _chat(server, model=MODEL_B, conv="b1").status_code == 200
+    metrics = _metrics(server)
+    assert _metric_sum(metrics, "router_replica_evicted_total") == 0
+    assert _metric_sum(metrics, "router_replica_spawned_total") == 3
+
+
 # S15: the same session firing concurrently queues locally on its owner, no rebalance
 
 def test_same_session_concurrent_requests_keep_ownership(monkeypatch, tmp_path):
