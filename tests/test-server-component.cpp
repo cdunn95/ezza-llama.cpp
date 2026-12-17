@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "../common/file-lock.h"
 #include "../tools/server/server-cache-disk.h"
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
@@ -10,6 +11,8 @@
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -300,8 +303,8 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
 
     server_prompt_cache_state res;
     res.prompt.tokens = server_tokens(toks, false);
-    res.data.main.assign(size_main, (uint8_t) last);
-    res.data.drft.assign(3, 7);
+    res.data.main = std::make_shared<common_state_data>(size_main, (uint8_t) last);
+    res.data.drft = std::make_shared<common_state_data>(3, 7);
 
     auto ckpt = std::make_shared<common_prompt_checkpoint>();
     ckpt->n_tokens  = n_tokens / 2;
@@ -380,8 +383,8 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("load", disk.load(other.prompt.tokens, n_tok - 2, n_max, loaded));
         t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
         t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
-        t.assert_true("state", loaded.data.main == state.data.main);
-        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_true("state", loaded.data.main && *loaded.data.main == *state.data.main);
+        t.assert_true("draft state", loaded.data.drft && *loaded.data.drft == *state.data.drft);
         t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
 
         const auto & ckpt     = *loaded.prompt.checkpoints.front();
@@ -531,6 +534,179 @@ static void test_server_prompt_cache_disk(testing & t) {
         disk_a.flush();
         t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
     }
+
+    fs::remove_all(dir);
+}
+
+//
+// common_file_lock: the disk cache writer threads share one instance, concurrent
+// acquire/close from several threads must stay safe
+//
+
+static void test_file_lock_concurrent(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-file-lock-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    constexpr int n_threads = 8;
+    constexpr int n_iters   = 50;
+
+    common_file_lock lock((dir / ".lock").string());
+
+    std::atomic<int>  n_acquired { 0 };
+    std::atomic<bool> violation  { false };
+    std::atomic<bool> held       { false };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_threads; i++) {
+        threads.emplace_back([&]() {
+            for (int j = 0; j < n_iters; j++) {
+                if (!lock.acquire()) {
+                    violation = true;
+                    return;
+                }
+                // the internal mutex serializes the instance: nobody else may be inside
+                if (held.exchange(true)) {
+                    violation = true;
+                }
+                held = false;
+                n_acquired++;
+                lock.close();
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+
+    t.assert_true("no violation", !violation.load());
+    t.assert_equal("all acquisitions", (size_t) n_threads * n_iters, (size_t) n_acquired.load());
+
+    fs::remove_all(dir);
+}
+
+//
+// server_prompt_cache_disk: shared snapshot ownership and writer exclusion
+//
+
+static void test_cache_disk_shared_ownership(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-cache-shared-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    auto params = make_disk_params(dir, "0123456789abcdef", 0);
+    params.idle_seconds = 0;
+    server_prompt_cache_disk disk(params);
+
+    auto state = make_cache_state(138, 9, 4096);
+    t.assert_true("save", disk.save(state));
+
+    // the RAM entry drops its references while the writer is still working,
+    // the job keeps the snapshot alive
+    state.data.main = nullptr;
+    state.data.drft = nullptr;
+
+    disk.flush();
+
+    server_prompt_cache_state loaded;
+    t.assert_true("load after release", disk.load(state.prompt.tokens, 0, 100000, loaded));
+    t.assert_true("size intact", loaded.data.main && loaded.data.main->size() == 4096);
+
+    bool bytes_ok = true;
+    for (const uint8_t b : *loaded.data.main) {
+        bytes_ok = bytes_ok && b == 9;
+    }
+    t.assert_true("bytes intact", bytes_ok);
+
+    fs::remove_all(dir);
+}
+
+static void test_cache_disk_writer_exclusion(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-cache-excl-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    auto params = make_disk_params(dir, "0123456789abcdef", 0);
+    params.idle_seconds = 0;
+    params.io_threads   = 2;
+    server_prompt_cache_disk disk(params);
+
+    // one identity, a different payload per thread. the exclusion admits one job per
+    // identity at a time, so duplicate saves are rejected while one is in flight:
+    // without it save() would never reject and both counters would stay 0
+    // a large payload keeps the in-flight write window long compared to the save
+    // spacing, so duplicate saves reliably land while the identity is in flight
+    constexpr size_t size_main = 8u * 1024u * 1024u;
+
+    // the deterministic identity tokens, as make_cache_state builds them
+    llama_tokens toks(138);
+    for (size_t i = 0; i < toks.size(); i++) {
+        toks[i] = 100 + (llama_token) i;
+    }
+    toks.back() = 10;
+    const server_tokens loaded_tokens(toks, false);
+
+    std::atomic<int> n_saves_rejected { 0 };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; i++) {
+        threads.emplace_back([&, i]() {
+            // fresh state per thread, the tokens are deterministic: one identity,
+            // a different payload buffer each time
+            auto state = make_cache_state(138, 10, size_main);
+            state.data.main = std::make_shared<common_state_data>(size_main, (uint8_t) (10 + i));
+
+            // the writer picks the batch up on a ~1s cycle, keep saving past it so the
+            // duplicates land while the identity is in flight
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < t_end) {
+                if (!disk.save(state)) {
+                    n_saves_rejected++;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+    disk.flush();
+
+    t.assert_true("duplicate saves rejected", n_saves_rejected.load() > 0);
+    t.assert_true("drop counter grew", disk.get_stats().n_writes_dropped > 0);
+
+    t.assert_equal("one committed file", (size_t) 1, disk.get_entries().size());
+
+    size_t n_tmp = 0;
+    for (const auto & entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() == ".tmp") {
+            n_tmp++;
+        }
+    }
+    t.assert_equal("no tmp leftovers", (size_t) 0, n_tmp);
+
+    server_prompt_cache_state loaded;
+    t.assert_true("load committed", disk.load(loaded_tokens, 0, 100000, loaded));
+    t.assert_true("committed content valid", loaded.data.main && loaded.data.main->size() == size_main);
+
+    // the committed file is one writer's payload, the bytes must not be mixed
+    bool coherent = loaded.data.main && !loaded.data.main->empty();
+    if (coherent) {
+        const uint8_t first = loaded.data.main->front();
+        coherent = first >= 10 && first <= 17; // one of the thread payloads
+        if (coherent) {
+            for (const uint8_t b : *loaded.data.main) {
+                if (b != first) {
+                    coherent = false;
+                    break;
+                }
+            }
+        }
+    }
+    t.assert_true("committed payload is a single writer", coherent);
 
     fs::remove_all(dir);
 }
@@ -1458,6 +1634,9 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens", test_server_tokens);
     t.test("server_prompt_cache_disk", test_server_prompt_cache_disk);
+    t.test("file_lock_concurrent",     test_file_lock_concurrent);
+    t.test("cache_disk_shared_ownership", test_cache_disk_shared_ownership);
+    t.test("cache_disk_writer_exclusion", test_cache_disk_writer_exclusion);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);

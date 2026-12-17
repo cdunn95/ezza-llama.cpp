@@ -345,3 +345,41 @@ def test_cache_disk_ttl():
     assert cache_files()[0] not in files_a
 
     server.stop()
+
+
+def test_cache_disk_sweep_identity_same_shape():
+    # two prompts of the same shape (same token count, no checkpoints) must both be
+    # saved: the sweep signature is the token hash, not the shape
+    server.start()
+
+    process_prompt(PROMPT_A)
+    assert wait_for_cache_files(1, timeout_seconds=30)
+
+    process_prompt(PROMPT_B)
+    assert wait_for_cache_files(2, timeout_seconds=30)
+
+    server.stop()
+
+
+def test_cache_disk_dropped_save_retried():
+    # a save over the staging budget is dropped and the sweep retries it: the drop
+    # counter grows while the state stays in the RAM cache, no file is committed
+    server.extra_env = {**server.extra_env, "LLAMA_PERSISTENT_KV_RAM_MB": "1"}
+    server.n_ctx = 2048
+    server.cache_ram = 2
+    server.start()
+
+    process_prompt(PROMPT_A * 9)
+
+    # the sweep that retries the dropped save runs on the serving loop's idle tick;
+    # dense /metrics polling would starve it, so wait idle and sample once
+    time.sleep(3)
+    assert get_metric("drops_total") >= 1
+    drops_before = get_metric("drops_total")
+
+    time.sleep(12)  # at least two more sweeps
+
+    assert get_metric("drops_total") > drops_before
+    assert len(cache_files()) == 0
+
+    server.stop()
