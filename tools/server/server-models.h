@@ -87,6 +87,7 @@ struct server_model_meta {
     int   dupe_max = 1; // >= 1
     std::vector<std::string> dupe_devices; // ordered pool of eligible devices for additional replicas
     int   dupe_sleep_idle_seconds = -1; // <= 0 disables the idle sleep of this model's replicas
+    int   dupe_queue_timeout = 0; // > 0 overrides the router-global queue timeout for this model
     std::string own_device; // the model's own --device before the router CLI overlay, "" when unset
 
     // the global --model-dupe-min is warm protection: clamp it to this model's max

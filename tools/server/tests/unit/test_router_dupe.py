@@ -583,6 +583,59 @@ def test_queue_timeout_returns_503(monkeypatch, tmp_path):
     busy.assert_ok("busy request")
 
 
+# the ini key must take effect per model, like its dupe siblings; pre-fix it is
+# silently dropped and the queued request waits for the busy replica instead
+
+def test_queue_timeout_ini_takes_effect(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 1\nmodel-dupe-queue-timeout = 1\n")
+    server.start()
+
+    busy = _Bg(lambda: _tokenize(server, conv="owner")).start()
+    time.sleep(0.5)
+
+    res = _tokenize(server, timeout=30)
+    assert res.status_code == 503
+    assert "timeout=1" in _log(server), "the effective queue timeout is not observable"
+
+    busy.join()
+    busy.assert_ok("busy request")
+
+
+def test_queue_timeout_ini_overrides_global(monkeypatch, tmp_path):
+    # the per-model ini value wins over the router-global env default
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1, queue_timeout=100)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[{MODEL_A}]\nmodel-dupe-max = 1\nmodel-dupe-queue-timeout = 1\n")
+    server.start()
+
+    busy = _Bg(lambda: _tokenize(server, conv="owner")).start()
+    time.sleep(0.5)
+
+    res = _tokenize(server, timeout=30)
+    assert res.status_code == 503
+
+    busy.join()
+    busy.assert_ok("busy request")
+
+
+def test_queue_timeout_ini_global_section_cascades(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=1, max=1)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[*]\nmodel-dupe-queue-timeout = 1\n\n[{MODEL_A}]\nmodel-dupe-max = 1\n")
+    server.start()
+
+    busy = _Bg(lambda: _tokenize(server, conv="owner")).start()
+    time.sleep(0.5)
+
+    res = _tokenize(server, timeout=30)
+    assert res.status_code == 503
+
+    busy.join()
+    busy.assert_ok("busy request")
+
+
 # S23: an expired affinity entry re-places the session on its next turn
 
 def test_affinity_ttl_replaces_stale_binding(monkeypatch, tmp_path):

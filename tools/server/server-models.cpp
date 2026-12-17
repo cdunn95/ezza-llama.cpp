@@ -583,6 +583,13 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
             throw std::runtime_error("model '" + meta.name + "': model-dupe-sleep-idle-seconds must be an integer, got '" + val + "'");
         }
     }
+    if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT", val)) {
+        try {
+            meta.dupe_queue_timeout = std::stoi(val);
+        } catch (...) {
+            throw std::runtime_error("model '" + meta.name + "': model-dupe-queue-timeout must be an integer, got '" + val + "'");
+        }
+    }
     if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_DEVICE", val) && !val.empty()) {
         ensure_ggml_backends();
         std::vector<std::string> list = string_split<std::string>(val, ',');
@@ -619,9 +626,10 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
     for (const auto & dev : meta.dupe_devices) {
         pool_str += (pool_str.empty() ? "" : ",") + dev;
     }
-    SRV_INF("model '%s' dupe config: max=%d pool=[%s] min=%d sleep_idle=%d\n",
+    SRV_INF("model '%s' dupe config: max=%d pool=[%s] min=%d sleep_idle=%d timeout=%d\n",
             meta.name.c_str(), meta.dupe_max, pool_str.empty() ? "none" : pool_str.c_str(),
-            meta.effective_dupe_min(base_params.model_dupe_min), meta.dupe_sleep_idle_seconds);
+            meta.effective_dupe_min(base_params.model_dupe_min), meta.dupe_sleep_idle_seconds,
+            meta.dupe_queue_timeout > 0 ? meta.dupe_queue_timeout : base_params.model_dupe_queue_timeout);
 }
 
 void server_models::add_model(server_model_meta && meta) {
@@ -2304,8 +2312,15 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             queued = false;
         }
     };
-    const int64_t queue_timeout_ms = base_params.model_dupe_queue_timeout > 0
-            ? (int64_t) base_params.model_dupe_queue_timeout * 1000 : 0;
+    int eff_queue_timeout = base_params.model_dupe_queue_timeout;
+    {
+        auto mit = mapping.find(name);
+        if (mit != mapping.end() && mit->second.meta.dupe_queue_timeout > 0) {
+            eff_queue_timeout = mit->second.meta.dupe_queue_timeout;
+        }
+    }
+    const int64_t queue_timeout_ms = eff_queue_timeout > 0
+            ? (int64_t) eff_queue_timeout * 1000 : 0;
     const int64_t queue_start_ms = ggml_time_ms();
 
     try {
