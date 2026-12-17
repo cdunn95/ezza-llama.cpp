@@ -76,6 +76,14 @@ struct server_prompt_cache_disk_entry {
 
     // empty for the files of another compat id, such files only count in the size limit
     server_tokens tokens;
+
+    // content fingerprint of the committed file, for duplicate-write prevention.
+    // fp_valid is false for entries scanned from the directory, their state is not read
+    bool     fp_valid       = false;
+    uint32_t fp_tokens      = 0;
+    uint32_t fp_main        = 0;
+    uint32_t fp_drft        = 0;
+    uint32_t fp_checkpoints = 0;
 };
 
 struct server_prompt_cache_disk {
@@ -168,6 +176,7 @@ private:
 
     std::list<write_job> jobs_pending;
     size_t jobs_pending_size = 0; // in bytes, bounded by ram_budget
+    size_t writing_size = 0; // in bytes, the jobs the writer threads are working on, their tmp files are on disk
     std::atomic<int> n_writing = 0; // jobs a writer thread is working on
     int64_t t_last_activity     = 0;
     std::atomic<bool> stopping = false;

@@ -68,9 +68,10 @@ static bool is_file_name_tmp(const std::string & name) {
     const size_t dot       = stem.rfind('.');
 
     if (dot != std::string::npos) {
-        // the pid part is decimal digits only
+        // the pid part is decimal digits only, a stem without a numeric part is a tmp
+        // of its own: both "{name}.cache.{pid}.tmp" and "{name}.cache.tmp" are tmp files
         if (dot + 1 == stem.size() || stem.find_first_not_of("0123456789", dot + 1) != std::string::npos) {
-            return false;
+            return is_file_name(stem);
         }
 
         return is_file_name(stem.substr(0, dot));
@@ -286,7 +287,12 @@ void server_prompt_cache_disk::refresh() {
             if (it != known.end()) {
                 // the header of a known file is not read again
                 entry.tokens = std::move(it->tokens);
-                entry.t_used = it->t_used; // touch() does not write the mtime
+                entry.t_used = it->t_used; // the in-memory recency wins over the mtime
+                entry.fp_valid       = it->fp_valid;
+                entry.fp_tokens      = it->fp_tokens;
+                entry.fp_main        = it->fp_main;
+                entry.fp_drft        = it->fp_drft;
+                entry.fp_checkpoints = it->fp_checkpoints;
                 known.erase(it);
             } else {
                 try {
@@ -340,8 +346,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(
 }
 
 void server_prompt_cache_disk::touch(entry_list::iterator it) {
-    // the mtime is left alone, refresh() carries the in-memory t_used over for known files
-    it->t_used = fs::file_time_type::clock::now();
+    // the mtime is the recency signal other processes and restarts see: promote the entry
+    // there too, otherwise a restore is invisible globally and the LRU order drifts
+    const auto t_now = fs::file_time_type::clock::now();
+    std::error_code ec;
+    fs::last_write_time(dir / it->name, t_now, ec);
+    it->t_used = t_now;
 
     entries.splice(entries.end(), entries, it);
 }
@@ -604,27 +614,27 @@ void server_prompt_cache_disk::janitor() {
     // the in-memory index stands in for a directory scan, it is refreshed at the start of each batch
     std::vector<victim> victims_evict;
     std::vector<victim> victims_ttl;
-    size_t total = 0;
 
     {
         std::lock_guard<std::mutex> lk(mutex);
 
+        // pending and in-flight writes hold disk too: their tmp files are on disk before the
+        // commit, they must count against the limit or the budget is overshot
+        size_t occupied = jobs_pending_size + writing_size;
         for (const auto & entry : entries) {
-            total += entry.size;
+            occupied += entry.size;
         }
 
         // the entries are oldest first, the in-use files are skipped
-        if (limit_size > 0) {
+        if (limit_size > 0 && occupied > limit_size) {
             for (const auto & entry : entries) {
-                if (total + jobs_pending_size <= limit_size) {
+                if (occupied <= limit_size) {
                     break;
                 }
 
                 if (in_use.count(entry.name) == 0) {
                     victims_evict.push_back({ entry.name, entry.size });
-                    total -= entry.size;
-
-                    SRV_TRC(" - making room on disk, removing '%s' (size = %.3f MiB)\n", entry.name.c_str(), entry.size / (1024.0 * 1024.0));
+                    occupied -= entry.size;
                 }
             }
         }
@@ -651,6 +661,66 @@ void server_prompt_cache_disk::janitor() {
             SRV_WRN("%s", "failed to lock the disk prompt cache directory, do not share it with another server\n");
         }
         return;
+    }
+
+    // a consistent cross-process view: the directory is read again under the lock and the
+    // fresh tmp files of other processes count too, the victims are recomputed against it,
+    // a stale snapshot cannot evict the wrong files or miss the occupancy
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        refresh();
+
+        victims_evict.clear();
+        victims_ttl.clear();
+
+        size_t occupied = jobs_pending_size + writing_size;
+        for (const auto & entry : entries) {
+            occupied += entry.size;
+        }
+        for (const auto & file : fs::directory_iterator(dir, ec)) {
+            if (!file.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string name = file.path().filename().string();
+            if (!is_file_name_tmp(name)) {
+                continue;
+            }
+            // this process's own tmp files are already counted via writing_size
+            const std::string stem = name.substr(0, name.size() - 4);
+            const size_t dot = stem.rfind('.');
+            if (dot != std::string::npos && stem.substr(dot + 1) == std::to_string(current_pid())) {
+                continue;
+            }
+            const auto t_used = file.last_write_time(ec);
+            if (fs::file_time_type::clock::now() - t_used <= std::chrono::microseconds(TMP_MAX_AGE_US)) {
+                occupied += file.file_size(ec);
+            }
+        }
+
+        if (limit_size > 0) {
+            for (const auto & entry : entries) {
+                if (occupied <= limit_size) {
+                    break;
+                }
+
+                if (in_use.count(entry.name) == 0) {
+                    victims_evict.push_back({ entry.name, entry.size });
+                    occupied -= entry.size;
+
+                    SRV_TRC(" - making room on disk, removing '%s' (size = %.3f MiB)\n", entry.name.c_str(), entry.size / (1024.0 * 1024.0));
+                }
+            }
+        }
+
+        if (params.ttl_seconds > 0) {
+            const auto t_thold = fs::file_time_type::clock::now() - std::chrono::seconds(params.ttl_seconds);
+
+            for (const auto & entry : entries) {
+                if (entry.t_used < t_thold) {
+                    victims_ttl.push_back({ entry.name, entry.size });
+                }
+            }
+        }
     }
 
     for (const auto & v : victims_evict) {
@@ -697,19 +767,6 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     const fs::path path     = dir / job.name;
     const fs::path path_tmp = dir / (job.name + "." + std::to_string(current_pid()) + ".tmp");
 
-    // crash-safety ordering: the data is fsynced before the atomic rename makes it visible
-    std::error_code ec;
-    FILE * f = fopen(path_tmp.string().c_str(), "wb");
-
-    if (f == nullptr) {
-        SRV_ERR("failed to open '%s': %s\n", path_tmp.string().c_str(), std::strerror(errno));
-        return;
-    }
-
-#ifndef _WIN32
-    fs::permissions(path_tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-#endif
-
     // the CRCs are computed here, off the caller's path
     job.header.crc_main = crc32_update(0, job.main.data(), job.main.size());
     job.header.crc_drft = crc32_update(0, job.drft.data(), job.drft.size());
@@ -726,6 +783,36 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     }
 
     job.header.crc_checkpoints = crc_checkpoints;
+
+    // an identical state is already committed: the rewrite is redundant, the newest valid
+    // state is the one on disk. the fingerprint compares the full content CRCs, not the
+    // name alone, a state that legitimately differs under the same name is still written
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        for (const auto & e : entries) {
+            if (e.name == job.name && e.fp_valid && e.size == job.size_file
+                    && e.fp_tokens      == job.header.crc_tokens
+                    && e.fp_main        == job.header.crc_main
+                    && e.fp_drft        == job.header.crc_drft
+                    && e.fp_checkpoints == job.header.crc_checkpoints) {
+                stats.n_writes_dedup++;
+                return;
+            }
+        }
+    }
+
+    // crash-safety ordering: the data is fsynced before the atomic rename makes it visible
+    std::error_code ec;
+    FILE * f = fopen(path_tmp.string().c_str(), "wb");
+
+    if (f == nullptr) {
+        SRV_ERR("failed to open '%s': %s\n", path_tmp.string().c_str(), std::strerror(errno));
+        return;
+    }
+
+#ifndef _WIN32
+    fs::permissions(path_tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
+#endif
 
     bool ok = fwrite(&job.header, sizeof(job.header), 1, f) == 1;
     ok = ok && fwrite(job.tokens_data.data(), 1, job.tokens_data.size(), f) == job.tokens_data.size();
@@ -821,6 +908,11 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     entry.size   = job.size_file;
     entry.t_used = fs::last_write_time(path, ec);
     entry.tokens = std::move(job_tokens);
+    entry.fp_valid       = true;
+    entry.fp_tokens      = job.header.crc_tokens;
+    entry.fp_main        = job.header.crc_main;
+    entry.fp_drft        = job.header.crc_drft;
+    entry.fp_checkpoints = job.header.crc_checkpoints;
 
     entries.push_back(std::move(entry));
 
@@ -836,6 +928,8 @@ void server_prompt_cache_disk::writer_loop() {
     std::list<write_job> jobs;
 
     for (;;) {
+        size_t batch_size = 0;
+
         {
             std::unique_lock<std::mutex> lk(mutex);
             cv.wait_for(lk, std::chrono::seconds(1), [this] { return stopping.load(); });
@@ -856,6 +950,10 @@ void server_prompt_cache_disk::writer_loop() {
 
             jobs.swap(jobs_pending);
             jobs_pending_size = 0; // the swapped-out jobs are no longer pending
+            for (const auto & j : jobs) {
+                batch_size += j.size_file; // their tmp files occupy the disk while writing
+            }
+            writing_size += batch_size;
             n_writing++;
         }
 
@@ -872,6 +970,7 @@ void server_prompt_cache_disk::writer_loop() {
         {
             std::lock_guard<std::mutex> lk(mutex);
             n_writing--;
+            writing_size -= batch_size;
             cv.notify_all();
         }
 

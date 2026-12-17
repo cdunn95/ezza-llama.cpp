@@ -540,6 +540,7 @@ struct server_prompt_cache_disk_stats {
 
     uint64_t n_writes_dropped = 0; // write queue overflow, the prompt was not saved
     uint64_t n_crc_errors     = 0; // file sections rejected by the CRC
+    uint64_t n_writes_dedup   = 0; // writes skipped, an identical state is already committed
 
     // current state of the directory, the files of other models included
     uint64_t n_files = 0;
