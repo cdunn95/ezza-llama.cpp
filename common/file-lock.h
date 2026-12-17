@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <string>
 
 // Cross-process exclusive lock (flock on POSIX, LockFileEx on Windows).
@@ -28,6 +29,10 @@ private:
     };
 
     status try_lock();
+
+    // the writer threads of one cache share a single instance: the fd/locked state
+    // is only safe with the mutex held, flock does not synchronize the object itself
+    std::mutex mtx;
 
     std::string lock_path;
 
