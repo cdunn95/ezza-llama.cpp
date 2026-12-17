@@ -177,6 +177,51 @@ server_models_sched::victim_t server_models_sched::pick_victim_devices(std::uniq
     return victim_t { keys[idx].first, keys[idx].second, it->second.replicas[keys[idx].second].owner_hash };
 }
 
+// model-restricted variant: only replicas of model_id are candidates, same filters and
+// ownership-aware LRU order as pick_victim
+server_models_sched::victim_t server_models_sched::pick_victim_model(std::unique_lock<std::mutex> & lk, const std::string & model_id) {
+    check_lock(lk);
+    auto mit = models.mapping.find(model_id);
+    if (mit == models.mapping.end()) {
+        return {};
+    }
+    // replicas at or below the warm floor are never evicted
+    const int dupe_min = mit->second.effective_dupe_min(models.base_params.model_dupe_min);
+    size_t n_running = 0;
+    for (const auto & rep : mit->second.replicas) {
+        if (rep.is_running()) {
+            n_running++;
+        }
+    }
+    if ((int) n_running <= dupe_min) {
+        return {};
+    }
+    std::vector<victim_candidate_t> candidates;
+    std::vector<int> ids; // parallel to candidates
+    std::vector<server_queue_entry_ref> q;
+    q.reserve(queue.size());
+    for (const auto & e : queue) {
+        q.push_back({ e.model_id, e.replica_id });
+    }
+    for (const auto & rep : mit->second.replicas) {
+        candidates.push_back(victim_candidate_t {
+            /* key           */ server_replica_key(model_id, rep.id),
+            /* last_used     */ rep.last_used,
+            /* ready_or_sleep*/ rep.is_ready_or_sleep(),
+            /* req_count     */ rep.req_count,
+            /* stopping      */ models.stopping_models.count(server_replica_key(model_id, rep.id)) > 0,
+            /* queued        */ server_queue_protected(q, model_id, rep.id),
+            /* owned         */ !rep.owner_hash.empty(),
+        });
+        ids.push_back(rep.id);
+    }
+    const int idx = server_pick_victim_order(candidates);
+    if (idx < 0) {
+        return {};
+    }
+    return victim_t { model_id, ids[idx], mit->second.replicas[ids[idx]].owner_hash };
+}
+
 void server_models_sched::join(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
     if (entry_t * e = find(model_id, replica_id)) {

@@ -142,6 +142,10 @@ struct server_models_sched {
     // pick_victim restricted to replicas holding one of devices, for device-specific exhaustion
     victim_t pick_victim_devices(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & devices);
 
+    // pick_victim restricted to one model, for the last-resort eviction of place_replica:
+    // an unrelated model's replica cannot resolve this requester's admission
+    victim_t pick_victim_model(std::unique_lock<std::mutex> & lk, const std::string & model_id);
+
     // requests wanting the same (model, replica) share one entry, so they all need only one
     // slot and all get unblocked by the single load that entry performs. replica_id -1 is the
     // legacy any-replica entry, merged by model as before

@@ -2856,8 +2856,10 @@ int server_models::place_replica(const std::string & name, const std::string & k
         return swap_id;
     }
 
-    // nothing free and nothing to hand over: evict the LRU idle replica (persist hook inside), it gets re-spawned over
-    auto victim = sched->pick_victim(lk);
+    // nothing free and nothing to hand over: evict the LRU idle replica of this model
+    // (persist hook inside), it gets re-spawned over. an unrelated model's replica is never
+    // a victim here: its eviction cannot resolve this requester's admission, the caller queues
+    auto victim = sched->pick_victim_model(lk, name);
     if (victim.empty()) {
         return -1; // everything busy, the caller queues
     }
