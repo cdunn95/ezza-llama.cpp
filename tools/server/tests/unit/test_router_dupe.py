@@ -336,6 +336,47 @@ def test_last_resort_eviction_spares_unrelated_model(monkeypatch, tmp_path):
     assert _metric_sum(metrics, "router_replica_spawned_total") == 3
 
 
+# D2: a pool request (no session header, rid=-1) that reserves replica X must return X:
+# the tail re-pick must not hand back another replica while X holds the reservation,
+# or X's req_count is orphaned and excludes X from placement forever
+
+def test_pool_request_reservation_lands_on_returned_replica(monkeypatch, tmp_path):
+    server = _router(monkeypatch, tmp_path, models_max=4)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini", f"[{MODEL_A}]\nmodel-dupe-max = 2\n")
+    server.start()
+
+    # s1 (rep0) and b (rep1) load serially, each request holds ~2 s (FAKE_TIMING)
+    s1 = _Bg(lambda: _chat(server, conv="s")).start()
+    time.sleep(0.5)
+    b = _Bg(lambda: _chat(server, model=MODEL_A, conv="b")).start()
+    time.sleep(1.6)  # rep0 ready and busy by now, rep1 still loading
+
+    # three waiters queue while rep0 is busy: s2 rejoins s on rep0 (affinity hit,
+    # explicit rid), w1/w2 are headerless (legacy, rid=-1)
+    s2 = _Bg(lambda: _chat(server, conv="s")).start()
+    time.sleep(0.2)
+    w1 = _Bg(lambda: _tokenize(server)).start()
+    time.sleep(0.2)
+    w2 = _Bg(lambda: _tokenize(server)).start()
+
+    # the waiters chain on rep0; b completes inside the second holder's window, so
+    # the third waiter reserves rep1 while rep0 is held: the tail re-pick must return
+    # the reserved replica, not the busy-fallback one
+    for t in (s2, w1, w2, b):
+        t.join()
+    s2.assert_ok("session rejoin")
+    w1.assert_ok("pool request 1")
+    w2.assert_ok("pool request 2")
+    b.assert_ok("session b")
+    time.sleep(1.0)  # let the cleanup threads settle
+
+    def gauge_total() -> float:
+        return sum(float(ln.rsplit(" ", 1)[1])
+                for ln in _metric_series(_metrics(server), "router_replica_req_count"))
+
+    assert gauge_total() == 0.0, "a req_count reservation was orphaned on a replica"
+
+
 # S15: the same session firing concurrently queues locally on its owner, no rebalance
 
 def test_same_session_concurrent_requests_keep_ownership(monkeypatch, tmp_path):
