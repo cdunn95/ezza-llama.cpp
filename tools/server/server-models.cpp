@@ -532,6 +532,9 @@ server_models::server_models(
     unfinished_downloads.load();
     load_models();
     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+    admission_seam_key = common_get_env("LLAMA_SERVER_DEBUG_ADMISSION_SEAM");
+    admission_seam_cancel = !common_get_env("LLAMA_SERVER_DEBUG_ADMISSION_CANCEL").empty();
+    admission_proxy_fail = !common_get_env("LLAMA_SERVER_DEBUG_ADMISSION_PROXY_FAIL").empty();
 
     conv_models.ttl_ms = base_params.model_dupe_affinity_ttl > 0
             ? (int64_t) base_params.model_dupe_affinity_ttl * 1000 : -1;
@@ -2272,6 +2275,18 @@ void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & 
 
 // the replica a request targets: the explicit one, or for rid < 0 the first ready
 // idle replica, falling back to the first ready one. caller must hold mutex
+// map the true cause of a session ticket death to an accurate HTTP status and message
+static std::pair<std::string, error_type> ticket_death_status(server_models::conv_model_tracker::ticket_death cause) {
+    switch (cause) {
+        case server_models::conv_model_tracker::ticket_death::reclaimed:
+            return { "replica reclaimed during admission, retry later", ERROR_TYPE_UNAVAILABLE };
+        case server_models::conv_model_tracker::ticket_death::superseded:
+            return { "superseded by a newer request", ERROR_TYPE_INVALID_REQUEST };
+        default:
+            return { "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST };
+    }
+}
+
 static const replica_t * pick_target_replica(const server_models::instance_t & inst, int rid) {
     if (rid >= 0 && rid < (int) inst.replicas.size()) {
         return &inst.replicas[rid];
@@ -2291,7 +2306,7 @@ static const replica_t * pick_target_replica(const server_models::instance_t & i
     return busy;
 }
 
-bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop, int * out_replica, bool * out_reserved) {
+bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop, int * out_replica, bool * out_reserved, int in_reserved_id) {
     auto view = get_view(name);
     if (!view.has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
@@ -2305,10 +2320,23 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
         auto it = mapping.find(name);
         if (it != mapping.end()) {
             const auto * rep = pick_target_replica(it->second, rid);
-            if (rep && rep->is_ready_or_sleep() && rep->req_count == 0
+            if (rep && rep->is_ready_or_sleep() && (rep->req_count == 0 || rep->id == in_reserved_id)
                     && !stopping_models.count(server_replica_key(name, rep->id))) {
+                if (rep->req_count == 0) {
+                    // hold the slot so a freshly picked replica is not reclaimable before the
+                    // caller's proxy takes over; proxy_request consumes this reservation
+                    for (auto & r : it->second.replicas) {
+                        if (r.id == rep->id) {
+                            r.req_count++;
+                            break;
+                        }
+                    }
+                }
                 if (out_replica) {
                     *out_replica = rep->id;
+                }
+                if (out_reserved) {
+                    *out_reserved = true;
                 }
                 return false;
             }
@@ -2317,7 +2345,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
 
     bool queued   = false;
     bool did_load = false;
-    int  reserved_id = -1; // replica this request holds a req_count reservation on
+    int  reserved_id = in_reserved_id; // replica this request holds a req_count reservation on
     {
         std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
@@ -2543,6 +2571,10 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
         }
     }
 
+    if (out_reserved) {
+        *out_reserved = reserved_id >= 0;
+    }
+
     return true;
 }
 
@@ -2592,6 +2624,9 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
     {
         std::lock_guard<std::mutex> lk(mutex);
         port = mapping[name].replicas[rid].port;
+    }
+    if (admission_proxy_fail) {
+        port = 1; // test seam: force a connection failure at the proxy handoff
     }
     SRV_TRC("proxying request to model %s replica %d on port %d\n", name.c_str(), rid, port);
     std::string proxy_path = req.path;
@@ -2880,6 +2915,17 @@ int server_models::place_replica(const std::string & name, const std::string & k
     }
     int rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
     if (rid >= 0) {
+        if (rid < (int) inst.replicas.size()) {
+            auto & rep = inst.replicas[rid];
+            // rule 1 returned a ready unowned replica: a concurrent place_replica would
+            // otherwise claim it, hold it with a reservation until the caller binds
+            if (rep.owner_hash.empty() && rep.req_count == 0 && rep.is_ready_or_sleep()) {
+                rep.req_count++;
+                if (out_reserved) {
+                    *out_reserved = true;
+                }
+            }
+        }
         return rid;
     }
 
@@ -3290,11 +3336,14 @@ void server_models_routes::init_routes() {
                     int rid = entry->replica_id;
                     bool reserved = false;
                     bool waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
-                    if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
-                        models.release_reserved(name, rid);
-                        res_err(error_res, format_error_response(
-                                "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
-                        return error_res;
+                    if (ticket != 0) {
+                        auto cause = server_models::conv_model_tracker::ticket_death::stopped;
+                        if (!models.conv_models.alive(key, ticket, &cause)) {
+                            models.release_reserved(name, rid);
+                            auto status = ticket_death_status(cause);
+                            res_err(error_res, format_error_response(status.first, status.second));
+                            return error_res;
+                        }
                     }
                     // the session rejoins a slept replica: surface its persisted record,
                     // the child's cache tiers decide what is actually reused on the next prompt
@@ -3309,23 +3358,22 @@ void server_models_routes::init_routes() {
             }
 
             // new or orphaned session: place, bind, then load if needed
-            bool swap_reserved = false;
-            int rid = models.place_replica(name, key, &swap_reserved);
+            bool placed_reserved = false;
+            int rid = models.place_replica(name, key, &placed_reserved);
             uint64_t ticket = models.conv_models.remember(key, name, rid);
             if (rid >= 0) {
                 models.bind_owner(name, rid, key);
-                if (swap_reserved) {
-                    // the binding landed: the swap reservation did its job
-                    models.release_reserved(name, rid);
-                }
+                // the reservation is held across the bind, not released here: the proxy
+                // handoff consumes it, so the freshly bound replica is never reclaimable
             }
             auto should_stop = ticket == 0 ? req.should_stop : nullptr;
-            bool reserved = false;
+            bool reserved = placed_reserved;
             bool waited = false;
             try {
-                waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
+                waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved, placed_reserved ? rid : -1);
             } catch (...) {
-                // abandoned before it was served: no child-side session to preserve
+                // abandoned before it was served: ensure_model_ready already released the
+                // reservation it held, no child-side session to preserve
                 models.unbind_owner(name, rid, key);
                 models.conv_models.forget(key);
                 throw;
@@ -3335,11 +3383,28 @@ void server_models_routes::init_routes() {
                 ticket = models.conv_models.remember(key, name, rid);
                 models.bind_owner(name, rid, key);
             }
-            if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
-                models.release_reserved(name, rid);
-                res_err(error_res, format_error_response(
-                        "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
-                return error_res;
+            if (!models.admission_seam_key.empty()) {
+                // test seam: a competing arrival steals the freshly bound replica in the
+                // re-bind->handoff window; only a held reservation keeps it off the swap list
+                bool comp_reserved = false;
+                int comp_rid = models.place_replica(name, models.admission_seam_key, &comp_reserved);
+                if (comp_rid >= 0 && comp_reserved) {
+                    models.release_reserved(name, comp_rid);
+                }
+            }
+            if (models.admission_seam_cancel) {
+                // test seam: an explicit client cancel (DELETE /v1/stream) lands in the
+                // bind->handoff window while the reservation is held
+                models.conv_models.forget(key);
+            }
+            if (ticket != 0) {
+                auto cause = server_models::conv_model_tracker::ticket_death::stopped;
+                if (!models.conv_models.alive(key, ticket, &cause)) {
+                    models.release_reserved(name, rid);
+                    auto status = ticket_death_status(cause);
+                    res_err(error_res, format_error_response(status.first, status.second));
+                    return error_res;
+                }
             }
             models.log_placement(key, name, rid, "affinity-miss");
             models.metric_affinity_misses.fetch_add(1);
@@ -3352,11 +3417,14 @@ void server_models_routes::init_routes() {
         int rid = -1;
         bool reserved = false;
         bool waited = autoload && models.ensure_model_ready(name, should_stop, &rid, &reserved);
-        if (ticket != 0 && !models.conv_models.alive(key, ticket)) {
-            models.release_reserved(name, rid);
-            res_err(error_res, format_error_response(
-                    "request cancelled by a stop while the model was loading", ERROR_TYPE_INVALID_REQUEST));
-            return error_res;
+        if (ticket != 0) {
+            auto cause = server_models::conv_model_tracker::ticket_death::stopped;
+            if (!models.conv_models.alive(key, ticket, &cause)) {
+                models.release_reserved(name, rid);
+                auto status = ticket_death_status(cause);
+                res_err(error_res, format_error_response(status.first, status.second));
+                return error_res;
+            }
         }
         return models.proxy_request(req, method, name, rid, true, waited && ticket != 0, reserved); // update last usage for POST request only
     };

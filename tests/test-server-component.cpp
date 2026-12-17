@@ -1620,6 +1620,41 @@ static void test_router_tracker(testing & t) {
     t.assert_true("other model kept", tracker.lookup("c").has_value());
 }
 
+static void test_router_tracker_death_cause(testing & t) {
+    using cause_t = server_models::conv_model_tracker::ticket_death;
+    server_models::conv_model_tracker tracker;
+
+    // explicit client stop
+    uint64_t tk = tracker.remember("s1", "m", 0);
+    tracker.forget("s1");
+    cause_t c = cause_t::stopped;
+    t.assert_true("stop dead", !tracker.alive("s1", tk, &c));
+    t.assert_true("stop cause", c == cause_t::stopped);
+
+    // superseded by a newer same-key request
+    uint64_t old_tk = tracker.remember("s2", "m", 0);
+    uint64_t new_tk = tracker.remember("s2", "m", 1);
+    c = cause_t::stopped;
+    t.assert_true("superseded dead", !tracker.alive("s2", old_tk, &c));
+    t.assert_true("superseded cause", c == cause_t::superseded);
+    t.assert_true("new ticket alive", tracker.alive("s2", new_tk, &c));
+
+    // internal reclaim (evict/swap/crash)
+    uint64_t tk3 = tracker.remember("s3", "m", 0);
+    tracker.forget_replica("m", 0);
+    c = cause_t::stopped;
+    t.assert_true("reclaim dead", !tracker.alive("s3", tk3, &c));
+    t.assert_true("reclaim cause", c == cause_t::reclaimed);
+
+    // ttl expiry is a server-side reclaim
+    tracker.ttl_ms = 10;
+    uint64_t tk4 = tracker.remember("s4", "m", 0);
+    tracker.lookup_at("s4", ggml_time_ms() + 5000);
+    c = cause_t::stopped;
+    t.assert_true("expiry dead", !tracker.alive("s4", tk4, &c));
+    t.assert_true("expiry cause", c == cause_t::reclaimed);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1660,6 +1695,7 @@ int main(int argc, char ** argv) {
     t.test("router_memory_deficit", test_router_memory_deficit);
     t.test("router_session_key",    test_router_session_key);
     t.test("router_tracker",        test_router_tracker);
+    t.test("router_tracker_death_cause", test_router_tracker_death_cause);
 
     return t.summary();
 }

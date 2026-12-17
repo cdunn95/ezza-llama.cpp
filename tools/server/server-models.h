@@ -272,6 +272,9 @@ public:
     // stream routes go straight to the owning child. keyed on the hashed session key, never the
     // raw header value. owns its lock, one mutex per struct
     struct conv_model_tracker {
+        // why a ticket stopped being the live one, so the caller reports the true cause
+        enum class ticket_death { stopped, superseded, reclaimed };
+
         struct entry_t {
             std::string model;
             int         replica_id; // -1 = "any replica" (legacy path, session header absent)
@@ -290,16 +293,33 @@ public:
                 return 0;
             }
             std::lock_guard<std::mutex> lock(mu);
+            const bool replaced = map.count(key) > 0;
             uint64_t ticket = next_ticket++;
             map[key] = { model, replica_id, ticket, ggml_time_ms() };
+            if (replaced) {
+                death_causes[key] = ticket_death::superseded;
+            } else {
+                death_causes.erase(key);
+            }
             return ticket;
         }
 
-        // false means a stop erased the entry or a newer request replaced it
         bool alive(const std::string & key, uint64_t ticket) {
+            return alive(key, ticket, nullptr);
+        }
+
+        // false means the ticket is no longer live; cause reports why it died
+        bool alive(const std::string & key, uint64_t ticket, ticket_death * cause) {
             std::lock_guard<std::mutex> lock(mu);
             auto it = map.find(key);
-            return it != map.end() && it->second.ticket == ticket;
+            if (it != map.end() && it->second.ticket == ticket) {
+                return true;
+            }
+            if (cause != nullptr) {
+                auto cit = death_causes.find(key);
+                *cause = cit != death_causes.end() ? cit->second : ticket_death::stopped;
+            }
+            return false;
         }
 
         std::optional<entry_t> lookup(const std::string & key) {
@@ -317,6 +337,7 @@ public:
                 return std::nullopt;
             }
             if (ttl_ms >= 0 && now_ms - it->second.ts_ms > ttl_ms) {
+                death_causes[it->first] = ticket_death::reclaimed;
                 map.erase(it);
                 return std::nullopt;
             }
@@ -338,6 +359,7 @@ public:
                 return std::nullopt;
             }
             entry_t e = it->second;
+            death_causes[it->first] = ticket_death::reclaimed;
             map.erase(it);
             return e;
         }
@@ -348,6 +370,7 @@ public:
             }
             std::lock_guard<std::mutex> lock(mu);
             map.erase(key);
+            death_causes[key] = ticket_death::stopped;
         }
 
         // crash/evict path: invalidate the tickets of one replica, keep the other replicas
@@ -355,6 +378,7 @@ public:
             std::lock_guard<std::mutex> lock(mu);
             for (auto it = map.begin(); it != map.end();) {
                 if (it->second.model == model && it->second.replica_id == replica_id) {
+                    death_causes[it->first] = ticket_death::reclaimed;
                     it = map.erase(it);
                 } else {
                     ++it;
@@ -363,9 +387,10 @@ public:
         }
 
       private:
-        std::mutex                               mu;
-        uint64_t                                 next_ticket = 1;
-        std::unordered_map<std::string, entry_t> map;
+        std::mutex                                     mu;
+        uint64_t                                       next_ticket = 1;
+        std::unordered_map<std::string, entry_t>       map;
+        std::unordered_map<std::string, ticket_death>  death_causes;
     };
 
 private:
@@ -433,6 +458,15 @@ private:
 public:
     // conv_id -> model tracker for the resumable stream routes, owns its lock
     conv_model_tracker conv_models;
+
+    // test seam: when non-empty, a competing placement runs in the bind->handoff window to
+    // deterministically exercise the reservation race (LLAMA_SERVER_DEBUG_ADMISSION_SEAM)
+    std::string admission_seam_key;
+
+    // test seams: cancel lands a ticket kill in the bind->handoff window; proxy_fail forces a
+    // connection failure at the proxy handoff (LLAMA_SERVER_DEBUG_ADMISSION_CANCEL / _PROXY_FAIL)
+    bool admission_seam_cancel = false;
+    bool admission_proxy_fail = false;
 
     server_models(const common_params & params, int argc, char ** argv);
     ~server_models();
@@ -542,8 +576,9 @@ public:
     // the request should use. -1 picks any replica (legacy path)
     // throws if the load fails, on --model-dupe-queue-timeout, or if should_stop fires while waiting
     // out_reserved, when set, reports that the chosen replica's req_count was already
-    // incremented to hold the slot until the caller's proxy takes over
-    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr, int * out_replica = nullptr, bool * out_reserved = nullptr);
+    // incremented to hold the slot until the caller's proxy takes over. in_reserved_id is a
+    // replica the caller already holds a reservation on; it is adopted, not double-counted
+    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr, int * out_replica = nullptr, bool * out_reserved = nullptr, int in_reserved_id = -1);
 
     // proxy an HTTP request to one replica of the model, replica_id -1 resolves to any ready one
     server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, int replica_id, bool update_last_used, bool detached = false, bool reserved = false);
