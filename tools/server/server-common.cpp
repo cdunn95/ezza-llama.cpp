@@ -2494,6 +2494,84 @@ int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates)
     return best;
 }
 
+bool server_queue_protected(const std::vector<server_queue_entry_ref> & queue, const std::string & model_id, int replica_id) {
+    for (const auto & e : queue) {
+        if (e.model_id != model_id) {
+            continue;
+        }
+        if (e.replica_id == replica_id || e.replica_id == -1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string server_pool_device_select(
+        const std::vector<std::string> & pool,
+        const std::vector<std::string> & occupied,
+        const std::string & preferred,
+        const std::function<bool (const std::string &)> & accommodates,
+        const std::function<bool (const std::string &)> & measurable) {
+    const auto is_free = [&occupied](const std::string & dev) {
+        return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
+    };
+    const auto in_pool = [&pool](const std::string & dev) {
+        return std::find(pool.begin(), pool.end(), dev) != pool.end();
+    };
+    if (!preferred.empty() && is_free(preferred) && in_pool(preferred)) {
+        return preferred;
+    }
+    for (const auto & dev : pool) {
+        if (is_free(dev) && accommodates(dev)) {
+            return dev;
+        }
+    }
+    // the fallback ignores memory, but a device whose memory cannot be probed would fail
+    // admission later: keep it out of the selection
+    for (const auto & dev : pool) {
+        if (is_free(dev) && measurable(dev)) {
+            return dev;
+        }
+    }
+    return "";
+}
+
+std::map<std::string, size_t> server_memory_deficit(
+        const std::vector<std::pair<std::string, size_t>> & rows,
+        const std::string & target_device,
+        const std::function<int64_t (const std::string &)> & available,
+        const std::function<int64_t (const std::string &)> & probe,
+        int64_t margin) {
+    std::map<std::string, size_t> res;
+    if (!target_device.empty()) {
+        // a designated replica loads entirely on it: check the summed footprint projected on it,
+        // a device that never reported is probed, an unprobeable one stays unchecked
+        int64_t estimate = 0;
+        for (const auto & [name, self] : rows) {
+            estimate += (int64_t) self;
+        }
+        int64_t avail = available(target_device);
+        if (avail == INT64_MAX) {
+            avail = probe(target_device);
+        }
+        if (avail != INT64_MAX && estimate > avail - margin) {
+            res[target_device] = (size_t) (estimate - std::max<int64_t>(0, avail - margin));
+        }
+        return res;
+    }
+    // no designated device: evaluate every row that has an availability entry
+    for (const auto & [name, self] : rows) {
+        const int64_t avail = available(name);
+        if (avail == INT64_MAX) {
+            continue;
+        }
+        if ((int64_t) self > avail - margin) {
+            res[name] = (size_t) ((int64_t) self - std::max<int64_t>(0, avail - margin));
+        }
+    }
+    return res;
+}
+
 static std::mutex g_sleep_command_mtx;
 static std::function<void()> g_sleep_command_handler;
 

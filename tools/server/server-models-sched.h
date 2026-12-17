@@ -3,6 +3,7 @@
 #include "server-common.h"
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,37 @@ struct victim_candidate_t {
 // spec eviction order: skip busy/not-ready/stopping/queued; class A (unowned) before
 // class B (owned); LRU by last_used within each class. returns index, -1 when none
 int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates);
+
+// one queue entry, as seen by the victim-protection check
+struct server_queue_entry_ref {
+    std::string model_id;
+    int         replica_id; // -1 = any replica
+};
+
+// true when a queue entry needs this replica: an exact (model, replica) entry, or a legacy
+// any-replica (-1) entry of the model. an entry for another replica does not protect this one
+bool server_queue_protected(const std::vector<server_queue_entry_ref> & queue, const std::string & model_id, int replica_id);
+
+// destination of an additional replica: the preferred device when free and in the pool, else
+// the first pool device that is free and accommodates the model, else the first free measurable
+// one. "" when no pool device is eligible
+std::string server_pool_device_select(
+        const std::vector<std::string> & pool,
+        const std::vector<std::string> & occupied,
+        const std::string & preferred,
+        const std::function<bool (const std::string &)> & accommodates,
+        const std::function<bool (const std::string &)> & measurable);
+
+// memory deficit of a load, bytes per device, empty when the footprint fits. rows are the
+// measured device rows of the model (name -> footprint); a designated target_device is checked
+// against the summed footprint projected on it, "" checks every row. available() yields
+// INT64_MAX for a device that never reported
+std::map<std::string, size_t> server_memory_deficit(
+        const std::vector<std::pair<std::string, size_t>> & rows,
+        const std::string & target_device,
+        const std::function<int64_t (const std::string &)> & available,
+        const std::function<int64_t (const std::string &)> & probe,
+        int64_t margin);
 
 // memory of a model instance per device, in bytes; from a measure child or from the running instance
 struct server_model_memory {
@@ -107,8 +139,8 @@ struct server_models_sched {
     };
     victim_t pick_victim(std::unique_lock<std::mutex> & lk);
 
-    // pick_victim restricted to replicas holding one of pool_devices, for pool exhaustion
-    victim_t pick_victim_pool(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & pool_devices);
+    // pick_victim restricted to replicas holding one of devices, for device-specific exhaustion
+    victim_t pick_victim_devices(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & devices);
 
     // requests wanting the same (model, replica) share one entry, so they all need only one
     // slot and all get unblocked by the single load that entry performs. replica_id -1 is the
@@ -230,5 +262,8 @@ struct server_models_sched {
     // a replica with a designated device is checked against that device only
     std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;
     // false when no running replica holds memory on a deficit device, so no eviction can free it
-    bool eviction_can_resolve(const std::string & name, int replica_id) const;
+    bool eviction_can_resolve(const std::map<std::string, size_t> & missing) const;
+    // true when a pool replica has a free pool device that accommodates it: the admission
+    // decision for such a replica follows the destination, not the unplaced state
+    bool pool_destination_available(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id);
 };

@@ -246,6 +246,13 @@ private:
     // still counted as running until the monitor records their exit
     std::set<std::string> stopping_models;
 
+    // provisional device reservations of pool replicas admitted but not spawned yet,
+    // device -> replica key. a reserved device is occupied for every placement decision
+    // until the spawn lands or the admission is abandoned
+    std::map<std::string, std::string> device_reservations;
+
+    void release_device_reservation(const std::string & device, const std::string & key);
+
     // downloads that never finished, with the sidecar kinds they pull
     server_unfinished_downloads unfinished_downloads;
 

@@ -93,6 +93,11 @@ server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<
     check_lock(lk);
     std::vector<victim_candidate_t> candidates;
     std::vector<std::pair<std::string, int>> keys; // parallel to candidates
+    std::vector<server_queue_entry_ref> q;
+    q.reserve(queue.size());
+    for (const auto & e : queue) {
+        q.push_back({ e.model_id, e.replica_id });
+    }
     for (const auto & m : models.mapping) {
         // replicas at or below the warm floor are never evicted
         const int dupe_min = m.second.effective_dupe_min(models.base_params.model_dupe_min);
@@ -112,7 +117,7 @@ server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<
                 /* ready_or_sleep*/ rep.is_ready_or_sleep(),
                 /* req_count     */ rep.req_count,
                 /* stopping      */ models.stopping_models.count(server_replica_key(m.first, rep.id)) > 0,
-                /* queued        */ find(m.first, rep.id) != nullptr || find_any(m.first),
+                /* queued        */ server_queue_protected(q, m.first, rep.id),
                 /* owned         */ !rep.owner_hash.empty(),
             });
             keys.emplace_back(m.first, rep.id);
@@ -126,11 +131,16 @@ server_models_sched::victim_t server_models_sched::pick_victim(std::unique_lock<
     return victim_t { keys[idx].first, keys[idx].second, it->second.replicas[keys[idx].second].owner_hash };
 }
 
-// pool-exhaustion variant: victims must hold a pool device and stay above their warm floor
-server_models_sched::victim_t server_models_sched::pick_victim_pool(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & pool_devices) {
+// device-restricted variant: victims must hold one of `devices` and stay above their warm floor
+server_models_sched::victim_t server_models_sched::pick_victim_devices(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & devices) {
     check_lock(lk);
     std::vector<victim_candidate_t> candidates;
     std::vector<std::pair<std::string, int>> keys; // parallel to candidates
+    std::vector<server_queue_entry_ref> q;
+    q.reserve(queue.size());
+    for (const auto & e : queue) {
+        q.push_back({ e.model_id, e.replica_id });
+    }
     for (const auto & m : models.mapping) {
         const int dupe_min = m.second.effective_dupe_min(models.base_params.model_dupe_min);
         size_t n_running = 0;
@@ -144,7 +154,7 @@ server_models_sched::victim_t server_models_sched::pick_victim_pool(std::unique_
         }
         for (const auto & rep : m.second.replicas) {
             if (!rep.is_running() || rep.device.empty()
-                    || std::find(pool_devices.begin(), pool_devices.end(), rep.device) == pool_devices.end()) {
+                    || std::find(devices.begin(), devices.end(), rep.device) == devices.end()) {
                 continue;
             }
             candidates.push_back(victim_candidate_t {
@@ -153,7 +163,7 @@ server_models_sched::victim_t server_models_sched::pick_victim_pool(std::unique_
                 /* ready_or_sleep*/ rep.is_ready_or_sleep(),
                 /* req_count     */ rep.req_count,
                 /* stopping      */ models.stopping_models.count(server_replica_key(m.first, rep.id)) > 0,
-                /* queued        */ find(m.first, rep.id) != nullptr || find_any(m.first),
+                /* queued        */ server_queue_protected(q, m.first, rep.id),
                 /* owned         */ !rep.owner_hash.empty(),
             });
             keys.emplace_back(m.first, rep.id);
@@ -204,9 +214,12 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
     if (!has_capacity(lk)) {
         return false;
     }
-    // over the memory margin with every running replica busy: wait for one to go idle
-    if (memory_enabled() && limits_exceeded(lk, model_id, replica_id, /* verbose */ false) && pick_victim(lk).empty()) {
-        return false;
+    if (memory_enabled() && limits_exceeded(lk, model_id, replica_id, /* verbose */ false)) {
+        // a pool replica may be admitted on a free eligible destination: its admissibility
+        // follows the destination device, not the unplaced state
+        if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
+            return false;
+        }
     }
     queue.front().loading = true;
     return true;
@@ -465,13 +478,25 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
             if (probe_blocked(name, replica_id)) {
                 return;
             }
+            const auto missing = deficit(name, replica_id);
             // evicting replicas that hold nothing on the deficit devices cannot free the memory
-            if (has_capacity(lk) && !eviction_can_resolve(name, replica_id)) {
+            if (has_capacity(lk) && !missing.empty() && !eviction_can_resolve(missing)) {
                 SRV_INF("replica %s is short on its designated device and no running replica holds memory there, not evicting\n",
                         server_replica_key(name, replica_id).c_str());
                 return;
             }
-            victim = pick_victim(lk);
+            if (missing.empty()) {
+                // global instance-count exhaustion: the established global LRU victim
+                victim = pick_victim(lk);
+            } else {
+                // device-specific memory exhaustion: only a replica holding memory on a deficit
+                // device can resolve it, unrelated models are not evicted for it
+                std::vector<std::string> deficit_devices;
+                for (const auto & [dev, bytes] : missing) {
+                    deficit_devices.push_back(dev);
+                }
+                victim = pick_victim_devices(lk, deficit_devices);
+            }
         }
         if (victim.empty()) {
             return; // every running replica is busy, load() reports the limit
@@ -845,67 +870,48 @@ bool server_models_sched::probe_blocked(const std::string & name, int replica_id
 }
 
 std::map<std::string, size_t> server_models_sched::deficit(const std::string & name, int replica_id) const {
-    std::map<std::string, size_t> res;
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || !it->second.memory.min) {
-        return res;
+        return {};
+    }
+    std::vector<std::pair<std::string, size_t>> rows;
+    for (const auto & d : it->second.memory.min->devices) {
+        // host memory is assumed unlimited, same as --fit
+        if (!d.is_device() || d.total == 0) {
+            continue;
+        }
+        rows.emplace_back(d.name, d.self());
     }
     std::string device;
     if (replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
         device = it->second.replicas[replica_id].device;
     }
-    const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
     if (!device.empty()) {
         // a pinned replica loads entirely on its designated device; the measure report
         // renders the model's real config, so project the summed footprint onto it
         bool measured_here = false;
-        size_t estimate = 0;
-        for (const auto & d : it->second.memory.min->devices) {
-            if (!d.is_device() || d.total == 0) {
-                continue;
-            }
-            estimate += d.self();
-            if (d.name == device) {
+        for (const auto & [dev, self] : rows) {
+            if (dev == device) {
                 measured_here = true;
+                break;
             }
         }
         if (!measured_here && projected_warned.insert(name + "#" + device).second) {
             SRV_WRN("model name=%s: the footprint on device %s is projected from the replica 0 measurement, not measured there\n",
                     name.c_str(), device.c_str());
         }
-        // a device that never reported has no row: probe it, an unresolvable device stays unchecked
-        int64_t avail_total = available(device);
-        if (device_memory.find(device) == device_memory.end()) {
-            avail_total = probe_available(device);
-            if (avail_total < 0) {
-                avail_total = INT64_MAX;
-            }
-        }
-        const int64_t avail = avail_total - margin;
-        if ((int64_t) estimate > avail) {
-            res[device] = (size_t) ((int64_t) estimate - std::max<int64_t>(0, avail));
-        }
-        return res;
     }
-    // no designated device: evaluate every measured device row
-    for (const auto & d : it->second.memory.min->devices) {
-        // host memory is assumed unlimited, same as --fit
-        if (!d.is_device() || d.total == 0) {
-            continue;
-        }
-        if (device_memory.find(d.name) == device_memory.end()) {
-            continue;
-        }
-        const int64_t avail = available(d.name) - margin;
-        if ((int64_t) d.self() > avail) {
-            res[d.name] = (size_t) ((int64_t) d.self() - avail);
-        }
-    }
-    return res;
+    const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
+    return server_memory_deficit(rows, device,
+            [this](const std::string & dev) { return available(dev); },
+            [this](const std::string & dev) {
+                const int64_t p = probe_available(dev);
+                return p < 0 ? INT64_MAX : p;
+            },
+            margin);
 }
 
-bool server_models_sched::eviction_can_resolve(const std::string & name, int replica_id) const {
-    const auto missing = deficit(name, replica_id);
+bool server_models_sched::eviction_can_resolve(const std::map<std::string, size_t> & missing) const {
     if (missing.empty()) {
         return true; // a capacity rejection, eviction frees slots
     }
@@ -914,6 +920,35 @@ bool server_models_sched::eviction_can_resolve(const std::string & name, int rep
             if (missing.count(dev)) {
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+bool server_models_sched::pool_destination_available(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
+    check_lock(lk);
+    if (replica_id <= 0) {
+        return false;
+    }
+    auto it = models.mapping.find(name);
+    if (it == models.mapping.end() || it->second.meta.dupe_devices.empty()) {
+        return false;
+    }
+    std::vector<std::string> occupied;
+    for (const auto & [other_name, other] : models.mapping) {
+        for (const auto & r : other.replicas) {
+            if (r.is_running() && !r.device.empty()) {
+                occupied.push_back(r.device);
+            }
+        }
+    }
+    for (const auto & [dev, key] : models.device_reservations) {
+        occupied.push_back(dev);
+    }
+    for (const auto & dev : it->second.meta.dupe_devices) {
+        if (std::find(occupied.begin(), occupied.end(), dev) == occupied.end()
+                && device_accommodates(name, dev)) {
+            return true;
         }
     }
     return false;

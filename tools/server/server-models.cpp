@@ -404,28 +404,15 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
             rendered.unset_option("LLAMA_ARG_TENSOR_SPLIT");
         }
         rendered.unset_option("LLAMA_ARG_MAIN_GPU");
-        // an inherited draft device would pull the MTP draft back onto the original's device,
-        // the arg has no env so preset get/unset cannot reach it: match on the arg name.
-        // only a value naming the original's own device is dropped, a pool-eligible or
-        // foreign explicit value is intentional and stays
-        for (auto it = rendered.options.begin(); it != rendered.options.end();) {
-            const bool is_draft_dev = std::any_of(it->first.args.begin(), it->first.args.end(),
+        // the MTP draft follows the assigned target device: an inherited draft device would
+        // pull it onto another device (e.g. back to the original's). the arg has no env so
+        // preset set/unset cannot reach it: match on any of its accepted aliases. the option
+        // is only overridden when present, its default follows --device
+        for (auto & [opt, val] : rendered.options) {
+            const bool is_draft_dev = std::any_of(opt.args.begin(), opt.args.end(),
                     [](const char * a) { return std::string(a) == "--spec-draft-device"; });
-            if (!is_draft_dev || own_device.empty()) {
-                ++it;
-                continue;
-            }
-            bool own_only = !it->second.empty();
-            for (const auto & part : string_split<std::string>(it->second, ',')) {
-                if (part != own_device) {
-                    own_only = false;
-                    break;
-                }
-            }
-            if (own_only) {
-                it = rendered.options.erase(it);
-            } else {
-                ++it;
+            if (is_draft_dev) {
+                val = device;
             }
         }
     }
@@ -1510,6 +1497,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 }
             }
         }
+        for (const auto & [dev, key] : device_reservations) {
+            occupied.push_back(dev);
+        }
         for (const auto & r : inst.replicas) {
             if (r.is_running()) {
                 n_loaded++;
@@ -1552,9 +1542,87 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         if (!has_model(name)) {
             throw std::runtime_error("model name=" + name + " is not found");
         }
-        if (opts.role == SERVER_ROLE_INSTANCE) {
-            sched->make_room(name, replica_id);
+    }
+
+    // resolve the destination before memory admission: a pool replica is admitted against its
+    // destination device, not against the unplaced state. the reservation is held until the
+    // spawn lands or the admission is abandoned
+    struct reservation_guard {
+        server_models * models;
+        std::string device;
+        std::string key;
+        ~reservation_guard() {
+            if (!device.empty()) {
+                models->release_device_reservation(device, key);
+            }
         }
+    } guard { this, {}, {} };
+
+    if (opts.role == SERVER_ROLE_INSTANCE && !opts.custom_meta.has_value()) {
+        std::unique_lock<std::mutex> lk(mutex);
+        cv.wait(lk, [this]() { return !is_reloading; });
+        auto & inst = mapping[name];
+        auto & rep_pre = inst.replicas[replica_id];
+        if (rep_pre.status == SERVER_MODEL_STATUS_UNLOADED && replica_id > 0 && !inst.meta.dupe_devices.empty()) {
+            std::string placed;
+            for (int attempt = 0; ; attempt++) {
+                std::vector<std::string> occupied;
+                for (const auto & [other_name, other_inst] : mapping) {
+                    for (const auto & other : other_inst.replicas) {
+                        if (other.is_running() && !other.device.empty()) {
+                            occupied.push_back(other.device);
+                        }
+                    }
+                }
+                for (const auto & [dev, key] : device_reservations) {
+                    occupied.push_back(dev);
+                }
+                placed = server_pool_device_select(inst.meta.dupe_devices, occupied, rep_pre.device,
+                        [&](const std::string & dev) { return sched->device_accommodates(name, dev); },
+                        [&](const std::string & dev) { return sched->device_measurable(dev); });
+                if (!placed.empty()) {
+                    break;
+                }
+                // retry the selection once after an eviction attempt
+                if (attempt > 0) {
+                    break;
+                }
+                // the pool is exhausted: evict one replica holding a pool device above its warm
+                // floor, wait for it to exit, then retry the selection
+                const auto victim = sched->pick_victim_devices(lk, inst.meta.dupe_devices);
+                if (victim.empty()) {
+                    break;
+                }
+                SRV_INF("pool of model '%s' is exhausted, evicting replica %s to free a pool device\n",
+                        name.c_str(), server_replica_key(victim.name, victim.replica_id).c_str());
+                evict_replica(victim.name, victim.replica_id, victim.owner_hash);
+                // bounded like the ownership-swap path: on timeout fall through to the throw
+                const int64_t deadline = ggml_time_ms() + 30000;
+                while (ggml_time_ms() < deadline) {
+                    auto vit = mapping.find(victim.name);
+                    if (vit != mapping.end() && !vit->second.replicas[victim.replica_id].is_running()) {
+                        break;
+                    }
+                    cv.wait_for(lk, std::chrono::milliseconds(100));
+                }
+            }
+            if (placed.empty()) {
+                // the throw keeps the request queued for pool capacity instead of spawning
+                // off-pool, the queue waiter retries on every state change
+                throw std::runtime_error(string_format(
+                        "model '%s' replica %d: all %zu pool device(s) are occupied, eligible capacity temporarily unavailable",
+                        name.c_str(), replica_id, inst.meta.dupe_devices.size()));
+            }
+            rep_pre.device = placed;
+            device_reservations[placed] = server_replica_key(name, replica_id);
+            guard.device = placed;
+            guard.key    = server_replica_key(name, replica_id);
+        }
+        lk.unlock();
+    }
+
+    if (opts.role == SERVER_ROLE_INSTANCE && !opts.custom_meta.has_value()) {
+        sched->make_room(name, replica_id);
     }
 
     std::unique_lock<std::mutex> lk(mutex);
@@ -1614,81 +1682,6 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         return;
     }
 
-    // dynamic pool placement: an additional replica takes a free pool device, the previous
-    // device of this replica wins when still in the pool and free
-    if (opts.role == SERVER_ROLE_INSTANCE && replica_id > 0 && !meta.dupe_devices.empty()) {
-        std::string placed;
-        for (int attempt = 0; ; attempt++) {
-            std::vector<std::string> occupied;
-            for (const auto & [other_name, other_inst] : mapping) {
-                for (const auto & other : other_inst.replicas) {
-                    if (other.is_running() && !other.device.empty()) {
-                        occupied.push_back(other.device);
-                    }
-                }
-            }
-            const auto is_free = [&occupied](const std::string & dev) {
-                return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
-            };
-            std::string selected;
-            if (!rep.device.empty() && is_free(rep.device)
-                    && std::find(meta.dupe_devices.begin(), meta.dupe_devices.end(), rep.device) != meta.dupe_devices.end()) {
-                selected = rep.device;
-            } else {
-                for (const auto & dev : meta.dupe_devices) {
-                    if (is_free(dev) && sched->device_accommodates(name, dev)) {
-                        selected = dev;
-                        break;
-                    }
-                }
-                if (selected.empty()) {
-                    // the fallback ignores memory, but a device whose memory cannot be probed
-                    // would fail admission later: keep it out of the selection
-                    for (const auto & dev : meta.dupe_devices) {
-                        if (is_free(dev) && sched->device_measurable(dev)) {
-                            selected = dev;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!selected.empty()) {
-                placed = selected;
-                break;
-            }
-            // retry the selection once after an eviction attempt
-            if (attempt > 0) {
-                break;
-            }
-            // the pool is exhausted: evict one replica holding a pool device above its warm
-            // floor, wait for it to exit, then retry the selection
-            const auto victim = sched->pick_victim_pool(lk, meta.dupe_devices);
-            if (victim.empty()) {
-                break;
-            }
-            SRV_INF("pool of model '%s' is exhausted, evicting replica %s to free a pool device\n",
-                    name.c_str(), server_replica_key(victim.name, victim.replica_id).c_str());
-            evict_replica(victim.name, victim.replica_id, victim.owner_hash);
-            // bounded like the ownership-swap path: on timeout fall through to the throw
-            const int64_t deadline = ggml_time_ms() + 30000;
-            while (ggml_time_ms() < deadline) {
-                auto vit = mapping.find(victim.name);
-                if (vit != mapping.end() && !vit->second.replicas[victim.replica_id].is_running()) {
-                    break;
-                }
-                cv.wait_for(lk, std::chrono::milliseconds(100));
-            }
-        }
-        if (placed.empty()) {
-            // the throw keeps the request queued for pool capacity instead of spawning
-            // off-pool, the queue waiter retries on every state change
-            throw std::runtime_error(string_format(
-                    "model '%s' replica %d: all %zu pool device(s) are occupied, eligible capacity temporarily unavailable",
-                    name.c_str(), replica_id, meta.dupe_devices.size()));
-        }
-        rep.device = placed;
-    }
-
     // Re-check capacity under the lock to prevent concurrent loads from
     // exceeding models_max. Without this, the window between make_room()
     // releasing its lock and this lock_guard acquiring allows multiple
@@ -1710,6 +1703,11 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                     continue;
                 }
                 throw std::runtime_error("device " + rep.device + " is occupied by replica " + server_replica_key(other_name, other.id));
+            }
+        }
+        for (const auto & [dev, key] : device_reservations) {
+            if (dev == rep.device && key != server_replica_key(name, replica_id)) {
+                throw std::runtime_error("device " + rep.device + " is reserved by " + key);
             }
         }
     }
@@ -1783,18 +1781,23 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         }
 
         if (opts.role == SERVER_ROLE_INSTANCE) {
-            // logging only: prove what device config the inference child receives
-            const auto arg_value = [&](const char * opt) -> std::string {
+            // logging only: prove what device config the inference child receives.
+            // args render under the last alias of each option, match any accepted alias
+            const auto arg_value = [&](std::initializer_list<const char *> names) -> std::string {
                 for (size_t i = 0; i + 1 < child_args.size(); i++) {
-                    if (child_args[i] == opt) {
-                        return child_args[i + 1];
+                    for (const char * n : names) {
+                        if (child_args[i] == n) {
+                            return child_args[i + 1];
+                        }
                     }
                 }
                 return "-";
             };
             SRV_INF("spawn_config model=%s replica=%d role=instance args_device=%s split_mode=%s main_gpu=%s tensor_split=%s draft_device=%s\n",
-                name.c_str(), replica_id, arg_value("--device").c_str(), arg_value("--split-mode").c_str(),
-                arg_value("--main-gpu").c_str(), arg_value("--tensor-split").c_str(), arg_value("--spec-draft-device").c_str());
+                name.c_str(), replica_id,
+                arg_value({"--device"}).c_str(), arg_value({"--split-mode"}).c_str(),
+                arg_value({"--main-gpu"}).c_str(), arg_value({"--tensor-split"}).c_str(),
+                arg_value({"--spec-draft-device", "-devd", "--device-draft"}).c_str());
         }
 
         SRV_INF("%s", "spawning server instance with args:\n");
@@ -1812,6 +1815,9 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             throw std::runtime_error("failed to spawn server instance");
         }
     }
+
+    // the spawn landed: the LOADING replica occupies its device now, the reservation is done
+    guard.device.clear();
 
     // remember the download: the partial files carry a content hash, not the name
     if (opts.role == SERVER_ROLE_DOWNLOAD) {
@@ -1880,6 +1886,14 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         }
         // the dead replica owns no session anymore: parked requests fail their ticket check
         conv_models.forget_replica(name, replica_id);
+        // a reserved device of this replica is free again (abandoned admission)
+        for (auto rit = device_reservations.begin(); rit != device_reservations.end();) {
+            if (rit->second == server_replica_key(name, replica_id)) {
+                rit = device_reservations.erase(rit);
+            } else {
+                ++rit;
+            }
+        }
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
         // instance will be cleaned up on next load_models() call
@@ -2467,6 +2481,14 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     return true;
 }
 
+void server_models::release_device_reservation(const std::string & device, const std::string & key) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = device_reservations.find(device);
+    if (it != device_reservations.end() && it->second == key) {
+        device_reservations.erase(it);
+    }
+}
+
 void server_models::release_reserved(const std::string & name, int replica_id) {
     std::lock_guard<std::mutex> lk(mutex);
     auto it = mapping.find(name);
@@ -2778,6 +2800,9 @@ int server_models::place_replica(const std::string & name, const std::string & k
                 }
             }
         }
+    }
+    for (const auto & [dev, key] : device_reservations) {
+        occupied.push_back(dev);
     }
 
     // a replica with a queued waiter or an in-flight load is spoken for, even while it

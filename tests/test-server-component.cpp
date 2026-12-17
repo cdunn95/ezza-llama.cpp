@@ -1275,6 +1275,130 @@ static void test_router_place_replica(testing & t) {
     t.assert_equal("dupe_max reached", server_place_replica(reps, { "D0", "D1" }, 2, 2), -1);
 }
 
+static void test_router_queue_protected(testing & t) {
+    // an exact (model, replica) entry protects only that replica
+    std::vector<server_queue_entry_ref> q1 = { { "A", 2 } };
+    t.assert_true ("exact entry protects its replica",  server_queue_protected(q1, "A", 2));
+    t.assert_true("other replica of the model is evictable", !server_queue_protected(q1, "A", 0));
+    t.assert_true("other replica 3 is evictable",       !server_queue_protected(q1, "A", 3));
+    t.assert_true("another model is not protected",     !server_queue_protected(q1, "B", 0));
+
+    // the legacy any-replica (-1) entry protects every replica of the model
+    std::vector<server_queue_entry_ref> q2 = { { "A", -1 } };
+    t.assert_true("legacy entry protects replica 0", server_queue_protected(q2, "A", 0));
+    t.assert_true("legacy entry protects replica 3", server_queue_protected(q2, "A", 3));
+    t.assert_true("legacy entry does not protect another model", !server_queue_protected(q2, "B", 0));
+
+    // a queued waiter of one model does not exclude the replicas of another one:
+    // the defect was find_any() marking every replica of a model queued whenever ANY
+    // request of it is queued, which could empty the victim set and stall admission
+    std::vector<server_queue_entry_ref> q3 = { { "A", 2 }, { "B", 0 } };
+    t.assert_true ("B#0 protected by its own entry", server_queue_protected(q3, "B", 0));
+    t.assert_true("B#1 not protected by A's waiter", !server_queue_protected(q3, "B", 1));
+    t.assert_true("A#0 not protected by B's waiter", !server_queue_protected(q3, "A", 0));
+
+    t.assert_true("empty queue protects nothing", !server_queue_protected({}, "A", 0));
+}
+
+static void test_router_pool_device_select(testing & t) {
+    // the deployed failure shape: original on D1, replicas on D3-D5, pool D3-D7
+    const std::vector<std::string> pool   = { "D3", "D4", "D5", "D6", "D7" };
+    const std::vector<std::string> occupied = { "D0", "D1", "D3", "D4", "D5" };
+    const auto yes = [](const std::string &) { return true; };
+    const auto no  = [](const std::string &) { return false; };
+
+    // the free eligible device is picked, in pool order
+    t.assert_equal("free pool device selected", std::string("D6"),
+            server_pool_device_select(pool, occupied, "", yes, yes));
+
+    // pool order is the preference rule: D6 before D7
+    t.assert_equal("pool order preserved", std::string("D6"),
+            server_pool_device_select(pool, occupied, "", yes, yes));
+
+    // the previous device of this replica wins when free and in the pool
+    t.assert_equal("preferred free device wins", std::string("D7"),
+            server_pool_device_select(pool, occupied, "D7", yes, yes));
+
+    // a preferred device that is occupied or off-pool falls back to the pool scan
+    t.assert_equal("occupied preferred falls back", std::string("D6"),
+            server_pool_device_select(pool, occupied, "D4", yes, yes));
+    t.assert_equal("off-pool preferred falls back", std::string("D6"),
+            server_pool_device_select(pool, occupied, "D2", yes, yes));
+
+    // a device that does not accommodate the model is skipped, order kept
+    const auto accomm = [](const std::string & d) { return d != "D6"; };
+    t.assert_equal("non-accommodating device skipped", std::string("D7"),
+            server_pool_device_select(pool, occupied, "", accomm, yes));
+
+    // the measurable fallback ignores memory, an unmeasurable device is kept out
+    const auto measurable = [](const std::string & d) { return d == "D7"; };
+    t.assert_equal("measurable fallback", std::string("D7"),
+            server_pool_device_select(pool, occupied, "", no, measurable));
+    t.assert_equal("unmeasurable fallback excluded", std::string(""),
+            server_pool_device_select(pool, occupied, "", no, no));
+
+    // a fully occupied pool has no destination
+    t.assert_equal("exhausted pool", std::string(""),
+            server_pool_device_select(pool, { "D0", "D1", "D3", "D4", "D5", "D6", "D7" }, "", yes, yes));
+}
+
+static void test_router_memory_deficit(testing & t) {
+    // the deployed failure shape, in MiB: footprint 25 GiB, 32 GiB devices, 32 MiB margin.
+    // the model's measurement has one device row (the replica-0 device D1), replicas 0-3
+    // hold ~25 GiB on D1, D3, D4, D5, so ~7 GiB are free on the occupied devices
+    const size_t GiB = 1024ull * 1024ull * 1024ull;
+    const size_t footprint = 25 * GiB;
+    const int64_t margin = 32ll * 1024ll * 1024ll;
+    const std::vector<std::pair<std::string, size_t>> rows = { { "D1", footprint } };
+    const int64_t tight = (int64_t) (7 * GiB);
+
+    // no designated device: the measured row is evaluated against its own device.
+    // this is the old evaluation order: the unplaced replica is checked on D1, a device it
+    // will never load on, which triggered the eviction of unrelated models and the stall
+    const auto avail_occupied = [&tight](const std::string & d) -> int64_t {
+        return d == "D1" || d == "D3" || d == "D4" || d == "D5" ? tight : INT64_MAX;
+    };
+    const auto no_probe = [](const std::string &) -> int64_t { return INT64_MAX; };
+    auto res = server_memory_deficit(rows, "", avail_occupied, no_probe, margin);
+    t.assert_equal("unplaced: deficit on the replica-0 device", (size_t) 1, res.count("D1"));
+    t.assert_equal("unplaced: deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D1"));
+
+    // designated destination D6, free with the full device capacity: it fits, no deficit.
+    // admission now follows the destination, the occupied devices above no longer decide it
+    const auto avail_dest = [&avail_occupied](const std::string & d) -> int64_t {
+        return d == "D6" ? (int64_t) (32 * GiB) : avail_occupied(d);
+    };
+    const auto probe_32 = [](const std::string & d) -> int64_t {
+        return d == "D6" ? (int64_t) (32 * GiB) : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_dest, probe_32, margin);
+    t.assert_true("destination D6 fits", res.empty());
+
+    // destination probed (never reported): same result through the probe path
+    res = server_memory_deficit(rows, "D6", no_probe, probe_32, margin);
+    t.assert_true("destination D6 fits via probe", res.empty());
+
+    // genuine device-memory exhaustion on the destination: the deficit is reported
+    const auto avail_tight_dest = [&tight](const std::string & d) -> int64_t {
+        return d == "D6" ? tight : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_tight_dest, no_probe, margin);
+    t.assert_equal("destination short: deficit reported", (size_t) 1, res.count("D6"));
+    t.assert_equal("destination short: deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D6"));
+
+    // an unprobeable destination stays unchecked, as before
+    res = server_memory_deficit(rows, "D9", no_probe, no_probe, margin);
+    t.assert_true("unprobeable destination unchecked", res.empty());
+
+    // a destination that accommodates the footprint exactly at the margin boundary fits
+    const int64_t exact = (int64_t) footprint + margin;
+    const auto avail_exact = [&exact](const std::string & d) -> int64_t {
+        return d == "D6" ? exact : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_exact, no_probe, margin);
+    t.assert_true("footprint at the margin boundary fits", res.empty());
+}
+
 static void test_router_session_key(testing & t) {
     t.assert_true("empty in, empty out", server_session_key_of("").empty());
 
@@ -1349,6 +1473,9 @@ int main(int argc, char ** argv) {
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
     t.test("router_victim_order",   test_router_victim_order);
     t.test("router_place_replica",  test_router_place_replica);
+    t.test("router_queue_protected", test_router_queue_protected);
+    t.test("router_pool_device_select", test_router_pool_device_select);
+    t.test("router_memory_deficit", test_router_memory_deficit);
     t.test("router_session_key",    test_router_session_key);
     t.test("router_tracker",        test_router_tracker);
 
