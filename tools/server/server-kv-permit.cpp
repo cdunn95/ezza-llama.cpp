@@ -77,7 +77,7 @@ int futex_wait(uint32_t * addr, uint32_t expected, int64_t timeout_us) {
     struct timespec ts;
     ts.tv_sec  = (time_t) (timeout_us / 1000000);
     ts.tv_nsec = (long) ((timeout_us % 1000000) * 1000);
-    return (int) syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, (int) expected, &ts, nullptr, 0);
+    return (int) syscall(SYS_futex, addr, FUTEX_WAIT, (int) expected, &ts, nullptr, 0);
 #else
     (void) addr; (void) expected; (void) timeout_us;
     return 0;
@@ -86,7 +86,7 @@ int futex_wait(uint32_t * addr, uint32_t expected, int64_t timeout_us) {
 
 void futex_wake(uint32_t * addr) {
 #if defined(__linux__)
-    syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    syscall(SYS_futex, addr, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 #else
     (void) addr;
 #endif
@@ -511,14 +511,16 @@ void server_kv_permit_pool::release(int slot) {
     if (!d || slot < 0 || slot >= n_slots_) {
         return;
     }
-    // mark the ticket done so the next waiter is admitted, then release the flock
+    // mark the ticket done so the next waiter is admitted
     if (d->held_ticket[slot] != UINT64_MAX) {
         d->set_ticket_state(slot, d->held_ticket[slot], TICKET_DONE);
         d->held_ticket[slot] = UINT64_MAX;
     }
     __atomic_store_n(&d->slots[slot].held_pid, 0, __ATOMIC_RELAXED);
-    d->hint_bump(slot);
+    // unlock before the wake hint: a woken waiter must find the flock free and its
+    // ticket the head (rev E 4: flock UN before hint update + FUTEX_WAKE)
     flock(d->lock_fd[slot], LOCK_UN);
+    d->hint_bump(slot);
 #else
     (void) slot;
 #endif
