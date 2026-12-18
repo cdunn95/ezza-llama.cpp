@@ -1468,6 +1468,26 @@ static void test_router_place_replica(testing & t) {
     t.assert_equal("dupe_max reached", server_place_replica(reps, { "D0", "D1" }, 2, 2), -1);
 }
 
+static void test_router_place_replica_device_priority(testing & t) {
+    // replica 0 is the device card (own_device); replica 1+ are pool replicas
+    replica_t r0; r0.id = 0; r0.device = "ANCHOR";
+    replica_t r1; r1.id = 1; r1.device = "POOL1";
+    replica_t r2; r2.id = 2; r2.device = "POOL2";
+    std::vector<replica_t> reps = { r0, r1, r2 };
+
+    // no instance yet: the device card is preferred while free
+    t.assert_equal("device card preferred first", server_place_replica(reps, {}, 3, 0, {}, "ANCHOR"), 0);
+
+    // an instance exists: the device card is skipped, an unoccupied pool device is taken
+    t.assert_equal("pool over device card when instance exists", server_place_replica(reps, {}, 3, 1, {}, "ANCHOR"), 1);
+
+    // device card held by another model with no instance: fall through to the pool
+    t.assert_equal("occupied device card falls to pool", server_place_replica(reps, { "ANCHOR" }, 3, 0, {}, "ANCHOR"), 1);
+
+    // no own_device: no device-card priority, first free replica in id order
+    t.assert_equal("no own_device keeps id order", server_place_replica(reps, {}, 3, 1, {}, ""), 0);
+}
+
 static void test_router_dupe_effective_max(testing & t) {
     // effective set: the model device is the implicit first entry, then the pool, deduped in order
     std::vector<std::string> eff = server_effective_dupe_devices("ROCm1", { "ROCm2", "ROCm3", "ROCm4", "ROCm5", "ROCm6", "ROCm7" });
@@ -2630,6 +2650,7 @@ int main(int argc, char ** argv) {
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
     t.test("router_victim_order",   test_router_victim_order);
     t.test("router_place_replica",  test_router_place_replica);
+    t.test("router_place_replica_device_priority", test_router_place_replica_device_priority);
     t.test("router_dupe_effective_max", test_router_dupe_effective_max);
     t.test("router_queue_protected", test_router_queue_protected);
     t.test("router_pool_device_select", test_router_pool_device_select);

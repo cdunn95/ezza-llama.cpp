@@ -2447,7 +2447,7 @@ std::string server_session_key_of(const std::string & raw) {
 int server_place_replica(const std::vector<replica_t> & replicas,
                          const std::vector<std::string> & occupied_devices,
                          int dupe_max, size_t n_loaded,
-                         const std::vector<int> & excluded) {
+                         const std::vector<int> & excluded, const std::string & own_device) {
     // 1. unassigned idle replica, id order, skip the ones holding a reservation
     for (const auto & rep : replicas) {
         if (rep.owner_hash.empty() && rep.req_count == 0 && rep.is_ready_or_sleep()) {
@@ -2462,6 +2462,11 @@ int server_place_replica(const std::vector<replica_t> & replicas,
             }
             if (std::find(excluded.begin(), excluded.end(), rep.id) != excluded.end()) {
                 continue; // an in-flight load or a queued waiter already holds it
+            }
+            // the device card anchors the first instance only: once an instance of this model
+            // exists, a new replica goes to an unoccupied pool device instead
+            if (n_loaded > 0 && !own_device.empty() && rep.device == own_device) {
+                continue;
             }
             if (rep.device.empty() || std::find(occupied_devices.begin(), occupied_devices.end(), rep.device) == occupied_devices.end()) {
                 return rep.id;

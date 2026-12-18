@@ -1618,7 +1618,7 @@ int server_models::load(const std::string & name, const load_options & opts) {
                 excluded.push_back(r.id); // queued or recently crashed: back off, place elsewhere
             }
         }
-        rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
+        rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded, inst.meta.own_device);
         if (rid < 0) {
             // nothing placeable: any UNLOADED replica, the spawn backstop checks devices
             for (const auto & r : inst.replicas) {
@@ -3016,7 +3016,7 @@ int server_models::place_replica(const std::string & name, const std::string & k
             excluded.push_back(r.id);
         }
     }
-    int rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
+    int rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded, inst.meta.own_device);
     if (rid >= 0) {
         if (rid < (int) inst.replicas.size()) {
             auto & rep = inst.replicas[rid];

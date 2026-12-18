@@ -157,12 +157,15 @@ struct replica_t {
 
 // pure placement decision: 1. unassigned ready-or-sleep replica in id order,
 // 2. first UNLOADED replica with a free device while n_loaded < dupe_max.
+// the device card (own_device) anchors the first instance: it is skipped once any instance
+// of this model exists, so new replicas land on an unoccupied pool device instead.
 // excluded holds replica ids with an in-flight load or a queued waiter.
 // -1 when neither applies (the caller then evicts or queues)
 int server_place_replica(const std::vector<replica_t> & replicas,
                          const std::vector<std::string> & occupied_devices,
                          int dupe_max, size_t n_loaded,
-                         const std::vector<int> & excluded = {});
+                         const std::vector<int> & excluded = {},
+                         const std::string & own_device = "");
 
 // effective dupe candidate set: the model device as the implicit first entry, then the pool, deduped in order
 std::vector<std::string> server_effective_dupe_devices(const std::string & own_device,
