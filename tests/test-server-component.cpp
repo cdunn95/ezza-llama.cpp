@@ -28,8 +28,11 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
+#include <cstdio>
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2192,6 +2195,330 @@ static void test_kv_permit_generations(testing & t) {
 
     fs::remove_all(dir);
 }
+
+static uint64_t kv_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// sorts in place and prints the distribution, the Q3 numbers are owner deliverables
+static void kv_report_dist(const char * name, std::vector<double> & v) {
+    if (v.empty()) {
+        // an all-reads-failed run must be visibly distinct from real data
+        printf("%s: EMPTY - no trials reported\n", name);
+        fflush(stdout);
+        return;
+    }
+    std::sort(v.begin(), v.end());
+    printf("%s: trials=%zu min=%.0f median=%.0f p95=%.0f max=%.0f\n",
+            name, v.size(), v.front(), v[v.size() / 2], v[(size_t) (0.95 * (v.size() - 1))], v.back());
+    fflush(stdout);
+}
+
+// rev E 3.2 + 7.7: the per-slot ticket FIFO admits in arrival order, a waiter blocked on
+// a contended slot does not gate the other slots
+static void test_kv_permit_fairness(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-fair-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool holder(dir.string(), {}, false, 2);
+    t.assert_true("holder takes slot 0", holder.acquire(0));
+
+    // no cross-slot head-of-line blocking: slot 1 admits while slot 0 is contended
+    {
+        server_kv_permit_pool probe(dir.string(), {}, false, 2);
+        t.assert_true("no cross-slot HOL", probe.try_acquire(1));
+        probe.release(1);
+    }
+
+    constexpr int n_waiters = 4;
+    std::vector<std::thread> waiters;
+    std::vector<uint64_t> admission_us(n_waiters, 0);
+    std::vector<bool> admitted(n_waiters, false);
+
+    for (int i = 0; i < n_waiters; i++) {
+        waiters.emplace_back([&, i] {
+            server_kv_permit_pool wp(dir.string(), {}, false, 2);
+            const bool got = wp.acquire(0);
+            admission_us[i] = kv_now_us();
+            admitted[i] = got;
+            if (got) { wp.release(0); }
+        });
+        // the stagger keeps the ticket arrival order unambiguous
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // one release, the FIFO cascade admits the rest
+    holder.release(0);
+
+    for (auto & w : waiters) {
+        w.join();
+    }
+
+    bool all = true;
+    bool order = true;
+    for (int i = 0; i < n_waiters; i++) {
+        if (!admitted[i]) { all = false; }
+        if (i > 0 && admission_us[i] < admission_us[i - 1]) { order = false; }
+    }
+    t.assert_true("all admitted", all);
+    t.assert_true("FIFO arrival order", order);
+
+    // bounded waits: the cascade gaps stay small once the first wake lands
+    uint64_t max_gap = 0;
+    for (int i = 1; i < n_waiters; i++) {
+        const uint64_t gap = admission_us[i] - admission_us[i - 1];
+        if (gap > max_gap) { max_gap = gap; }
+    }
+    printf("kv_permit_fairness: max_gap_us=%llu\n", (unsigned long long) max_gap);
+    fflush(stdout);
+    t.assert_true("bounded cascade", max_gap <= 100000);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.7 + 7.1: more children than permits, the cap holds globally, every child
+// completes its acquisitions and the deferral accounting stays visible
+static void test_kv_permit_cap_children(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-cap-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    constexpr int n_children = 6;
+    constexpr int k_acquires  = 20;
+    constexpr int n_slots     = 2;
+
+    server_kv_permit_pool probe(dir.string(), {}, false, n_slots); // creates the coordination files
+    t.assert_true("slots", probe.n_slots() == n_slots);
+
+    // the shared table, held_pid is the second word of each 16B slot after the 16B header
+    const int table_fd = open((dir / ".kv-permits" / "table").c_str(), O_RDONLY);
+    t.assert_true("table open", table_fd >= 0);
+    void * table_map = mmap(nullptr, 16 + (size_t) 512 * 16, PROT_READ, MAP_SHARED, table_fd, 0);
+    t.assert_true("table mmap", table_map != MAP_FAILED);
+    const uint32_t * slots = (const uint32_t *) ((char *) table_map + 16);
+
+    struct child_result { int count; uint64_t deferred; };
+
+    std::vector<pid_t> pids;
+    std::vector<int> read_fds;
+
+    for (int i = 0; i < n_children; i++) {
+        int pipefd[2];
+        t.assert_true("pipe", pipe(pipefd) == 0);
+        read_fds.push_back(pipefd[0]);
+
+        pid_t pid = fork();
+        t.assert_true("fork", pid >= 0);
+        pids.push_back(pid);
+
+        if (pid == 0) {
+            close(pipefd[0]);
+            server_kv_permit_pool wp(dir.string(), {}, false, n_slots);
+            int count = 0;
+            for (int attempt = 0; attempt < 5000 && count < k_acquires; attempt++) {
+                bool got = false;
+                for (int s = 0; s < n_slots; s++) {
+                    if (wp.try_acquire(s)) {
+                        count++;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        wp.release(s);
+                        got = true;
+                        break;
+                    }
+                }
+                if (!got) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            }
+            child_result res{count, wp.n_deferred()};
+            ssize_t wr = write(pipefd[1], &res, sizeof(res));
+            (void) wr;
+            close(pipefd[1]);
+            _exit(count >= k_acquires ? 0 : 1);
+        }
+
+        close(pipefd[1]);
+    }
+
+    // sample the table while the children contend
+    uint32_t max_holds = 0;
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < t_end) {
+        uint32_t holds = 0;
+        for (int s = 0; s < n_slots; s++) {
+            if (slots[s * 4 + 1] != 0) { holds++; }
+        }
+        if (holds > max_holds) { max_holds = holds; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    int total = 0;
+    uint64_t total_deferred = 0;
+    bool all_done = true;
+    for (int i = 0; i < n_children; i++) {
+        child_result res{};
+        const ssize_t rd = read(read_fds[i], &res, sizeof(res));
+        close(read_fds[i]);
+        int status = 0;
+        waitpid(pids[i], &status, 0);
+        if (rd != (ssize_t) sizeof(res) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            all_done = false;
+        } else {
+            total += res.count;
+            total_deferred += res.deferred;
+        }
+    }
+
+    printf("kv_permit_cap_children: max_holds=%u total=%d deferred=%u\n", max_holds, total, (unsigned) total_deferred);
+    fflush(stdout);
+
+    t.assert_true("all children done", all_done);
+    t.assert_true("cap held", max_holds <= (uint32_t) n_slots);
+    t.assert_true("no loss at scale", total == n_children * k_acquires);
+    t.assert_true("deferral accounting visible", total_deferred > 0);
+
+    munmap(table_map, 16 + (size_t) 512 * 16);
+    close(table_fd);
+    fs::remove_all(dir);
+}
+
+// Q3(a): the release->wake latency, the normal case is the FUTEX_WAKE path far below the
+// 500 ms backstop, steady-state waiters stay dormant
+static void test_kv_q3_wakeup_overhead(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-wake-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool holder(dir.string(), {}, false, 1);
+
+    constexpr int kTrials = 25;
+    std::vector<double> latencies;
+    std::atomic<uint64_t> t_release{0};
+    bool all_got = true;
+
+    for (int i = 0; i < kTrials; i++) {
+        t.assert_true("holder acquires", holder.acquire(0));
+
+        std::atomic<bool> got{false};
+        uint64_t latency_us = 0;
+        std::thread waiter([&] {
+            server_kv_permit_pool wp(dir.string(), {}, false, 1);
+            const bool g = wp.acquire(0);
+            latency_us = kv_now_us() - t_release.load();
+            got.store(g);
+            if (g) { wp.release(0); }
+        });
+
+        // let the waiter park in the backstop wait
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        t_release.store(kv_now_us());
+        holder.release(0);
+        waiter.join();
+
+        if (!got.load()) { all_got = false; }
+        latencies.push_back(latency_us / 1000.0); // ms
+    }
+
+    kv_report_dist("kv_q3_wakeup_overhead (ms)", latencies);
+    t.assert_true("all woken", all_got);
+    t.assert_true("wake far below the backstop", latencies.size() == kTrials && latencies.back() < 500.0);
+
+    fs::remove_all(dir);
+}
+
+// Q3(b): the crash-recovery latency, the dead holder cannot issue the wake, the waiter's
+// 500 ms backstop recheck bounds it; the stagger varies the backstop phase so the
+// distribution is not an artifact
+static void test_kv_q3_crash_recovery_latency(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-crashlat-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    struct shared_state { std::atomic<uint64_t> t_kill; };
+    void * shm = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    t.assert_true("shm", shm != MAP_FAILED);
+    shared_state * sh = (shared_state *) shm;
+
+    constexpr int kTrials = 25;
+    std::vector<double> latencies;
+    bool all_got = true;
+
+    for (int i = 0; i < kTrials; i++) {
+        int hpipe[2];
+        t.assert_true("hpipe", pipe(hpipe) == 0);
+
+        pid_t holder_pid = fork();
+        t.assert_true("hfork", holder_pid >= 0);
+        if (holder_pid == 0) {
+            close(hpipe[0]);
+            server_kv_permit_pool hp(dir.string(), {}, false, 1);
+            if (hp.n_slots() != 1 || !hp.acquire(0)) { _exit(1); }
+            char r = 'R';
+            ssize_t wr = write(hpipe[1], &r, 1);
+            (void) wr;
+            pause();
+            _exit(0);
+        }
+        close(hpipe[1]);
+        char r = 0;
+        ssize_t rd = read(hpipe[0], &r, 1);
+        close(hpipe[0]);
+        t.assert_true("holder ready", rd == 1 && r == 'R');
+
+        int wpipe[2];
+        t.assert_true("wpipe", pipe(wpipe) == 0);
+        sh->t_kill.store(0);
+
+        pid_t waiter_pid = fork();
+        t.assert_true("wfork", waiter_pid >= 0);
+        if (waiter_pid == 0) {
+            close(wpipe[0]);
+            server_kv_permit_pool wp(dir.string(), {}, false, 1);
+            if (wp.n_slots() != 1) { _exit(1); }
+            char p = 'P';
+            ssize_t wr = write(wpipe[1], &p, 1);
+            (void) wr;
+            const bool got = wp.acquire(0);
+            const uint64_t lat = kv_now_us() - sh->t_kill.load();
+            ssize_t wr2 = write(wpipe[1], &lat, sizeof(lat));
+            (void) wr2;
+            close(wpipe[1]);
+            _exit(got ? 0 : 1);
+        }
+        close(wpipe[1]);
+        char p = 0;
+        rd = read(wpipe[0], &p, 1);
+        t.assert_true("waiter parking", rd == 1 && p == 'P');
+
+        // the stagger varies where in the 500 ms cycle the kill lands
+        std::this_thread::sleep_for(std::chrono::milliseconds(20 + (i * 17) % 400));
+        sh->t_kill.store(kv_now_us());
+        kill(holder_pid, SIGKILL);
+        int status = 0;
+        waitpid(holder_pid, &status, 0);
+
+        uint64_t lat = 0;
+        rd = read(wpipe[0], &lat, sizeof(lat)); // blocks until the waiter wakes and reports
+        close(wpipe[0]);
+        waitpid(waiter_pid, &status, 0);
+
+        if (rd == (ssize_t) sizeof(lat) && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            latencies.push_back(lat / 1000.0); // ms
+        } else {
+            all_got = false;
+        }
+    }
+
+    kv_report_dist("kv_q3_crash_recovery_latency (ms)", latencies);
+    t.assert_true("all recovered", all_got);
+    t.assert_true("recovery within the backstop bound", latencies.size() == kTrials && latencies.back() <= 1500.0);
+
+    munmap(shm, 4096);
+    fs::remove_all(dir);
+}
 #endif
 
 static void test_router_tracker_death_cause(testing & t) {
@@ -2281,6 +2608,10 @@ int main(int argc, char ** argv) {
     t.test("kv_permit_dormancy", test_kv_permit_dormancy);
     t.test("kv_permit_fd_cloexec", test_kv_permit_fd_cloexec);
     t.test("kv_permit_generations", test_kv_permit_generations);
+    t.test("kv_permit_fairness", test_kv_permit_fairness);
+    t.test("kv_permit_cap_children", test_kv_permit_cap_children);
+    t.test("kv_q3_wakeup_overhead", test_kv_q3_wakeup_overhead);
+    t.test("kv_q3_crash_recovery_latency", test_kv_q3_crash_recovery_latency);
 #endif
 
     return t.summary();
