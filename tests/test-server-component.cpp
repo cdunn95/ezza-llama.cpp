@@ -7,6 +7,7 @@
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-models-sched.h"
 #include "../tools/server/server-models.h"
+#include "../tools/server/server-kv-permit.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 
@@ -1659,6 +1660,44 @@ static void test_kv_new_config_activation(testing & t) {
     { auto p = base; p.kv_cpu_range = "0-3"; p.kv_cpu_strict = "1"; p.kv_threads = "2"; t.assert_true("all set", server_kv_new_config(p)); }
 }
 
+#if defined(__linux__)
+static void test_kv_permit_pool(testing & t) {
+    const std::string tmp = (std::filesystem::temp_directory_path() / "kv_permit_component_test").string();
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    {
+        server_kv_permit_pool pool(tmp, {}, false, 2);
+        t.assert_true("two slots", pool.n_slots() == 2);
+        t.assert_true("acquire 0", pool.acquire(0));
+        t.assert_true("cap: held slot try fails", !pool.try_acquire(0));
+        t.assert_true("acquire 1", pool.acquire(1));
+        t.assert_true("cap: both held try fails", !pool.try_acquire(0) && !pool.try_acquire(1));
+        pool.release(0);
+        t.assert_true("re-acquire after release", pool.acquire(0));
+        pool.release(0);
+        pool.release(1);
+        t.assert_true("acquired counted", pool.n_acquired() == 3);
+    }
+
+    {
+        server_kv_permit_pool pool(tmp, {3, 7}, true, 2);
+        t.assert_true("cpu 0 bound", pool.cpu(0) == 3);
+        t.assert_true("cpu 1 bound", pool.cpu(1) == 7);
+        t.assert_true("strict flag", pool.strict());
+    }
+
+    {
+        server_kv_permit_pool pool(tmp, {}, false, 1);
+        pool.shutdown();
+        t.assert_true("shutdown defers acquire", !pool.acquire(0));
+        t.assert_true("deferred counted", pool.n_deferred() == 1);
+    }
+
+    std::filesystem::remove_all(tmp);
+}
+#endif
+
 static void test_router_tracker_death_cause(testing & t) {
     using cause_t = server_models::conv_model_tracker::ticket_death;
     server_models::conv_model_tracker tracker;
@@ -1737,6 +1776,9 @@ int main(int argc, char ** argv) {
     t.test("router_tracker_death_cause", test_router_tracker_death_cause);
     t.test("kv_coordination_validation", test_kv_coordination_validation);
     t.test("kv_new_config_activation", test_kv_new_config_activation);
+#if defined(__linux__)
+    t.test("kv_permit_pool", test_kv_permit_pool);
+#endif
 
     return t.summary();
 }
