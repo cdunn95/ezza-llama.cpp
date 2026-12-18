@@ -153,12 +153,13 @@ struct server_models_sched {
     void leave(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
     bool queue_empty(std::unique_lock<std::mutex> & lk);
 
-    // true if it is this (model, replica)'s turn to load, and nobody is loading it yet
+    // true if this (model, replica) entry is the model's earliest one not mid-attempt, and
+    // the shared capacity and pool gates pass; a loading entry ahead does not block the claim
     bool try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
 
-    // on failure the entry is back in line; on success it stays until its waiters leave,
-    // so the model coming up is never picked as a victim before they use it
-    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok);
+    // the attempt ended, success or failure alike: the entry is back in line for the next
+    // waiter, while its presence still protects the model from victim picks until they leave
+    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
 
     // evict idle models while queued requests outnumber the slots that are free or being freed
     // never blocks, so it is safe from any thread

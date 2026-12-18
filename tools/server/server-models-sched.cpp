@@ -253,7 +253,17 @@ bool server_models_sched::queue_empty(std::unique_lock<std::mutex> & lk) {
 
 bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
-    if (queue.empty() || queue.front().model_id != model_id || queue.front().replica_id != replica_id || queue.front().loading) {
+    // the earliest entry of this model that is not mid-attempt claims: a loading entry ahead
+    // is a spawn in flight and must not hold up the next waiter, entries of other models gate
+    // nothing here, the shared capacity checks below apply to every claim
+    entry_t * target = nullptr;
+    for (auto & e : queue) {
+        if (e.model_id == model_id && !e.loading) {
+            target = &e;
+            break;
+        }
+    }
+    if (target == nullptr || target->replica_id != replica_id) {
         return false;
     }
     if (!has_capacity(lk)) {
@@ -266,18 +276,15 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
             return false;
         }
     }
-    queue.front().loading = true;
+    target->loading = true;
     return true;
 }
 
-void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok) {
+void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
     check_lock(lk);
-    if (ok) {
-        return;
-    }
     for (auto it = queue.begin(); it != queue.end(); ++it) {
         if (it->model_id == model_id && it->replica_id == replica_id) {
-            it->loading = false;
+            it->loading = false; // the attempt ended, the next waiter of the entry may claim
             return;
         }
     }

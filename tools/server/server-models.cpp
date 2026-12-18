@@ -2508,8 +2508,11 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 throw std::runtime_error("request cancelled while waiting for model name=" + name);
             }
 
-            // our turn: our model is at the head, and a slot really did free up
-            if (status == SERVER_MODEL_STATUS_UNLOADED && sched->try_claim(lk, name, rid)) {
+            // our turn: no replica is ready for us and we have not started a load of our
+            // own; another replica's in-flight load must not block a pool request (rep null)
+            // from claiming its own spawn, the capacity and pool gates still apply
+            if ((status == SERVER_MODEL_STATUS_UNLOADED || (status == SERVER_MODEL_STATUS_LOADING && !rep))
+                    && !did_load && sched->try_claim(lk, name, rid)) {
                 lk.unlock();
                 bool ok = true;
                 try {
@@ -2531,7 +2534,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     ok = false;
                 }
                 lk.lock();
-                sched->claim_done(lk, name, rid, ok);
+                sched->claim_done(lk, name, rid);
                 if (ok && reserved_id < 0) {
                     // hold the slot from the moment the load lands, even while the child is
                     // still LOADING: a waiter woken by the ready notify must not snatch it
