@@ -29,6 +29,11 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 // unit tests for server internal components, no model required
@@ -1912,6 +1917,281 @@ static void test_kv_defer_not_loss(testing & t) {
     disk.drain();
     fs::remove_all(dir);
 }
+
+// the ticket states of every .tickets file under dir, 32B records, state u32 LE at offset 12
+static std::vector<uint32_t> kv_read_tickets(const std::filesystem::path & dir) {
+    namespace fs = std::filesystem;
+
+    std::vector<uint32_t> states;
+    for (const auto & e : fs::recursive_directory_iterator(dir)) {
+        if (e.path().extension() != ".tickets") {
+            continue;
+        }
+        std::ifstream f(e.path(), std::ios::binary);
+        const std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (size_t off = 0; off + 32 <= buf.size(); off += 32) {
+            uint32_t state = 0;
+            memcpy(&state, buf.data() + off + 12, sizeof(state));
+            states.push_back(state);
+        }
+    }
+    return states;
+}
+
+// rev E 3.4: a holder killed mid-hold releases the flock, the successor is admitted and
+// the dead ticket is pruned by the PID-reuse-safe liveness check; the lock file inode is
+// never unlinked or recreated
+static void test_kv_permit_crash_recovery(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-crash-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+
+    struct stat st1;
+    t.assert_true("lock exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st1) == 0);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the holder: take the permit, signal, wait to be killed
+        close(pipefd[0]);
+        server_kv_permit_pool holder(dir.string(), {}, false, 1);
+        if (holder.n_slots() != 1 || !holder.acquire(0)) {
+            _exit(1);
+        }
+        char ready = 'R';
+        ssize_t wr = write(pipefd[1], &ready, 1);
+        (void) wr;
+        pause();
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    char ready = 0;
+    ssize_t rd = read(pipefd[0], &ready, 1);
+    close(pipefd[0]);
+    t.assert_true("holder ready", rd == 1 && ready == 'R');
+
+    kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    t.assert_true("holder killed", WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    t.assert_true("successor admitted", pool.acquire(0));
+    const int64_t recovery_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    t.assert_true("recovery bounded", recovery_ms <= 2000);
+
+    // the dead holder's ticket is pruned, the successor's is pending until the release
+    const std::vector<uint32_t> states = kv_read_tickets(dir);
+    bool pruned = false;
+    for (uint32_t s : states) {
+        if (s == 2) { pruned = true; }
+    }
+    t.assert_true("dead ticket pruned", pruned);
+
+    pool.release(0);
+
+    struct stat st2;
+    t.assert_true("lock still exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st2) == 0);
+    t.assert_true("inode never recreated", st1.st_ino == st2.st_ino);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.3 + Q3(a): a parked waiter holds no CPU while capacity is unavailable, the
+// 500 ms backstop rechecks cost ~nothing over the window
+static void test_kv_permit_dormancy(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-dormant-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("holder acquires", pool.acquire(0));
+
+    struct dorm_result { double cpu; double wall; };
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the parked waiter: acquire blocks until the holder releases, then reports
+        close(pipefd[0]);
+        server_kv_permit_pool waiter(dir.string(), {}, false, 1);
+        if (waiter.n_slots() != 1) {
+            _exit(1);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool got = waiter.acquire(0);
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        dorm_result res{};
+        struct rusage ru;
+        getrusage(RUSAGE_SELF, &ru);
+        res.cpu  = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6;
+        res.cpu += ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6;
+        res.wall = wall;
+
+        ssize_t wr = write(pipefd[1], &res, sizeof(res));
+        (void) wr;
+        close(pipefd[1]);
+        _exit(got ? 0 : 1);
+    }
+
+    close(pipefd[1]);
+
+    // the dormancy window: the waiter parks in FUTEX_WAIT with the capacity held
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    pool.release(0);
+
+    dorm_result res{};
+    size_t n_read = 0;
+    unsigned char * p = (unsigned char *) &res;
+    while (n_read < sizeof(res)) {
+        ssize_t rd = read(pipefd[0], p + n_read, sizeof(res) - n_read);
+        if (rd <= 0) { break; }
+        n_read += (size_t) rd;
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    t.assert_true("waiter acquired after release", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    t.assert_true("waited the window", n_read == sizeof(res) && res.wall >= 1.5);
+    t.assert_true("near-zero cpu while parked", n_read == sizeof(res) && res.cpu <= 0.05);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.4: the permit fds are O_CLOEXEC, no coordination fd leaks into an exec'd child
+static void test_kv_permit_fd_cloexec(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-fd-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+
+    // positive control: the parent's own fd table does hold the coordination fds
+    bool parent_has = false;
+    for (const auto & e : fs::directory_iterator("/proc/self/fd")) {
+        char target[512];
+        ssize_t n = readlink(e.path().c_str(), target, sizeof(target) - 1);
+        if (n <= 0) { continue; }
+        target[n] = 0;
+        if (strstr(target, ".kv-permits") != nullptr) {
+            parent_has = true;
+        }
+    }
+    t.assert_true("parent fds present", parent_has);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the exec'd child: the CLOEXEC fds are gone from its table
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        execlp("sh", "sh", "-c", "ls -l /proc/self/fd/", (char *) nullptr);
+        _exit(1);
+    }
+
+    close(pipefd[1]);
+    std::string out;
+    char buf[4096];
+    ssize_t rd;
+    while ((rd = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, (size_t) rd);
+    }
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    t.assert_true("child ran", WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out.empty());
+    t.assert_true("no coordination fd leaked", out.find(".kv-permits") == std::string::npos);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.6: a new generation re-opens the same inodes, a stale held hint from a dead
+// generation is ignored (flock is the authority), mixed old/new writers converge
+static void test_kv_permit_generations(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-gens-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    // gen1: the files come into being, a child takes slot 0 and exits without releasing
+    server_kv_permit_pool gen1(dir.string(), {}, false, 1);
+    t.assert_true("gen1 ready", gen1.n_slots() == 1);
+
+    struct stat st1;
+    t.assert_true("lock exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st1) == 0);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        server_kv_permit_pool child_pool(dir.string(), {}, false, 1);
+        if (child_pool.n_slots() != 1 || !child_pool.acquire(0)) {
+            _exit(1);
+        }
+        char ready = 'R';
+        ssize_t wr = write(pipefd[1], &ready, 1);
+        (void) wr;
+        _exit(0); // the generation ends without a release, the table hint stays stale
+    }
+
+    close(pipefd[1]);
+    char ready = 0;
+    ssize_t rd = read(pipefd[0], &ready, 1);
+    close(pipefd[0]);
+    t.assert_true("gen1 child held", rd == 1 && ready == 'R');
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    t.assert_true("gen1 child exited", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // gen2: the same inodes, the stale hint is not consulted as truth
+    server_kv_permit_pool gen2(dir.string(), {}, false, 1);
+
+    struct stat st2;
+    t.assert_true("lock still exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st2) == 0);
+    t.assert_true("inode never recreated", st1.st_ino == st2.st_ino);
+
+    t.assert_true("gen2 admits over the stale hint", gen2.acquire(0));
+
+    // mixed: gen2 holds slot 0, a third generation sees it busy and another slot free
+    server_kv_permit_pool gen3(dir.string(), {}, false, 2);
+    t.assert_true("busy slot try fails", !gen3.try_acquire(0));
+    t.assert_true("free slot admits", gen3.try_acquire(1));
+
+    gen3.release(1);
+    gen2.release(0);
+
+    fs::remove_all(dir);
+}
 #endif
 
 static void test_router_tracker_death_cause(testing & t) {
@@ -1997,6 +2277,10 @@ int main(int argc, char ** argv) {
     t.test("kv_permit_pool", test_kv_permit_pool);
     t.test("kv_permit_binding", test_kv_permit_binding);
     t.test("kv_defer_not_loss", test_kv_defer_not_loss);
+    t.test("kv_permit_crash_recovery", test_kv_permit_crash_recovery);
+    t.test("kv_permit_dormancy", test_kv_permit_dormancy);
+    t.test("kv_permit_fd_cloexec", test_kv_permit_fd_cloexec);
+    t.test("kv_permit_generations", test_kv_permit_generations);
 #endif
 
     return t.summary();
