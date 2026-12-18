@@ -682,6 +682,11 @@ struct common_params {
     size_t    cache_disk_min_free_mib = 0;   // skip the disk write below this free space, 0 = off
     int       cache_disk_ttl_seconds  = 0;   // delete disk cache files older than this, 0 = off
 
+    // KV persistence-worker coordination (bare env names are authoritative)
+    std::string kv_cpu_range;                // KV_CPU_RANGE: CPU pool for persistence workers, empty = unset
+    std::string kv_cpu_strict;               // KV_CPU_STRICT: "0"/"1", empty = unset
+    std::string kv_threads;                  // KV_THREADS: global active-worker cap, empty = unset
+
     // llama-connect params
     bool        server_connect      = false;
     std::string server_connect_code = "";

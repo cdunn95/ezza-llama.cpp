@@ -1838,6 +1838,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_PERSISTENT_KV_TTL_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {}, "RANGE",
+        "CPU pool for persistence workers, e.g. 19-23 (env only)",
+        [](common_params & params, const std::string & value) {
+            params.kv_cpu_range = value;
+        }
+    ).set_env("KV_CPU_RANGE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "0|1",
+        "1 pins persistence workers to their permit CPU (env only)",
+        [](common_params & params, const std::string & value) {
+            params.kv_cpu_strict = value;
+        }
+    ).set_env("KV_CPU_STRICT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "global active persistence-worker cap across all children (env only)",
+        [](common_params & params, const std::string & value) {
+            params.kv_threads = value;
+        }
+    ).set_env("KV_THREADS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

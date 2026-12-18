@@ -223,6 +223,107 @@ struct server_model_view {
     std::vector<replica_t> replicas; // snapshot, for replica-level checks in the routes
 };
 
+#include <sched.h>
+
+static std::string kv_render_cpus(const bool (&m)[GGML_MAX_N_THREADS]) {
+    std::string r;
+    int s = -1;
+    for (int i = 0; i <= GGML_MAX_N_THREADS; i++) {
+        if (i < GGML_MAX_N_THREADS && m[i]) { if (s < 0) s = i; continue; }
+        if (s >= 0) {
+            r += (r.empty() ? "" : ",") + std::to_string(s);
+            if (i - 1 > s) r += "-" + std::to_string(i - 1);
+            s = -1;
+        }
+    }
+    return r;
+}
+
+static inline bool kv_parse_range_local(const std::string & v, bool (&m)[GGML_MAX_N_THREADS]) {
+    for (int i = 0; i < GGML_MAX_N_THREADS; i++) m[i] = false;
+    if (v.empty()) return false;
+    size_t pos = 0;
+    while (pos < v.size()) {
+        const size_t comma = v.find(',', pos);
+        const std::string seg = v.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        const size_t dash = seg.find('-');
+        long lo = 0, hi = 0;
+        if (dash == std::string::npos) {
+            char * end = nullptr;
+            lo = strtol(seg.c_str(), &end, 10);
+            if (end == seg.c_str() || *end != '\0') return false;
+            hi = lo;
+        } else {
+            char * end1 = nullptr;
+            lo = strtol(seg.substr(0, dash).c_str(), &end1, 10);
+            if (end1 == seg.c_str() || *end1 != '\0') return false;
+            char * end2 = nullptr;
+            hi = strtol(seg.c_str() + dash + 1, &end2, 10);
+            if (end2 == seg.c_str() + dash + 1 || *end2 != '\0') return false;
+        }
+        if (lo < 0 || hi < lo || lo >= GGML_MAX_N_THREADS || hi >= GGML_MAX_N_THREADS) return false;
+        for (long i = lo; i <= hi; i++) m[i] = true;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return true;
+}
+
+// KV coordination validation surfaces: one entry per configured inference-affinity source
+struct kv_affinity_surface {
+    std::string source; // provenance label: ".env" or router definition "<section>"
+    std::string param;  // CPU_RANGE / CPU_RANGE_BATCH / CPU_MASK / CPU_MASK_BATCH
+    std::string value;  // verbatim config value
+};
+static inline void server_validate_kv_config(const common_params & params, const std::vector<kv_affinity_surface> & surfaces) {
+    const bool range_set = !params.kv_cpu_range.empty();
+    const bool strict_set = !params.kv_cpu_strict.empty();
+    const bool threads_set = !params.kv_threads.empty();
+    if (!range_set && !strict_set && !threads_set) return;
+    bool kv_mask[GGML_MAX_N_THREADS] = {false};
+    int kv_n = 0;
+    if (range_set) {
+        if (!kv_parse_range_local(params.kv_cpu_range, kv_mask)) {
+            throw std::invalid_argument("KV_CPU_RANGE is malformed or reversed: '" + params.kv_cpu_range + "'");
+        }
+        cpu_set_t allowed;
+        bool bad_mask[GGML_MAX_N_THREADS] = {false};
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+            for (int i = 0; i < GGML_MAX_N_THREADS; i++) bad_mask[i] = kv_mask[i] && !CPU_ISSET(i, &allowed);
+        }
+        const std::string bad = kv_render_cpus(bad_mask);
+        if (!bad.empty()) throw std::invalid_argument("KV_CPU_RANGE references unavailable CPU(s): " + bad);
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) kv_n += kv_mask[i];
+    }
+    if (strict_set) {
+        if (params.kv_cpu_strict != "0" && params.kv_cpu_strict != "1") throw std::invalid_argument("KV_CPU_STRICT must be 0 or 1");
+        if (params.kv_cpu_strict == "1" && !range_set) throw std::invalid_argument("KV_CPU_STRICT requires KV_CPU_RANGE (strict needs a range to bind)");
+    }
+    if (threads_set) {
+        char * end = nullptr;
+        const long v = strtol(params.kv_threads.c_str(), &end, 10);
+        if (end == nullptr || *end != '\0' || v <= 0) throw std::invalid_argument("KV_THREADS must be positive");
+        if (range_set && (int) v > kv_n) throw std::invalid_argument("KV_THREADS (" + params.kv_threads + ") exceeds the CPU count of KV_CPU_RANGE (" + std::to_string(kv_n) + ")");
+    }
+    if (!range_set) return;
+    for (const auto & sf : surfaces) {
+        if (sf.value.empty()) continue;
+        bool sm[GGML_MAX_N_THREADS] = {false};
+        if (sf.param.find("MASK") != std::string::npos) {
+            const unsigned long m = strtoul(sf.value.c_str() + (sf.value.compare(0, 2, "0x") == 0 ? 2 : 0), nullptr, 16);
+            for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; i++) sm[i] = (m >> i) & 1;
+        } else if (!kv_parse_range_local(sf.value, sm)) continue;
+        bool ov[GGML_MAX_N_THREADS] = {false};
+        bool any = false;
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) { ov[i] = kv_mask[i] && sm[i]; any = any || ov[i]; }
+        if (!any) continue;
+        const bool batch = sf.param.find("BATCH") != std::string::npos;
+        throw std::invalid_argument("ERROR: CPU affinity overlap detected in " + sf.source + ": " + sf.param + "=" + sf.value +
+            " conflicts with KV_CPU_RANGE=" + params.kv_cpu_range + ". Overlapping logical CPUs: " + kv_render_cpus(ov) +
+            ". " + (batch ? "Batch inference and persistent KV cache CPU ranges must not overlap." : "Inference and persistent KV cache CPU ranges must not overlap."));
+    }
+}
+
 struct server_models {
     friend struct server_models_routes;
     friend struct server_models_sched;

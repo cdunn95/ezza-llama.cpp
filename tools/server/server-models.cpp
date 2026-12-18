@@ -23,6 +23,9 @@
 #include <condition_variable>
 #include <cstring>
 #include <cstdlib>
+#include <sched.h>
+
+static void server_kv_warn_no_affinity(const common_params & params, const std::vector<kv_affinity_surface> & surfaces);
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -1065,6 +1068,31 @@ void server_models::load_models() {
             }
             SRV_WRN("ignoring router-side dupe keys in preset sections (%s): these keys are read from the CLI/env only\n", joined.c_str());
         }
+    }
+
+    // KV coordination validation: every surface visible pre-cascade, provenance attributed
+    {
+        std::vector<kv_affinity_surface> kv_surfaces;
+        auto add_from = [&kv_surfaces](const common_preset & p, const std::string & src, const char * env, const char * param) {
+            std::string val;
+            if (p.get_option(env, val) && !val.empty()) { kv_surfaces.push_back({src, param, val}); }
+        };
+        static const std::pair<const char *, const char *> envs[] = {
+            {"LLAMA_ARG_CPU_RANGE", "CPU_RANGE"}, {"LLAMA_ARG_CPU_MASK", "CPU_MASK"},
+            {"LLAMA_ARG_CPU_RANGE_BATCH", "CPU_RANGE_BATCH"}, {"LLAMA_ARG_CPU_MASK_BATCH", "CPU_MASK_BATCH"}};
+        for (const auto & ep : envs) add_from(base_preset, ".env", ep.first, ep.second);
+        if (!base_params.model_dupe_cpu_range.empty()) kv_surfaces.push_back({".env", "CPU_RANGE", base_params.model_dupe_cpu_range});
+        if (!base_params.model_dupe_cpu_range_batch.empty()) kv_surfaces.push_back({".env", "CPU_RANGE_BATCH", base_params.model_dupe_cpu_range_batch});
+        std::vector<std::pair<std::string, const common_preset *>> secs;
+        for (const auto & kv : custom_presets) secs.push_back({kv.first, &kv.second});
+        std::sort(secs.begin(), secs.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        for (const auto & sec : secs) {
+            const std::string src = "router definition \"" + sec.first + "\"";
+            for (const auto & ep : envs) add_from(*sec.second, src, ep.first, ep.second);
+        }
+        for (const auto & ep : envs) add_from(global, "router definition \"[*]\"", ep.first, ep.second);
+        server_validate_kv_config(base_params, kv_surfaces);
+        server_kv_warn_no_affinity(base_params, kv_surfaces);
     }
 
     // cascade, apply global preset first
@@ -2873,6 +2901,12 @@ void server_models::release_session(const std::string & key) {
     if (it != mapping.end() && it->second.replicas[entry->replica_id].owner_hash == key) {
         it->second.replicas[entry->replica_id].owner_hash.clear();
     }
+}
+
+static void server_kv_warn_no_affinity(const common_params & params, const std::vector<kv_affinity_surface> & surfaces) {
+    if (params.kv_cpu_range.empty()) { return; }
+    for (const auto & sf : surfaces) { if (!sf.value.empty()) { return; } }
+    SRV_WRN("%s", "KV_CPU_RANGE is set but no inference CPU affinity is configured anywhere: KV persistence workers will compete with inference threads\n");
 }
 
 int server_models::place_replica(const std::string & name, const std::string & key, bool * out_reserved) {
