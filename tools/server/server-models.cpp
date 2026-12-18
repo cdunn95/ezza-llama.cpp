@@ -393,6 +393,22 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
     // render into a copy, the declared preset stays untouched
     common_preset rendered = preset;
     unset_reserved_args(rendered, false);
+    {
+        std::string mg;
+        if (rendered.get_option("LLAMA_ARG_MAIN_GPU", mg) && !mg.empty()) {
+            // a device name here cannot become the integer index the child parser expects;
+            // --device already designates the card, so drop the redundant option
+            bool uint_ok = mg[0] != '-' || mg.size() > 1;
+            if (uint_ok) {
+                for (char c : mg) {
+                    if (!isdigit((unsigned char) c)) { uint_ok = false; break; }
+                }
+            }
+            if (!uint_ok) {
+                rendered.unset_option("LLAMA_ARG_MAIN_GPU");
+            }
+        }
+    }
     rendered.set_option(ctx_preset, "LLAMA_ARG_HOST",  CHILD_ADDR);
     rendered.set_option(ctx_preset, "LLAMA_ARG_PORT",  std::to_string(port));
     rendered.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
@@ -432,6 +448,18 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
 }
 
 void server_model_meta::update_caps(const common_params & base) {
+    std::string mg;
+    if (preset.get_option("LLAMA_ARG_MAIN_GPU", mg) && !mg.empty()) {
+        bool uint_ok = mg[0] != '-' || mg.size() > 1;
+        if (uint_ok) {
+            for (char c : mg) {
+                if (!isdigit((unsigned char) c)) { uint_ok = false; break; }
+            }
+        }
+        if (!uint_ok) {
+            throw std::runtime_error("model " + name + ": --main-gpu must be an integer GPU index, got '" + mg + "'");
+        }
+    }
     // reset to the default so a failed refresh cannot keep old values
     architecture = server_model_architecture_json(false, false, false, {"text"});
     n_ctx_train  = 0;
@@ -1576,8 +1604,9 @@ int server_models::load(const std::string & name, const load_options & opts) {
         }
         std::vector<int> excluded;
         for (const auto & r : inst.replicas) {
-            if (sched->has_queue_entry(name, r.id)) {
-                excluded.push_back(r.id);
+            if (sched->has_queue_entry(name, r.id)
+                    || (r.last_exit_ms && ggml_time_ms() - r.last_exit_ms < 30000)) {
+                excluded.push_back(r.id); // queued or recently crashed: back off, place elsewhere
             }
         }
         rid = server_place_replica(inst.replicas, occupied, std::max(1, inst.meta.dupe_max), n_loaded, excluded);
@@ -1954,6 +1983,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             stopping_models.erase(server_replica_key(name, replica_id));
             return; // entry erased, or a newer instance took the replica
         }
+        it->second.replicas[replica_id].last_exit_ms = ggml_time_ms();
         // the dead replica owns no session anymore: parked requests fail their ticket check
         conv_models.forget_replica(name, replica_id);
         // a reserved device of this replica is free again (abandoned admission)

@@ -128,6 +128,7 @@ struct replica_t {
     json loaded_info = nullptr; // info reflected via /v1/models; download progress while DOWNLOADING
     json progress = nullptr;   // load or download progress info, if any
     int  exit_code = 0; // exit code of the replica process (only valid if is_failed())
+    int64_t last_exit_ms = 0; // time of the last child exit, for respawn backoff
     int  req_count = 0; // number of active proxied requests
     bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
     std::string owner_hash; // hashed session key of the owning session, "" = unassigned
