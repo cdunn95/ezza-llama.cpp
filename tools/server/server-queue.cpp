@@ -348,6 +348,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             time_last_task = std::min(now, time_last_task + (now - t_update_slots));
         }
 
+        // the tick runs every iteration, not only on the wait timeout: it must not starve
+        // under continuous task traffic
+        if (callback_tick) {
+            callback_tick();
+        }
+
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);

@@ -2,7 +2,10 @@ import glob
 import os
 import shutil
 import tempfile
+import threading
 import time
+
+import requests
 
 import pytest
 from utils import *
@@ -381,5 +384,61 @@ def test_cache_disk_dropped_save_retried():
 
     assert get_metric("drops_total") > drops_before
     assert len(cache_files()) == 0
+
+    server.stop()
+
+
+def scrape_hammer(stop: threading.Event) -> threading.Thread:
+    # dense /metrics polling: keeps the queue loop busy so the idle tick never fires
+    def hammer():
+        url = server.make_url("/metrics")
+        while not stop.is_set():
+            try:
+                requests.get(url, timeout=5)
+            except requests.RequestException:
+                pass
+
+    th = threading.Thread(target=hammer, daemon=True)
+    th.start()
+    return th
+
+
+def test_cache_disk_kv_sweep_under_continuous_load():
+    # the new-KV sweep trigger is keyed on inference activity, not the idle tick:
+    # dense /metrics polling must not starve it, deferrals are not drops
+    server.extra_env = {**server.extra_env, "KV_THREADS": "2"}
+    server.start()
+
+    process_prompt(PROMPT_A)
+
+    stop = threading.Event()
+    th = scrape_hammer(stop)
+    try:
+        assert wait_for_cache_files(1, timeout_seconds=30)
+        assert get_metric("drops_total") == 0
+    finally:
+        stop.set()
+        th.join()
+
+    server.stop()
+
+
+def test_cache_disk_kv_sweep_starvation_legacy_control():
+    # control: without the new-KV vars the sweep runs on the idle tick only, dense
+    # /metrics polling starves it; the saves resume once the polling stops
+    server.start()
+
+    process_prompt(PROMPT_A)
+
+    stop = threading.Event()
+    th = scrape_hammer(stop)
+    try:
+        time.sleep(6)
+        assert len(cache_files()) == 0
+    finally:
+        stop.set()
+        th.join()
+
+    assert wait_for_cache_files(1, timeout_seconds=30)
 
     server.stop()

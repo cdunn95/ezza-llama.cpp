@@ -49,6 +49,7 @@ private:
     std::function<void(void)>                 callback_update_slots;
     std::function<void(int64_t)>              callback_slot_reset; // arg: t_slot_reset_req_us
     std::function<void(void)>                 callback_idle;
+    std::function<void(void)>                 callback_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -164,6 +165,13 @@ public:
     // per second, not holding mutex_tasks; e.g. the periodic prompt cache durability sweep
     void on_idle(std::function<void()> callback) {
         callback_idle = std::move(callback);
+    }
+
+    // Register the function run on the loop thread once per loop iteration, after
+    // update_slots, not holding mutex_tasks; unlike on_idle it also runs while tasks keep
+    // arriving; e.g. the sweep trigger that must not starve under continuous task traffic
+    void on_tick(std::function<void()> callback) {
+        callback_tick = std::move(callback);
     }
 
 private:

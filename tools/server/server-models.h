@@ -269,6 +269,12 @@ static inline bool kv_parse_range_local(const std::string & v, bool (&m)[GGML_MA
     return true;
 }
 
+// true when any new-KV placement var is set: the inference-priority scheduling
+// (sweep deferral gate, permit coordination) activates, legacy configs are untouched
+static inline bool server_kv_new_config(const common_params & params) {
+    return !params.kv_cpu_range.empty() || !params.kv_cpu_strict.empty() || !params.kv_threads.empty();
+}
+
 // KV coordination validation surfaces: one entry per configured inference-affinity source
 struct kv_affinity_surface {
     std::string source; // provenance label: ".env" or router definition "<section>"

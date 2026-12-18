@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-cache-disk.h"
+#include "server-models.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -1201,11 +1202,21 @@ private:
             return;
         }
 
+        // under new-KV configs the sweep defers while inference is running, deferring
+        // keeps no state, the next trigger retries it
+        if (server_kv_new_config(params_base)) {
+            for (const auto & slot : slots) {
+                if (slot.is_processing()) {
+                    return;
+                }
+            }
+        }
+
         if (!prompt_cache->disk->is_idle(params_base.cache_disk_idle_seconds)) {
             return;
         }
 
-        // the idle tick is ~1s, the sweep does not need to run that often
+        // the trigger can run often, the sweep does not need to run that often
         constexpr int64_t sweep_min_interval_ms = 5000;
 
         const int64_t t_now_ms = ggml_time_ms();
@@ -1813,6 +1824,13 @@ private:
         queue_tasks.on_idle([this]() {
             sweep_prompt_cache_to_disk();
         });
+        if (server_kv_new_config(params_base)) {
+            // the idle tick starves under continuous task traffic (e.g. /metrics scrapes):
+            // the tick trigger checks inference activity every iteration instead
+            queue_tasks.on_tick([this]() {
+                sweep_prompt_cache_to_disk();
+            });
+        }
         queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
             // the router handed the session ownership to another session: publish the
             // idle slots' state to the prompt cache, then clear the slots for the

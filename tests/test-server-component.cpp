@@ -1644,6 +1644,21 @@ static void test_kv_coordination_validation(testing & t) {
     { auto p = base; p.kv_cpu_range = "16-19"; server_validate_kv_config(p, {}); t.assert_true("warn-noop", true); }
 }
 
+static void test_kv_new_config_activation(testing & t) {
+    // the inference-priority scheduling activates when any new-KV var is set,
+    // all-unset stays on the byte-for-byte legacy path
+    common_params base;
+    t.assert_true("all unset", !server_kv_new_config(base));
+    { auto p = base; p.kv_cpu_range = "0-3";                                t.assert_true("range", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "0";                                 t.assert_true("strict 0", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "1";                                 t.assert_true("strict 1", server_kv_new_config(p)); }
+    { auto p = base; p.kv_threads = "2";                                    t.assert_true("threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_threads = "2";            t.assert_true("range+threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "1"; p.kv_threads = "2";             t.assert_true("strict+threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_cpu_strict = "1";         t.assert_true("range+strict", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_cpu_strict = "1"; p.kv_threads = "2"; t.assert_true("all set", server_kv_new_config(p)); }
+}
+
 static void test_router_tracker_death_cause(testing & t) {
     using cause_t = server_models::conv_model_tracker::ticket_death;
     server_models::conv_model_tracker tracker;
@@ -1721,6 +1736,7 @@ int main(int argc, char ** argv) {
     t.test("router_tracker",        test_router_tracker);
     t.test("router_tracker_death_cause", test_router_tracker_death_cause);
     t.test("kv_coordination_validation", test_kv_coordination_validation);
+    t.test("kv_new_config_activation", test_kv_new_config_activation);
 
     return t.summary();
 }
