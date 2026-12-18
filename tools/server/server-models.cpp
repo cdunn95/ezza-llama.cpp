@@ -2422,7 +2422,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 break; // the explicit replica vanished, caller reports "not running"
             }
             // rid < 0 with no ready replica: stay in line for a load to bring one up
-            const int target_id = rep ? rep->id : -1;
+            int target_id = rep ? rep->id : -1;
             // with no ready replica a load in progress is only visible as LOADING: keep
             // waiting on it instead of falling through to the UNLOADED break below
             server_model_status status = SERVER_MODEL_STATUS_UNLOADED;
@@ -2450,7 +2450,16 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 continue;
             }
             if (status == SERVER_MODEL_STATUS_LOADED || status == SERVER_MODEL_STATUS_SLEEPING) {
-                if (status == SERVER_MODEL_STATUS_LOADED && rep->req_count > 0 && rep->id != reserved_id) {
+                // a waiter holding a reservation on a ready replica proceeds on it even when
+                // the picked target is busy: its own spawn is the fresh slot
+                if (reserved_id >= 0 && reserved_id != target_id) {
+                    auto rres = mapping.find(name);
+                    if (rres != mapping.end() && rres->second.replicas[reserved_id].is_ready_or_sleep()
+                            && rres->second.replicas[reserved_id].req_count > 0) {
+                        target_id = reserved_id;
+                    }
+                }
+                if (status == SERVER_MODEL_STATUS_LOADED && rep->req_count > 0 && target_id != reserved_id) {
                     // busy: wait for it to go idle, on this replica when explicit
                     if (!queued) {
                         sched->join(lk, name, rid);
@@ -2509,9 +2518,12 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             }
 
             // our turn: no replica is ready for us and we have not started a load of our
-            // own; another replica's in-flight load must not block a pool request (rep null)
-            // from claiming its own spawn, the capacity and pool gates still apply
-            if ((status == SERVER_MODEL_STATUS_UNLOADED || (status == SERVER_MODEL_STATUS_LOADING && !rep))
+            // own; another replica's in-flight load, or a busy ready replica standing in the
+            // way of a pool request (rid < 0), must not block its own spawn: the capacity
+            // and pool gates still apply, the busy wait stays the fallback when they refuse
+            if ((status == SERVER_MODEL_STATUS_UNLOADED
+                    || (status == SERVER_MODEL_STATUS_LOADING && !rep)
+                    || (status == SERVER_MODEL_STATUS_LOADED && rep != nullptr && rep->req_count > 0 && rid < 0))
                     && !did_load && sched->try_claim(lk, name, rid)) {
                 lk.unlock();
                 bool ok = true;

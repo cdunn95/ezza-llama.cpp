@@ -979,8 +979,8 @@ bool server_models_sched::eviction_can_resolve(const std::map<std::string, size_
 
 bool server_models_sched::pool_destination_available(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
     check_lock(lk);
-    if (replica_id <= 0) {
-        return false;
+    if (replica_id == 0) {
+        return false; // the original replica is admitted against its own device, not the pool
     }
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || it->second.meta.dupe_devices.empty()) {
