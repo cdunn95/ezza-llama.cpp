@@ -1620,6 +1620,30 @@ static void test_router_tracker(testing & t) {
     t.assert_true("other model kept", tracker.lookup("c").has_value());
 }
 
+static void test_kv_coordination_validation(testing & t) {
+    auto expect_err = [&t](const char * name, common_params p, std::vector<kv_affinity_surface> s, const std::string & msg) {
+        std::string got; bool threw = false;
+        try { server_validate_kv_config(p, s); } catch (const std::invalid_argument & e) { threw = true; got = e.what(); }
+        t.assert_true(std::string(name) + " throws", threw);
+        t.assert_true(std::string(name) + " exact", got == msg);
+    };
+    common_params base;
+    server_validate_kv_config(base, {});
+    t.assert_true("compat no-op", true);
+    { auto p = base; p.kv_cpu_range = "7-0"; expect_err("malformed", p, {}, "KV_CPU_RANGE is malformed or reversed: '7-0'"); }
+    { auto p = base; p.kv_cpu_range = "400-405"; expect_err("unavail", p, {}, "KV_CPU_RANGE references unavailable CPU(s): 400-405"); }
+    { auto p = base; p.kv_cpu_range = "24-27"; expect_err("24-27", p, {}, "KV_CPU_RANGE references unavailable CPU(s): 24-27"); }
+    { auto p = base; p.kv_cpu_strict = "2"; expect_err("strict", p, {}, "KV_CPU_STRICT must be 0 or 1"); }
+    { auto p = base; p.kv_cpu_strict = "1"; expect_err("strict-norange", p, {}, "KV_CPU_STRICT requires KV_CPU_RANGE (strict needs a range to bind)"); }
+    { auto p = base; p.kv_threads = "0"; expect_err("threads", p, {}, "KV_THREADS must be positive"); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_threads = "5"; expect_err("over-popcount", p, {}, "KV_THREADS (5) exceeds the CPU count of KV_CPU_RANGE (4)"); }
+    { auto p = base; p.kv_cpu_range = "10-15"; expect_err("tmplA", p, {{"router definition \"engineer\"", "CPU_RANGE", "6-11"}}, "ERROR: CPU affinity overlap detected in router definition \"engineer\": CPU_RANGE=6-11 conflicts with KV_CPU_RANGE=10-15. Overlapping logical CPUs: 10-11. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "12-19"; expect_err("tmplB", p, {{".env", "CPU_RANGE", "0-15"}}, "ERROR: CPU affinity overlap detected in .env: CPU_RANGE=0-15 conflicts with KV_CPU_RANGE=12-19. Overlapping logical CPUs: 12-15. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "18-19"; expect_err("tmplC", p, {{"router definition \"orchestrator\"", "CPU_RANGE_BATCH", "16-19"}}, "ERROR: CPU affinity overlap detected in router definition \"orchestrator\": CPU_RANGE_BATCH=16-19 conflicts with KV_CPU_RANGE=18-19. Overlapping logical CPUs: 18-19. Batch inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "10-15"; expect_err("mask", p, {{".env", "CPU_MASK", "0xC00"}}, "ERROR: CPU affinity overlap detected in .env: CPU_MASK=0xC00 conflicts with KV_CPU_RANGE=10-15. Overlapping logical CPUs: 10-11. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "16-19"; server_validate_kv_config(p, {}); t.assert_true("warn-noop", true); }
+}
+
 static void test_router_tracker_death_cause(testing & t) {
     using cause_t = server_models::conv_model_tracker::ticket_death;
     server_models::conv_model_tracker tracker;
@@ -1696,6 +1720,7 @@ int main(int argc, char ** argv) {
     t.test("router_session_key",    test_router_session_key);
     t.test("router_tracker",        test_router_tracker);
     t.test("router_tracker_death_cause", test_router_tracker_death_cause);
+    t.test("kv_coordination_validation", test_kv_coordination_validation);
 
     return t.summary();
 }
