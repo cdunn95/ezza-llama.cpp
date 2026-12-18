@@ -164,6 +164,16 @@ int server_place_replica(const std::vector<replica_t> & replicas,
                          int dupe_max, size_t n_loaded,
                          const std::vector<int> & excluded = {});
 
+// effective dupe candidate set: the model device as the implicit first entry, then the pool, deduped in order
+std::vector<std::string> server_effective_dupe_devices(const std::string & own_device,
+                                                       const std::vector<std::string> & dupe_devices);
+
+// rule-(a): no explicit max -> one instance per effective device.
+// rule-(b): explicit max above the effective set with a pool and n_parallel<=1 -> throw.
+int server_resolve_dupe_max(bool max_specified, int max_value,
+                            const std::vector<std::string> & effective_devices,
+                            bool pool_present, int n_parallel, const std::string & model_name);
+
 // a download that never finished: the tag it was asked under, the sidecar kinds it
 // pulls and the partial files its plan writes
 struct server_unfinished_download {

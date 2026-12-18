@@ -1468,6 +1468,45 @@ static void test_router_place_replica(testing & t) {
     t.assert_equal("dupe_max reached", server_place_replica(reps, { "D0", "D1" }, 2, 2), -1);
 }
 
+static void test_router_dupe_effective_max(testing & t) {
+    // effective set: the model device is the implicit first entry, then the pool, deduped in order
+    std::vector<std::string> eff = server_effective_dupe_devices("ROCm1", { "ROCm2", "ROCm3", "ROCm4", "ROCm5", "ROCm6", "ROCm7" });
+    t.assert_equal("owner example effective size", (size_t) 7, eff.size());
+    t.assert_equal("device is implicit first", std::string("ROCm1"), eff[0]);
+    t.assert_equal("pool tail preserved", std::string("ROCm7"), eff[6]);
+
+    // a device repeated in the pool is not duplicated
+    t.assert_equal("device deduped with pool", (size_t) 2, server_effective_dupe_devices("ROCm1", { "ROCm1", "ROCm2" }).size());
+
+    // no device and no pool -> empty set
+    t.assert_equal("empty effective set", (size_t) 0, server_effective_dupe_devices("", {}).size());
+
+    // rule-(a): no explicit max -> one instance per effective device
+    t.assert_equal("rule-a owner example -> 7", 7, server_resolve_dupe_max(false, 1, eff, true, 1, "m"));
+    t.assert_equal("rule-a empty set -> 1", 1, server_resolve_dupe_max(false, 1, {}, true, 1, "m"));
+
+    // rule-(b): explicit max above the effective set with a pool throws at n_parallel<=1
+    bool thrown = false;
+    try { server_resolve_dupe_max(true, 8, eff, true, 1, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b over capacity throws", thrown);
+
+    // rule-(b): max equal to the effective set is allowed
+    thrown = false;
+    try { server_resolve_dupe_max(true, 7, eff, true, 1, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b at capacity allowed", !thrown);
+
+    // rule-(b): n_parallel>1 exempts the throw
+    thrown = false;
+    try { server_resolve_dupe_max(true, 8, eff, true, 2, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b parallel exempts throw", !thrown);
+
+    // rule-(b): without a pool a max-only config keeps its value, never throws
+    thrown = false;
+    int kept = server_resolve_dupe_max(true, 3, {}, false, 1, "m");
+    t.assert_true("rule-b no pool no throw", !thrown);
+    t.assert_equal("rule-b no pool keeps max", 3, kept);
+}
+
 static void test_router_queue_protected(testing & t) {
     // an exact (model, replica) entry protects only that replica
     std::vector<server_queue_entry_ref> q1 = { { "A", 2 } };
@@ -2591,6 +2630,7 @@ int main(int argc, char ** argv) {
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
     t.test("router_victim_order",   test_router_victim_order);
     t.test("router_place_replica",  test_router_place_replica);
+    t.test("router_dupe_effective_max", test_router_dupe_effective_max);
     t.test("router_queue_protected", test_router_queue_protected);
     t.test("router_pool_device_select", test_router_pool_device_select);
     t.test("router_memory_deficit", test_router_memory_deficit);

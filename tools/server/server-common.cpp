@@ -18,6 +18,7 @@
 #include <cmath>
 #include <filesystem>
 #include <random>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <limits>
@@ -2468,6 +2469,38 @@ int server_place_replica(const std::vector<replica_t> & replicas,
         }
     }
     return -1;
+}
+
+// effective dupe candidate set: the model device as the implicit first entry, then the pool, deduped in order
+std::vector<std::string> server_effective_dupe_devices(const std::string & own_device,
+                                                       const std::vector<std::string> & dupe_devices) {
+    std::vector<std::string> effective;
+    std::set<std::string> seen;
+    if (!own_device.empty() && seen.insert(own_device).second) {
+        effective.push_back(own_device);
+    }
+    for (const auto & dev : dupe_devices) {
+        if (seen.insert(dev).second) {
+            effective.push_back(dev);
+        }
+    }
+    return effective;
+}
+
+// rule-(a): no explicit max -> one instance per effective device.
+// rule-(b): explicit max above the effective set with a pool and n_parallel<=1 -> throw.
+int server_resolve_dupe_max(bool max_specified, int max_value,
+                            const std::vector<std::string> & effective_devices,
+                            bool pool_present, int n_parallel, const std::string & model_name) {
+    if (!max_specified) {
+        return (int) std::max<size_t>(1, effective_devices.size());
+    }
+    if (pool_present && (size_t) max_value > effective_devices.size() && n_parallel <= 1) {
+        throw std::runtime_error("model '" + model_name + "': model-dupe-max " + std::to_string(max_value)
+                + " exceeds the effective device set of " + std::to_string(effective_devices.size())
+                + " (model device + model-dupe-device), lower the max, add devices, or raise --parallel above 1");
+    }
+    return max_value;
 }
 
 int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates) {

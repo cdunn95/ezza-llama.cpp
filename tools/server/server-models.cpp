@@ -596,10 +596,10 @@ void server_models::ensure_ggml_backends() {
 
 // the per-model INI keys are the only activation path; the device pool serves additional replicas
 void server_models::resolve_dupe_settings(server_model_meta & meta) {
-    meta.dupe_max                = 1; // the router-global value is ignored, only the preset enables dupes
     meta.dupe_sleep_idle_seconds = base_params.model_dupe_sleep_idle_seconds;
 
     std::string val;
+    bool max_specified = false;
     if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_MAX", val)) {
         try {
             meta.dupe_max = std::stoi(val);
@@ -609,6 +609,9 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
         if (meta.dupe_max < 1) {
             throw std::runtime_error("model '" + meta.name + "': model-dupe-max must be >= 1");
         }
+        max_specified = true;
+    } else {
+        meta.dupe_max = 1; // provisional, rule-(a) below raises it to the effective device set size
     }
     if (meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS", val)) {
         try {
@@ -639,6 +642,12 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
         }
         meta.dupe_devices = list;
     }
+
+    // effective set = model device (implicit first) + pool, deduped; rule-(a)/(b) pick dupe_max from it
+    std::vector<std::string> effective_devices = server_effective_dupe_devices(meta.own_device, meta.dupe_devices);
+    meta.dupe_max = server_resolve_dupe_max(max_specified, meta.dupe_max, effective_devices,
+                                            !meta.dupe_devices.empty(), base_params.n_parallel, meta.name);
+
     if (base_params.model_dupe_min > meta.dupe_max) {
         SRV_WRN("model '%s': global --model-dupe-min %d exceeds its max %d, warm protection clamped to the max\n",
                 meta.name.c_str(), base_params.model_dupe_min, meta.dupe_max);
