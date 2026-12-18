@@ -1537,15 +1537,15 @@ std::vector<server_model_view> server_models::get_all_views() {
     return result;
 }
 
-void server_models::load(const std::string & name) {
-    load(name, load_options{});
+int server_models::load(const std::string & name) {
+    return load(name, load_options{});
 }
 
-void server_models::load(const std::string & name, const load_options & opts) {
+int server_models::load(const std::string & name, const load_options & opts) {
     // download children never use replicas: they run on replica 0
     if (opts.custom_meta.has_value()) {
         load_replica(name, 0, opts);
-        return;
+        return 0;
     }
     if (!has_model(name)) {
         throw std::runtime_error("model name=" + name + " is not found");
@@ -1595,9 +1595,10 @@ void server_models::load(const std::string & name, const load_options & opts) {
     }
     if (rid < 0) {
         SRV_INF("model %s is not ready\n", name.c_str());
-        return;
+        return -1;
     }
     load_replica(name, rid, opts);
+    return rid;
 }
 
 void server_models::load_replica(const std::string & name, int replica_id, const load_options & opts) {
@@ -2527,14 +2528,21 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     && !did_load && sched->try_claim(lk, name, rid)) {
                 lk.unlock();
                 bool ok = true;
+                int placed_id = -1;
                 try {
                     SRV_INF("slot available, loading queued model name=%s\n", name.c_str());
                     if (rid >= 0) {
                         load_replica(name, rid, load_options{});
+                        // a lost race for the slot leaves the replica UNLOADED: not a load
+                        placed_id = mapping[name].replicas[rid].status == SERVER_MODEL_STATUS_UNLOADED ? -1 : rid;
+                        ok = placed_id >= 0;
                     } else {
-                        load(name);
+                        placed_id = load(name);
+                        ok = placed_id >= 0;
                     }
-                    did_load = true;
+                    if (ok) {
+                        did_load = true;
+                    }
                 } catch (const std::exception & e) {
                     // lost a race for the slot, stay in line and retry; pool exhaustion is
                     // transient, the retry cycle would spam the log with it
@@ -2546,7 +2554,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     ok = false;
                 }
                 lk.lock();
-                sched->claim_done(lk, name, rid);
+                sched->claim_done(lk, name, rid, ok);
                 if (ok && reserved_id < 0) {
                     // hold the slot from the moment the load lands, even while the child is
                     // still LOADING: a waiter woken by the ready notify must not snatch it
@@ -2554,7 +2562,8 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     if (rit != mapping.end()) {
                         for (auto & r : rit->second.replicas) {
                             if ((r.status == SERVER_MODEL_STATUS_LOADING || r.status == SERVER_MODEL_STATUS_LOADED)
-                                    && r.req_count == 0 && (rid < 0 || r.id == rid)) {
+                                    && r.req_count == 0 && (placed_id >= 0 ? r.id == placed_id
+                                    : (rid < 0 || r.id == rid))) {
                                 r.req_count++;
                                 reserved_id = r.id;
                                 if (out_replica) {
@@ -2596,7 +2605,9 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     if (out_replica) {
         auto it = mapping.find(name);
         if (it != mapping.end()) {
-            const auto * rep = pick_target_replica(it->second, rid);
+            // the reserved replica is the authoritative assignment once a load landed
+            const auto * rep = reserved_id >= 0 && it->second.replicas[reserved_id].is_ready_or_sleep()
+                    ? &it->second.replicas[reserved_id] : pick_target_replica(it->second, rid);
             if (rep) {
                 // the reservation must sit on the replica the caller is handed back
                 if (reserved_id >= 0 && reserved_id != rep->id) {
@@ -2612,6 +2623,10 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 *out_replica = reserved_id;
             }
         }
+    }
+
+    if (out_replica) {
+        SRV_INF("served model=%s replica=%d reserved=%d\n", name.c_str(), *out_replica, reserved_id);
     }
 
     if (out_reserved) {

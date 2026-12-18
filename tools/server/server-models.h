@@ -646,8 +646,8 @@ public:
 
     // load and unload model instances
     // these functions are thread-safe
-    void load(const std::string & name);
-    void load(const std::string & name, const load_options & opts);
+    int  load(const std::string & name);
+    int  load(const std::string & name, const load_options & opts);
     // spawn one replica of a model; the body of the per-replica load path
     void load_replica(const std::string & name, int replica_id, const load_options & opts);
     void unload(const std::string & name);

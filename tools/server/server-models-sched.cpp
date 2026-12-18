@@ -263,28 +263,41 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
             break;
         }
     }
-    if (target == nullptr || target->replica_id != replica_id) {
+    // a denied claim is logged at most once per 2 s per (model, replica, reason) so a blocked
+    // wave stays attributable without spamming the 200 ms retry cycle; callers hold the lock
+    auto deny = [&](const char * reason) {
+        static std::map<std::string, int64_t> deny_ts;
+        int64_t now = ggml_time_ms();
+        std::string key = model_id + "#" + std::to_string(replica_id) + reason;
+        if (now - deny_ts[key] > 2000) {
+            deny_ts[key] = now;
+            SRV_INF("claim refused model=%s rid=%d reason=%s\n", model_id.c_str(), replica_id, reason);
+        }
         return false;
+    };
+    if (target == nullptr || target->replica_id != replica_id) {
+        return deny(target == nullptr ? "no-entry" : "entry-mismatch");
     }
     if (!has_capacity(lk)) {
-        return false;
+        return deny("capacity");
     }
     if (memory_enabled() && limits_exceeded(lk, model_id, replica_id, /* verbose */ false)) {
         // a pool replica may be admitted on a free eligible destination: its admissibility
         // follows the destination device, not the unplaced state
         if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
-            return false;
+            return deny("memory-pool");
         }
     }
     target->loading = true;
     return true;
 }
 
-void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id) {
+void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok) {
     check_lock(lk);
     for (auto it = queue.begin(); it != queue.end(); ++it) {
         if (it->model_id == model_id && it->replica_id == replica_id) {
             it->loading = false; // the attempt ended, the next waiter of the entry may claim
+            it->landed  = it->landed || ok; // a landed load is not outstanding slot demand
             return;
         }
     }
@@ -318,6 +331,9 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
         }
         if (rep && rep->is_ready_or_sleep()) {
             continue;
+        }
+        if (e.landed) {
+            continue; // a load landed for this entry: no further slot demand from its waiters
         }
         if (!e.loading) {
             n_needed++;

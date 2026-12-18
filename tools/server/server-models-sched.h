@@ -157,9 +157,10 @@ struct server_models_sched {
     // the shared capacity and pool gates pass; a loading entry ahead does not block the claim
     bool try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
 
-    // the attempt ended, success or failure alike: the entry is back in line for the next
-    // waiter, while its presence still protects the model from victim picks until they leave
-    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
+    // the attempt ended: loading clears on both outcomes; on success the entry is marked
+    // landed so tick() stops counting its waiters as slot demand, the entry still protects
+    // the model from victim picks until its waiters leave
+    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok);
 
     // evict idle models while queued requests outnumber the slots that are free or being freed
     // never blocks, so it is safe from any thread
@@ -224,6 +225,7 @@ struct server_models_sched {
         int  replica_id; // -1 = any replica of model_id
         int  n_waiters;  // requests waiting for this entry
         bool loading;    // one of the waiters is doing the load right now
+        bool landed = false; // a load landed for this entry: no further slot demand
     };
 
     struct device_memory_t {
