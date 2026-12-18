@@ -181,6 +181,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | env only: `LLAMA_PERSISTENT_KV_SAVE_ON_EXIT` | save prompts to disk on graceful exit (default: enabled) |
 | env only: `LLAMA_PERSISTENT_KV_MIN_FREE_MB` | skip the disk write when free disk space is below this (default: 0, 0 = off) |
 | env only: `LLAMA_PERSISTENT_KV_TTL_SECONDS` | delete disk cache files older than this (default: 0, 0 = off) |
+| env only: `KV_CPU_RANGE` | CPU pool for persistence workers, e.g. 19-23; validated at startup, an unavailable CPU or an overlap with the configured inference CPU affinity fails startup |
+| env only: `KV_CPU_STRICT` | 1 pins each persistence worker to its permit CPU, requires KV_CPU_RANGE (default: unset) |
+| env only: `KV_THREADS` | global cap of active persistence workers across all children, must be positive, at most the CPU count of KV_CPU_RANGE when that is set (default: unset, cap = the range CPU count) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
@@ -254,7 +257,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--model-dupe-min N` | for router server, keep at least N replicas loaded; they are never evicted or sleep-slept (default: 0, 0 = on demand); clamped per model to its dupe-max<br/>(env: LLAMA_ARG_MODEL_DUPE_MIN) |
 | `--model-dupe-affinity 0\|1` | for router server, session affinity placement (default: enabled)<br/>(env: LLAMA_ARG_MODEL_DUPE_AFFINITY) |
 | `--model-dupe-eviction POLICY` | for router server, replica eviction policy (default: lru, the only policy implemented in this version)<br/>(env: LLAMA_ARG_MODEL_DUPE_EVICTION) |
-| `--model-dupe-queue-timeout SECONDS` | for router server, seconds a queued request waits before it fails with 503 (default: 0, 0 = no timeout)<br/>(env: LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT) |
+| `--model-dupe-queue-timeout SECONDS` | for router server, seconds a queued request waits before it fails with 503 (default: 0, 0 = no timeout); the model-dupe-queue-timeout preset key overrides this per model when positive<br/>(env: LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT) |
 | `--model-dupe-session-header NAME` | for router server, request header carrying the session id (default: x-conversation-id); the value is length-limited and hashed server-side, the raw value is never stored or logged<br/>(env: LLAMA_ARG_MODEL_DUPE_SESSION_HEADER) |
 | `--model-dupe-affinity-ttl SECONDS` | for router server, seconds before a session affinity entry expires and releases its owner binding (default: -1, -1 = disabled)<br/>(env: LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL) |
 | `--model-dupe-sleep-idle-seconds SECONDS` | for router server, seconds of per-replica idleness after which the router puts the replica to sleep, keeping its session ownership (default: -1, -1 = disabled); the model-dupe-sleep-idle-seconds preset key overrides this per model<br/>(env: LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS) |
@@ -2304,7 +2307,7 @@ Each replica runs on its designated device, which is rendered into the child arg
 
 Before an owned replica's context is released (eviction or sleep), its state is persisted through the session store so a re-placed session can be restored. The restore record is router metadata that only says a persist record exists; the reusable cache state lives in the child's own prompt cache tiers, so the record is not proof of GPU cache residency. A session rejoining a slept replica logs `session restore record for model=... replica=... owner=[...]` and increments `router_session_restore_total`.
 
-With `--model-dupe-sleep-idle-seconds`, the router puts an idle replica to sleep itself; the child wakes on the next request to it and ownership is kept. Per-replica child args (`--device`, `--model-dupe-cpu-range`) apply to that child only; router-level `--model-dupe-*` knobs are never forwarded to children. Without a session header, or with an effective dupe-max of 1, behavior is identical to the pre-existing router.
+With `--model-dupe-sleep-idle-seconds`, the router puts an idle replica to sleep itself; the child wakes on the next request to it and ownership is kept. Per-replica child args (`--device`, `--model-dupe-cpu-range`) apply to that child only; a spawned replica's `--spec-draft-device` follows its assigned target device when present; router-level `--model-dupe-*` knobs are never forwarded to children. Without a session header, or with an effective dupe-max of 1, behavior is identical to the pre-existing router.
 
 Log lines cover these paths: `spawn_config` prints the rendered device config of each child, `admission_failed` (debug log) prints the accounting state behind a failed admission decision, and the `ownership swap model=... replica=... from_owner=[...] to_owner=[...] device=[...]` and `session restore record` lines use hashed session keys only.
 
@@ -2681,6 +2684,8 @@ Prompts dropped from the RAM cache are staged into a bounded write queue and wri
 Each file records a compatibility fingerprint: state format version, model, mmproj, draft model, LoRA adapters and scales, control vectors, KV cache types and RoPE settings. If any of these change, old files are never loaded; they only count toward the size limit until removed. Sections are CRC-checked; a corrupt file is removed instead of loaded.
 
 Housekeeping: the directory size is capped by `--cache-disk-max-size` (oldest files removed first); `LLAMA_PERSISTENT_KV_TTL_SECONDS` can delete files by age; `LLAMA_PERSISTENT_KV_MIN_FREE_MB` skips writes on a nearly full disk; the write queue drops new states when over its `LLAMA_PERSISTENT_KV_RAM_MB` staging budget. Progress is exported in the `/metrics` counters and gauges (`llamacpp:prompt_cache_disk_*`).
+
+Worker placement: `KV_CPU_RANGE` reserves a CPU pool for the persistence workers (e.g. 19-23), `KV_CPU_STRICT=1` pins each worker to its permit CPU and requires the range, and `KV_THREADS` caps the active workers globally across all children (default: the range CPU count). Startup validation rejects a range with unavailable CPUs or an overlap with any configured inference CPU affinity; without any inference affinity configured it only warns that the workers compete with inference threads. With all three unset the disk cache runs on the legacy path, behavior unchanged.
 
 ## More examples
 
