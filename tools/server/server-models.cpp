@@ -3124,6 +3124,9 @@ void server_models::command_replica_sleep(const std::string & name, const replic
     monitor->sleep(name, rep.id);
 }
 
+// min gap between sleep commands per replica; a stalled child that never acks would otherwise be re-sent every tick
+static constexpr int64_t SLEEP_SEND_COOLDOWN_MS = 30 * 1000;
+
 void server_models::dupe_sleep_loop() {
     while (!dupe_sleep_stop.load()) {
         std::unique_lock<std::mutex> lk(mutex);
@@ -3158,7 +3161,11 @@ void server_models::dupe_sleep_loop() {
                 if (now - rep.last_active <= idle_ms) {
                     continue;
                 }
+                if (now - rep.sleep_sent_ms < SLEEP_SEND_COOLDOWN_MS) {
+                    continue;
+                }
                 command_replica_sleep(name, rep);
+                rep.sleep_sent_ms = now;
             }
         }
     }

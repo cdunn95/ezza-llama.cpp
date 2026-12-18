@@ -133,6 +133,7 @@ struct replica_t {
     bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
     std::string owner_hash; // hashed session key of the owning session, "" = unassigned
     int64_t last_respawn_ms = 0; // crash re-spawn backoff for --model-dupe-min
+    int64_t sleep_sent_ms = 0; // last sleep command sent to this replica, for send cooldown
 
     bool is_ready() const {
         return status == SERVER_MODEL_STATUS_LOADED;
