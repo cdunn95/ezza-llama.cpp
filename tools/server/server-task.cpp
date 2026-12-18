@@ -1656,6 +1656,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Disk prompt cache: Number of writes dropped by the bounded write queue",
             (double) cache_disk.n_writes_dropped
         }, {
+            "prompt_cache_disk_deferrals_total",
+            "Disk prompt cache: Number of writes deferred by the permit capacity, re-queued not lost",
+            (double) cache_disk.n_writes_deferred
+        }, {
             "prompt_cache_disk_crc_errors_total",
             "Disk prompt cache: Number of file sections rejected by the CRC",
             (double) cache_disk.n_crc_errors

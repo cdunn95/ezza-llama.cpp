@@ -385,11 +385,11 @@ struct server_kv_permit_pool::impl {
         close(fd);
     }
 
-    bool do_acquire(int i, bool blocking) {
+    bool do_acquire(int i, bool blocking, const std::atomic<bool> * abort) {
         if (!ok) {
             return true; // coordination unavailable, do not block the caller
         }
-        if (shutdown_flag()) {
+        if (shutdown_flag() || (abort && abort->load(std::memory_order_relaxed))) {
             return false;
         }
 
@@ -400,6 +400,10 @@ struct server_kv_permit_pool::impl {
 
         for (;;) {
             if (shutdown_flag()) {
+                set_ticket_state(i, ticket, TICKET_PRUNED);
+                return false;
+            }
+            if (abort && abort->load(std::memory_order_relaxed)) {
                 set_ticket_state(i, ticket, TICKET_PRUNED);
                 return false;
             }
@@ -468,12 +472,12 @@ server_kv_permit_pool::~server_kv_permit_pool() {
 #endif
 }
 
-bool server_kv_permit_pool::acquire(int slot) {
+bool server_kv_permit_pool::acquire(int slot, const std::atomic<bool> * abort) {
 #if defined(__linux__)
     if (!d || slot < 0 || slot >= n_slots_) {
         return true;
     }
-    bool r = d->do_acquire(slot, true);
+    bool r = d->do_acquire(slot, true, abort);
     if (r) {
         n_acquired_++;
     } else {
@@ -485,12 +489,12 @@ bool server_kv_permit_pool::acquire(int slot) {
 #endif
 }
 
-bool server_kv_permit_pool::try_acquire(int slot) {
+bool server_kv_permit_pool::try_acquire(int slot, const std::atomic<bool> * abort) {
 #if defined(__linux__)
     if (!d || slot < 0 || slot >= n_slots_) {
         return true;
     }
-    bool r = d->do_acquire(slot, false);
+    bool r = d->do_acquire(slot, false, abort);
     if (r) {
         n_acquired_++;
     } else {

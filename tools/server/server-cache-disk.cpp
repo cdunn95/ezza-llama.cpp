@@ -230,6 +230,12 @@ server_prompt_cache_disk::server_prompt_cache_disk(const server_prompt_cache_dis
 
     t_last_activity = ggml_time_us();
 
+    // M7: P = KV_THREADS when set, else popcount of the range (rev E 3.5)
+    const int n_permits = params.kv_threads > 0 ? params.kv_threads : (int) params.kv_cpus.size();
+    if (n_permits > 0) {
+        permits = std::make_unique<server_kv_permit_pool>(params.dir, params.kv_cpus, params.kv_strict, n_permits);
+    }
+
     const int n_threads = std::max(1, std::min(8, params.io_threads));
     for (int i = 0; i < n_threads; i++) {
         writers.push_back(std::thread([this] { writer_loop(); }));
@@ -983,10 +989,39 @@ void server_prompt_cache_disk::writer_loop() {
 
     for (;;) {
         size_t batch_size = 0;
+        std::function<void()> handoff;
 
         {
             std::unique_lock<std::mutex> lk(mutex);
             cv.wait_for(lk, std::chrono::seconds(1), [this] { return stopping.load(); });
+
+            // M7: the queued handoffs run one at a time, they gate the serving dispatch
+            if (handoff_cancel) {
+                // sleep/exit: the sync save loop covers the queued handoffs
+                if (!handoffs.empty()) {
+                    n_handoffs_in_flight.fetch_sub((int) handoffs.size());
+                    handoffs.clear();
+                    cv.notify_all();
+                }
+            } else if (!handoff_busy && !handoffs.empty()) {
+                handoff = std::move(handoffs.front());
+                handoffs.pop_front();
+                handoff_busy = true;
+            }
+        }
+
+        if (handoff) {
+            run_handoff(std::move(handoff));
+            continue;
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+
+            // sleep/exit: the drain writes the queued jobs, the writers stay out of the way
+            if (handoff_cancel && !stopping) {
+                continue;
+            }
 
             const bool last = stopping;
 
@@ -1022,14 +1057,39 @@ void server_prompt_cache_disk::writer_loop() {
             refresh();
         }
 
-        for (auto & job : jobs) {
-            write_job_to_disk(job);
+        auto it = jobs.begin();
+
+        for (; it != jobs.end(); ++it) {
+            // M7: the permit is per job and released before any wait (rev E 3.8), the
+            // drain writes the staged jobs without one
+            int slot = -1;
+
+            if (permits && !stopping) {
+                if (!acquire_permit(slot, false)) {
+                    break; // capacity unavailable: defer the rest, deferral is not loss (rev E 3.7)
+                }
+
+                write_job_to_disk(*it);
+                permits->release(slot);
+            } else {
+                write_job_to_disk(*it);
+            }
         }
 
         {
             std::lock_guard<std::mutex> lk(mutex);
-            for (const auto & j : jobs) {
-                names_writing.erase(j.name);
+            // it is the first unwritten job: the written ones leave names_writing, the
+            // deferred rest goes back to the queue front
+            for (auto jt = jobs.begin(); jt != it; ++jt) {
+                names_writing.erase(jt->name);
+            }
+            if (it != jobs.end()) {
+                size_t n_deferred = 0;
+                for (auto jt = it; jt != jobs.end(); ++jt, n_deferred++) {
+                    jobs_pending_size += jt->size_file;
+                }
+                jobs_pending.splice(jobs_pending.begin(), jobs, it, jobs.end());
+                stats.n_writes_deferred += n_deferred;
             }
             n_writing--;
             writing_size -= batch_size;
@@ -1042,6 +1102,90 @@ void server_prompt_cache_disk::writer_loop() {
             return;
         }
     }
+}
+
+bool server_prompt_cache_disk::queue_handoff(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(mutex);
+
+    if (handoff_cancel || stopping) {
+        return false;
+    }
+
+    handoffs.push_back(std::move(fn));
+    n_handoffs_in_flight.fetch_add(1);
+    cv.notify_all();
+
+    return true;
+}
+
+void server_prompt_cache_disk::cancel_handoffs() {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        handoff_cancel = true;
+    }
+
+    // the running handoffs finish, the queued ones are dropped by the writers
+    std::unique_lock<std::mutex> lk(mutex);
+    cv.wait(lk, [this] { return n_handoffs_in_flight.load() == 0; });
+}
+
+void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
+    int slot = -1;
+    bool have = false;
+
+    if (permits) {
+        // the abort keeps a sleep/exit join bounded, the deferred handoff is covered by
+        // the sync save loop (rev E 3.9)
+        have = acquire_permit(slot, true);
+    } else {
+        have = true;
+    }
+
+    if (have) {
+        fn();
+    }
+
+    if (have && permits) {
+        permits->release(slot);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        handoff_busy = false;
+        n_handoffs_in_flight.fetch_sub(1);
+        cv.notify_all();
+    }
+}
+
+bool server_prompt_cache_disk::acquire_permit(int & slot_out, bool blocking) {
+    const int P = permits->n_slots();
+
+    if (P <= 0) {
+        slot_out = -1;
+        return true; // coordination unavailable, do not block the caller
+    }
+
+    const uint32_t base = (uint32_t) permit_slot_rr.fetch_add(1);
+
+    for (int i = 0; i < P; i++) {
+        const int s = (int) ((base + (uint32_t) i) % (uint32_t) P);
+        if (permits->try_acquire(s, &handoff_cancel)) {
+            slot_out = s;
+            return true;
+        }
+    }
+
+    if (!blocking) {
+        return false;
+    }
+
+    const uint32_t anchor = base % (uint32_t) P;
+    if (permits->acquire((int) anchor, &handoff_cancel)) {
+        slot_out = (int) anchor;
+        return true;
+    }
+
+    return false;
 }
 
 void server_prompt_cache_disk::flush() {
@@ -1068,6 +1212,11 @@ void server_prompt_cache_disk::drain() {
         std::lock_guard<std::mutex> lk(mutex);
         stopping = true;
         cv.notify_all();
+    }
+
+    // wake the permit waiters, they abandon acquisition (deferred, not error)
+    if (permits) {
+        permits->shutdown();
     }
 
     // the writers finish the queued jobs, they are all staged in RAM

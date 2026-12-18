@@ -549,6 +549,7 @@ struct server_prompt_cache_disk_stats {
     uint64_t t_load       = 0; // in microseconds
 
     uint64_t n_writes_dropped = 0; // write queue overflow, the prompt was not saved
+    uint64_t n_writes_deferred = 0; // permit capacity unavailable, the job is re-queued, not lost
     uint64_t n_crc_errors     = 0; // file sections rejected by the CRC
     uint64_t n_writes_dedup   = 0; // writes skipped, an identical state is already committed
 

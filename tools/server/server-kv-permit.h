@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,11 +25,13 @@ public:
     server_kv_permit_pool(const server_kv_permit_pool &) = delete;
     server_kv_permit_pool & operator=(const server_kv_permit_pool &) = delete;
 
-    // dormant wait until a permit is acquired, returns false when shutdown deferred it
-    bool acquire(int slot);
+    // dormant wait until a permit is acquired, returns false when shutdown deferred it.
+    // abort, when set, is checked at the 500 ms backstop so a parked worker cannot block
+    // a sleep/exit join indefinitely
+    bool acquire(int slot, const std::atomic<bool> * abort = nullptr);
 
     // non-blocking: true when the slot is free and we are the head ticket, false otherwise
-    bool try_acquire(int slot);
+    bool try_acquire(int slot, const std::atomic<bool> * abort = nullptr);
 
     void release(int slot);
 

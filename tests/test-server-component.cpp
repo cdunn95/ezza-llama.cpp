@@ -19,12 +19,17 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <regex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -1698,6 +1703,217 @@ static void test_kv_permit_pool(testing & t) {
 }
 #endif
 
+// polls until f() is true, false on timeout
+template <typename F>
+static bool kv_wait_for(F f, int timeout_ms) {
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!f()) {
+        if (std::chrono::steady_clock::now() >= t_end) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+// M7 handoff claim lifecycle: the claim is taken at enqueue (the reset-skip and the
+// dispatch-defer predicate), handoffs are serialized, and what a handoff stages is
+// committed while the claim is active. The sig-tracked reset losslessness: the state
+// the reset would have saved is already committed. The dirty-slot fall-through to the
+// eviction path is server-context dispatch logic, left to the 5c battery.
+static void test_kv_handoff_claim(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir1 = fs::temp_directory_path() / ("test-kv-handoff-1-" + std::to_string(std::random_device{}()));
+    const fs::path dir2 = fs::temp_directory_path() / ("test-kv-handoff-2-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir1);
+    fs::create_directories(dir2);
+    const std::string compat = "0123456789abcdef";
+
+    {
+        // no permit pool: the handoff still runs
+        server_prompt_cache_disk disk(make_disk_params(dir1.string(), compat, 0));
+        server_prompt_cache_state state = make_cache_state(138, 1, 1000);
+        std::atomic<bool> gate{false};
+        bool ran = false;
+
+        t.assert_true("queue", disk.queue_handoff([&] {
+            while (!gate.load()) { std::this_thread::yield(); }
+            disk.save(state);
+            ran = true;
+        }));
+        t.assert_true("claim at enqueue", disk.handoffs_in_flight() == 1);
+
+        gate.store(true);
+        t.assert_true("join", kv_wait_for([&] { return disk.handoffs_in_flight() == 0; }, 5000));
+        t.assert_true("handoff ran", ran);
+        disk.flush();
+        t.assert_true("staged by the handoff", disk.is_committed(state.prompt.tokens));
+        disk.drain();
+    }
+
+    {
+        // serialized handoffs, the claim counts the queued and the running one
+        server_prompt_cache_disk disk(make_disk_params(dir2.string(), compat, 0));
+        server_prompt_cache_state a = make_cache_state(138, 1, 1000);
+        server_prompt_cache_state b = make_cache_state(138, 2, 1000);
+        std::atomic<bool> gate{false};
+        bool ran1 = false;
+        bool ran2 = false;
+
+        t.assert_true("queue 1", disk.queue_handoff([&] {
+            while (!gate.load()) { std::this_thread::yield(); }
+            disk.save(a);
+            ran1 = true;
+        }));
+        t.assert_true("queue 2", disk.queue_handoff([&] {
+            disk.save(b);
+            ran2 = true;
+        }));
+        t.assert_true("claim counts both", disk.handoffs_in_flight() == 2);
+
+        gate.store(true);
+        t.assert_true("join both", kv_wait_for([&] { return disk.handoffs_in_flight() == 0; }, 5000));
+        t.assert_true("ran 1", ran1);
+        t.assert_true("ran 2", ran2);
+        disk.flush();
+        t.assert_true("a committed", disk.is_committed(a.prompt.tokens));
+        t.assert_true("b committed", disk.is_committed(b.prompt.tokens));
+        t.assert_equal("no drops", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+
+        disk.drain();
+        t.assert_true("queue after drain refused", !disk.queue_handoff([] {}));
+    }
+
+    fs::remove_all(dir1);
+    fs::remove_all(dir2);
+}
+
+#if defined(__linux__)
+// M7 binding policy (rev E 3.5): STRICT=1 binds the first-P of the sorted range and
+// pins at acquisition, soft placement does not pin, THREADS only is CPU-unbound
+static void test_kv_permit_binding(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-binding-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    cpu_set_t saved;
+    cpu_set_t cur;
+    sched_getaffinity(0, sizeof(saved), &saved);
+
+    {
+        server_kv_permit_pool pool(dir.string(), {1, 5, 9}, true, 2);
+        t.assert_true("first-P sorted", pool.cpu(0) == 1 && pool.cpu(1) == 5);
+
+        t.assert_true("acquire 0", pool.acquire(0));
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(1, &one);
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("pinned to cpu 1", CPU_EQUAL(&cur, &one));
+        pool.release(0);
+
+        t.assert_true("acquire 1", pool.acquire(1));
+        cpu_set_t five;
+        CPU_ZERO(&five);
+        CPU_SET(5, &five);
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("re-pinned to cpu 5", CPU_EQUAL(&cur, &five));
+        pool.release(1);
+    }
+
+    sched_setaffinity(0, sizeof(saved), &saved);
+
+    {
+        // soft placement: the permit caps workers, not CPU exclusivity
+        server_kv_permit_pool pool(dir.string(), {1, 5, 9}, false, 2);
+        t.assert_true("soft binding", pool.cpu(0) == 1 && !pool.strict());
+        t.assert_true("acquire", pool.acquire(0));
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("not pinned", CPU_EQUAL(&cur, &saved));
+        pool.release(0);
+    }
+
+    {
+        // THREADS only: a pure global cap
+        server_kv_permit_pool pool(dir.string(), {}, false, 2);
+        t.assert_true("cap slots", pool.n_slots() == 2);
+        t.assert_true("cpu unbound", pool.cpu(0) == -1);
+        t.assert_true("acquire", pool.acquire(0));
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("not pinned", CPU_EQUAL(&cur, &saved));
+        pool.release(0);
+    }
+
+    sched_setaffinity(0, sizeof(saved), &saved);
+    fs::remove_all(dir);
+}
+
+// M7 deferral-not-loss (rev E 3.7 + section 6): a writer without a permit requeues and
+// counts the deferral, drops keep the lost-work meaning; the per-job release leaves one
+// DONE ticket per job, no permit held across the idle gate
+static void test_kv_defer_not_loss(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-defer-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const std::string compat = "0123456789abcdef";
+
+    auto params = make_disk_params(dir.string(), compat, 0);
+    params.kv_threads = 1; // P = 1
+    server_prompt_cache_disk disk(params);
+
+    // an external holder takes the only permit
+    server_kv_permit_pool holder(dir.string(), {}, false, 1);
+    t.assert_true("holder takes the permit", holder.acquire(0));
+
+    server_prompt_cache_state a = make_cache_state(138, 1, 1000);
+    server_prompt_cache_state b = make_cache_state(138, 2, 1000);
+    t.assert_true("save a", disk.save(a));
+    t.assert_true("save b", disk.save(b));
+
+    t.assert_true("deferred counted", kv_wait_for([&] { return disk.get_stats().n_writes_deferred >= 1; }, 5000));
+    t.assert_equal("drops unchanged", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+    t.assert_true("nothing committed yet", !disk.is_committed(a.prompt.tokens) && !disk.is_committed(b.prompt.tokens));
+
+    holder.release(0);
+
+    t.assert_true("a lands", kv_wait_for([&] { return disk.is_committed(a.prompt.tokens); }, 10000));
+    t.assert_true("b lands", kv_wait_for([&] { return disk.is_committed(b.prompt.tokens); }, 10000));
+    t.assert_equal("drops still zero", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+
+    // the holder DONE + one DONE per job, nothing left PENDING: a batch-spanning hold
+    // would leave a single DONE and fail this
+    const auto tickets_ok = [&] {
+        std::vector<uint32_t> states;
+        for (const auto & e : fs::recursive_directory_iterator(dir)) {
+            if (e.path().extension() != ".tickets") {
+                continue;
+            }
+            std::ifstream f(e.path(), std::ios::binary);
+            const std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            for (size_t off = 0; off + 32 <= buf.size(); off += 32) {
+                uint32_t state = 0;
+                memcpy(&state, buf.data() + off + 12, sizeof(state));
+                states.push_back(state);
+            }
+        }
+        size_t n_done = 0;
+        for (uint32_t s : states) {
+            if (s == 0) { return false; } // PENDING: a permit is held
+            if (s == 1) { n_done++; }
+        }
+        return n_done >= 3 && states.size() >= 2 &&
+               states[states.size() - 1] == 1 && states[states.size() - 2] == 1;
+    };
+    t.assert_true("per-job release", kv_wait_for(tickets_ok, 3000));
+
+    disk.drain();
+    fs::remove_all(dir);
+}
+#endif
+
 static void test_router_tracker_death_cause(testing & t) {
     using cause_t = server_models::conv_model_tracker::ticket_death;
     server_models::conv_model_tracker tracker;
@@ -1776,8 +1992,11 @@ int main(int argc, char ** argv) {
     t.test("router_tracker_death_cause", test_router_tracker_death_cause);
     t.test("kv_coordination_validation", test_kv_coordination_validation);
     t.test("kv_new_config_activation", test_kv_new_config_activation);
+    t.test("kv_handoff_claim", test_kv_handoff_claim);
 #if defined(__linux__)
     t.test("kv_permit_pool", test_kv_permit_pool);
+    t.test("kv_permit_binding", test_kv_permit_binding);
+    t.test("kv_defer_not_loss", test_kv_defer_not_loss);
 #endif
 
     return t.summary();

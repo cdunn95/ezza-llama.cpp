@@ -1183,6 +1183,9 @@ private:
             return;
         }
 
+        // M7: the handoffs must be done, a worker extraction would race the sync saves
+        prompt_cache->disk->cancel_handoffs();
+
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
@@ -1227,6 +1230,10 @@ private:
 
         t_sweep_last_ms = t_now_ms;
 
+        // M7: under the new-KV configs the extraction is handed off to a writer thread,
+        // the serving thread only enqueues, the claim gate defers the dispatch meanwhile
+        const bool handoff = server_kv_new_config(params_base);
+
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 continue;
@@ -1242,12 +1249,30 @@ private:
                 continue;
             }
 
+            if (handoff) {
+                const int slot_id = slot.id;
+
+                if (prompt_cache->disk->queue_handoff([this, slot_id]() {
+                        server_slot & sl = *get_slot_by_id(slot_id);
+
+                        if (sl.prompt_save(*prompt_cache)) {
+                            prompt_cache->flush_new_to_disk();
+                        }
+                    })) {
+                    sweep_sigs[slot.id] = sig;
+                }
+
+                continue;
+            }
+
             if (slot.prompt_save(*prompt_cache)) {
                 sweep_sigs[slot.id] = sig;
             }
         }
 
-        prompt_cache->flush_new_to_disk();
+        if (!handoff) {
+            prompt_cache->flush_new_to_disk();
+        }
     }
 
     void destroy(bool on_sleep = false) {
@@ -1756,6 +1781,23 @@ private:
                 disk_params.ttl_seconds   = params_base.cache_disk_ttl_seconds;
                 disk_params.has_mtmd      = mctx != nullptr;
 
+                // M7: parsed pool spec, all vars unset leaves it empty and the
+                // legacy no-permit path is preserved
+                if (!params_base.kv_cpu_range.empty()) {
+                    bool mask[GGML_MAX_N_THREADS] = {false};
+                    if (kv_parse_range_local(params_base.kv_cpu_range, mask)) {
+                        for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+                            if (mask[i]) {
+                                disk_params.kv_cpus.push_back(i);
+                            }
+                        }
+                    }
+                }
+                disk_params.kv_strict = params_base.kv_cpu_strict == "1";
+                if (!params_base.kv_threads.empty()) {
+                    disk_params.kv_threads = (int) strtol(params_base.kv_threads.c_str(), nullptr, 10);
+                }
+
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(disk_params);
             }
         } else {
@@ -1838,6 +1880,11 @@ private:
             if (!ctx_tgt) {
                 return; // the context is gone (sleeping), nothing to reset
             }
+            // M7: a handoff extraction is publishing these prompts, the loop-thread saves
+            // would race the worker on the prompt cache; the handoff and the next dispatch
+            // cover the state
+            const bool handoff_in_flight = prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0;
+
             for (auto & slot : slots) {
                 if (slot.is_processing()) {
                     continue;
@@ -1847,11 +1894,11 @@ private:
                 if (slot.t_last_used >= t_reset_us) {
                     continue;
                 }
-                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                if (!handoff_in_flight && prompt_cache && slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
                 }
                 // without a unified KV cache clearing a slot frees no reusable room, [TAG_IDLE_SLOT_CLEAR]
-                if (params_base.kv_unified) {
+                if (params_base.kv_unified && !handoff_in_flight) {
                     slot.prompt_clear();
                 }
             }
@@ -3153,6 +3200,13 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    // M7: a handoff extraction is in flight, defer the dispatch so the
+                    // context is not mutated while the worker reads it (rev E 3.8)
+                    if (prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
 

@@ -3,11 +3,14 @@
 #include "server-slot-sched.h"
 
 #include "file-lock.h"
+#include "server-kv-permit.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -30,6 +33,11 @@ struct server_prompt_cache_disk_params {
     int    ttl_seconds  = 0;   // delete files older than this, 0 = off
 
     bool has_mtmd = false;
+
+    // M7 permit coordination (rev E 3.5), parsed at the server-context setup
+    std::vector<int> kv_cpus; // sorted CPUs of KV_CPU_RANGE, empty when unset
+    bool kv_strict = false;
+    int  kv_threads = 0;      // P, 0 = unset
 };
 
 // one file per prompt in a flat directory: {compat}-{prompt hash}.cache
@@ -119,6 +127,18 @@ struct server_prompt_cache_disk {
     // waits for the writer threads to finish the queued writes, the cache is not usable after this
     void drain();
 
+    // M7 handoff: the sweep hands the extraction + staging to a writer thread so the
+    // serving thread never runs it, the claim is taken synchronously at enqueue
+    // (rev E 3.8). Returns false when a sleep/exit cancel is in progress
+    bool queue_handoff(std::function<void()> fn);
+
+    // handoffs queued + running, the dispatch defers while it is > 0
+    int handoffs_in_flight() const { return n_handoffs_in_flight.load(); }
+
+    // sleep/exit: refuse new handoffs, the queued ones are dropped and the sync save
+    // loop covers them, waits for the running ones to finish
+    void cancel_handoffs();
+
 private:
     struct write_job {
         std::string name;
@@ -153,6 +173,14 @@ private:
 
     void writer_loop();
 
+    // runs one handoff on a permit, the claim is dropped after it, deferred when the
+    // permit capacity is unavailable at a sleep/exit
+    void run_handoff(std::function<void()> fn);
+
+    // round-robin over the permit slots, all are tried before parking on one so a
+    // contended slot does not head-of-line block the others (rev E 3.2)
+    bool acquire_permit(int & slot_out, bool blocking);
+
     // budget eviction + ttl cleanup, one pass per drained batch, stale tmp files are handled by refresh()
     void janitor();
 
@@ -184,6 +212,15 @@ private:
     std::atomic<bool> stopping = false;
 
     std::vector<std::thread> writers;
+
+    // M7 global persistence-worker cap, null when all KV placement vars are unset
+    std::unique_ptr<server_kv_permit_pool> permits;
+
+    std::list<std::function<void()>> handoffs; // M7 handoffs, one runs at a time
+    std::atomic<int> n_handoffs_in_flight = 0; // claim: queued + running handoffs
+    std::atomic<bool> handoff_cancel = false;  // sleep/exit, set before the drain
+    bool handoff_busy = false; // a handoff is running, guarded by the mutex
+    std::atomic<int> permit_slot_rr = 0;
 
     // identities with a job in flight, save() refuses to queue a duplicate so only one
     // job per identity is ever writing and renaming
