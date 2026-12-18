@@ -1872,6 +1872,14 @@ private:
             queue_tasks.on_tick([this]() {
                 sweep_prompt_cache_to_disk();
             });
+
+            // a handoff completion clears the claim gate, retry the tasks it deferred:
+            // no slot release event will come for an idle slot
+            if (prompt_cache && prompt_cache->disk) {
+                prompt_cache->disk->handoff_done = [this] {
+                    queue_tasks.pop_deferred_task(-1);
+                };
+            }
         }
         queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
             // the router handed the session ownership to another session: publish the

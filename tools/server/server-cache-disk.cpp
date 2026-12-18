@@ -1155,6 +1155,11 @@ void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
         n_handoffs_in_flight.fetch_sub(1);
         cv.notify_all();
     }
+
+    // the claim gate may have deferred tasks while this handoff ran, retry them
+    if (handoff_done) {
+        handoff_done();
+    }
 }
 
 bool server_prompt_cache_disk::acquire_permit(int & slot_out, bool blocking) {

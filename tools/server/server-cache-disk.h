@@ -135,6 +135,10 @@ struct server_prompt_cache_disk {
     // handoffs queued + running, the dispatch defers while it is > 0
     int handoffs_in_flight() const { return n_handoffs_in_flight.load(); }
 
+    // fires when a handoff clears its claim, the queue retries the tasks the
+    // claim gate deferred, no slot release event comes for an idle slot
+    std::function<void()> handoff_done;
+
     // sleep/exit: refuse new handoffs, the queued ones are dropped and the sync save
     // loop covers them, waits for the running ones to finish
     void cancel_handoffs();
