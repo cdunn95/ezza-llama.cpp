@@ -1353,7 +1353,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             nullptr, filter_raw, reuse, nullptr);
 
     // V4.1: the comp caches store [kv | index K] rows; widen to match the graph
-    if (is_v41) {
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
         const uint32_t n_embd_comp = model.hparams.n_embd_head_k() + model.hparams.indexer_head_size;
         for (llama_hparams * hp : { &hparams_csa, &hparams_hca }) {
             std::fill(hp->n_head_kv_arr.begin(), hp->n_head_kv_arr.end(), 1);
