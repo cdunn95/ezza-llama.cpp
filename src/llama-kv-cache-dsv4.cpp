@@ -1332,6 +1332,17 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_hca.n_layer_nextn = 0;
     hparams_lid.n_layer_nextn = 0;
 
+    // V4.1 compressed layers read the storage of their kv source layer; V4 has no source list and every layer is its own
+    const bool is_v41 = model.hparams.dsv41_n_kv_source > 0;
+    comp_read.assign(model.hparams.n_layer(), -1);
+    for (uint32_t il = 0; il < (uint32_t) model.hparams.n_layer(); ++il) {
+        if (model.hparams.dsv4_compress_ratios[il] == 0) {
+            continue;
+        }
+        const int32_t src = is_v41 ? model.hparams.dsv41_kv_src[il] : (int32_t) il;
+        comp_read[il] = src >= 0 ? src : (int32_t) il;
+    }
+
     LLAMA_LOG_INFO("%s: creating DSV4 raw KV cache\n", __func__);
 
     dsv4_make_k_only(hparams_raw);
@@ -1817,6 +1828,14 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
     }
 }
 
+uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
+    return n_seq_max;
+}
+
+int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
+    return comp_read[il];
+}
+
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     if (seq_id < 0) {
         kv_csa->clear(data);
@@ -1920,6 +1939,12 @@ void llama_kv_cache_dsv4_raw_context::get_prev_tokens(
         const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     // the window is 128 cells deep and the engram looks back 3, so the predecessor is always still resident and seq_pos_tok_le() resolves to the exact position rather than an older one
     kv_swa->get_prev_tokens(ubatch, n, res);
+}
+
+void llama_kv_cache_dsv4_raw_context::get_cells_in_pos_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+    GGML_ASSERT(kv_swa != nullptr);
+    kv_swa->get_cells_in_pos_range(seq_id, p0, p1, n_kv, res);
 }
 
 bool llama_kv_cache_dsv4_raw_context::next() {
@@ -2119,7 +2144,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     reserve_plans(true),
     status(llama_memory_status_combine(
                 llama_memory_status_combine(ctx_raw->get_status(), ctx_csa_mem->get_status()),
-                llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status()))) {
+                llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status()))),
+    kv(kv) {
 }
 
 llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
@@ -2144,7 +2170,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
                     llama_memory_status_combine(ctx_raw->get_status(), ctx_csa_mem->get_status()),
                     llama_memory_status_combine(ctx_hca_mem->get_status(), ctx_lid_mem->get_status())),
                 this->sc_info_csa.empty() && this->sc_info_hca.empty() && this->sc_info_lid.empty() ?
-                    LLAMA_MEMORY_STATUS_NO_UPDATE : LLAMA_MEMORY_STATUS_SUCCESS)) {
+                    LLAMA_MEMORY_STATUS_NO_UPDATE : LLAMA_MEMORY_STATUS_SUCCESS)),
+    kv(kv) {
 }
 
 llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
@@ -2192,11 +2219,51 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     csa_state(kv->get_csa_state()),
     hca_state(kv->get_hca_state()),
     lid_state(kv->get_lid_state()),
-    status(ctx_raw->get_status()) {
+    status(ctx_raw->get_status()),
+    kv(kv) {
     kv->update_rs_for_ubatches(this->ubatches);
+    const uint32_t n_seq_max = kv->get_n_seq_max();
+    std::vector<llama_pos> p_min(n_seq_max, INT32_MAX);
+    std::vector<llama_pos> p_max(n_seq_max, -1);
+    std::vector<llama_pos> output_pos(n_seq_max, INT32_MAX);
+    for (size_t i = 0; i < this->ubatches.size(); i++) {
+        for (uint32_t j = 0; j < this->ubatches[i].n_tokens; j++) {
+            for (int32_t s = 0; s < this->ubatches[i].n_seq_id[j]; s++) {
+                const llama_seq_id seq_id = this->ubatches[i].seq_id[j][s];
+                p_min[seq_id] = std::min(p_min[seq_id], this->ubatches[i].pos[j]);
+                p_max[seq_id] = std::max(p_max[seq_id], this->ubatches[i].pos[j]);
+                if (this->ubatches[i].output && this->ubatches[i].output[j] != 0) {
+                    output_pos[seq_id] = std::min(output_pos[seq_id], this->ubatches[i].pos[j]);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_seq_max; i++) {
+        if (output_pos[i] == INT32_MAX && p_max[i] != -1) {
+            output_pos[i] = p_max[i];
+        }
+    }
+    this->output_pos = std::move(output_pos);
+    this->p_min      = std::move(p_min);
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;
+
+const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_output_pos() const {
+    return this->output_pos;
+}
+
+const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_p_min() const {
+    return this->p_min;
+}
+
+uint32_t llama_kv_cache_dsv4_context::get_n_rs_seq() const {
+    return kv->get_n_rs_seq();
+}
+
+int32_t llama_kv_cache_dsv4_context::get_comp_read_layer(int32_t il) const {
+    return kv->get_comp_read_layer(il);
+}
 
 bool llama_kv_cache_dsv4_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
