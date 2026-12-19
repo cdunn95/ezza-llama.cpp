@@ -296,8 +296,10 @@ void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const st
     check_lock(lk);
     for (auto it = queue.begin(); it != queue.end(); ++it) {
         if (it->model_id == model_id && it->replica_id == replica_id) {
-            it->loading = false; // the attempt ended, the next waiter of the entry may claim
-            it->landed  = it->landed || ok; // a landed load is not outstanding slot demand
+            // a landed rid spawn holds the claim until tick sees the child ready or down,
+            // so later rids skip past it; a failed attempt frees it for an immediate retry
+            it->landed  = it->landed || ok;
+            it->loading = !(ok && replica_id >= 0);
             return;
         }
     }
@@ -322,12 +324,15 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     }
     int n_needed  = 0;
     int n_claimed = 0; // claimed the slot, but load() has not spawned yet
-    for (const auto & e : queue) {
+    for (auto & e : queue) {
         // an entry whose replica is already up only waits for it to go idle, no slot needed
         auto it = models.mapping.find(e.model_id);
         const replica_t * rep = nullptr;
         if (it != models.mapping.end() && e.replica_id >= 0 && e.replica_id < (int) it->second.replicas.size()) {
             rep = &it->second.replicas[e.replica_id];
+        }
+        if (rep && e.landed && e.loading && (!rep->is_running() || rep->is_ready_or_sleep())) {
+            e.loading = false; // the child reached ready or ended: release the claim hold
         }
         if (rep && rep->is_ready_or_sleep()) {
             continue;

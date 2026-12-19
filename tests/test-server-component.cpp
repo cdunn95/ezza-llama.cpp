@@ -1529,6 +1529,9 @@ static void test_router_dupe_effective_max(testing & t) {
     t.assert_equal("rule-b no pool keeps max", 3, kept);
 }
 
+// the dupe claim hold (claim_done keeps an entry loading until tick sees its child ready or
+// terminally down) lives in server_models_sched, which needs a server_models reference
+
 static void test_router_queue_protected(testing & t) {
     // an exact (model, replica) entry protects only that replica
     std::vector<server_queue_entry_ref> q1 = { { "A", 2 } };

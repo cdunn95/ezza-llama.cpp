@@ -224,7 +224,7 @@ struct server_models_sched {
         std::string model_id;
         int  replica_id; // -1 = any replica of model_id
         int  n_waiters;  // requests waiting for this entry
-        bool loading;    // one of the waiters is doing the load right now
+        bool loading;    // a load is claimed: the spawn is in flight, or the child is not ready yet
         bool landed = false; // a load landed for this entry: no further slot demand
     };
 
