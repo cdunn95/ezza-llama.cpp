@@ -1319,6 +1319,20 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor  * mix_in  = nullptr,
                 bool           collapse = true) const;
 
+        // outputs of the hc mix builder: pre is the pre weights, post / comb feed build_hc_post
+        struct hc_mixes {
+            ggml_tensor * pre;
+            ggml_tensor * post;
+            ggml_tensor * comb;
+        };
+
+        hc_mixes build_hc_mixes(
+                ggml_tensor * x,
+                ggml_tensor * hc_fn,
+                ggml_tensor * hc_scale,
+                ggml_tensor * hc_base,
+                int il) const;
+
         // V4 folds the hyper-connection copies with its own output_hc_* head tensors.
         // V4.1 ships none and reuses the mix the last layer already computed.
         // This runs from the base constructor, where a virtual call cannot reach a derived override, so the fold keys off whether the head tensors are present.
@@ -1429,18 +1443,15 @@ struct llama_model_deepseek4 : public llama_model_base {
                 float kq_scale,
                 int il) const;
 
-        // Engram, a V4.1 addition.
-        // Both live here rather than on the V4.1 graph because the layer loop runs in this constructor, where a virtual call cannot reach an override.
-        // They are keyed off the tensors being present, so a V4 model never reaches them.
-        // Implemented in deepseek41.cpp.
+        // implemented in deepseek41.cpp until the upstream loader replaces it
         ggml_tensor * build_inp_engram(const llama_model & model) const;
 
-        // Applies one engram table to the widened residual, before the block body runs. x is [n_embd, hc, n_tokens]; idx holds n_hash_cols row indices per token per table.
         ggml_tensor * build_engram(
                 const llama_model & model,
                 ggml_tensor * x,
                 ggml_tensor * idx,
                 int il) const;
+
     };
 
     struct graph_mtp : public graph {
@@ -1502,8 +1513,43 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host (ggml has no int64 mul/xor/mod)
+    int engram_index(int il) const;
+
+    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
+        // helpers only (no graph built): base of graph_dsv41
+        graph(const llm_graph_params & params, no_build) : llama_model_deepseek4::graph(params, no_build{}) {}
+
+        ggml_tensor * build_engram(
+                const llama_model_deepseek41 & model,
+                ggml_tensor * x,
+                ggml_tensor * rows,
+                ggml_tensor * keep,
+                int il) const;
+
+        ggml_tensor * build_attention41(
+                const llama_model_deepseek41 & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                ggml_tensor * cand_pin,
+                int il);
+
+        std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
+        std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
+        ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
+        int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
+
+        // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
+        bool sparse = true;
+        // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
+        // the sorted top-k and the mask per top-k source (one input copy per split)
+        std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
+        std::map<int32_t, ggml_tensor *> gather_sel_of;
+        std::map<int32_t, ggml_tensor *> gather_mask_of;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

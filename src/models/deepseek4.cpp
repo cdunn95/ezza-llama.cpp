@@ -351,17 +351,13 @@ ggml_tensor * llama_model_deepseek4::graph::build_head_fold(const llama_model & 
     return build_hc_head(x, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
 }
 
-ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
+llama_model_deepseek4::graph::hc_mixes
+llama_model_deepseek4::graph::build_hc_mixes(
         ggml_tensor * x,
         ggml_tensor * hc_fn,
         ggml_tensor * hc_scale,
         ggml_tensor * hc_base,
-        ggml_tensor ** post,
-        ggml_tensor ** comb,
-        int il,
-        ggml_tensor ** pre_out,
-        ggml_tensor  * mix_in,
-        bool           collapse) const {
+        int il) const {
     const int64_t hc         = hparams.dsv4_hc_mult;
     const int64_t hc_dim     = hc*n_embd;
     const int64_t hc_mix_dim = (2 + hc)*hc;
@@ -387,30 +383,50 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
     pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
     cb(pre, "hc_pre", il);
 
-    if (pre_out) {
-        *pre_out = pre;
-    }
+    ggml_tensor * post = dsv4_view_2d(ctx0, mixes, hc, nt, hc);
+    post = dsv4_hc_affine(ctx0, post, scale_post, base_post);
+    post = ggml_sigmoid(ctx0, post);
+    post = ggml_scale(ctx0, post, 2.0f);
+    cb(post, "hc_post", il);
 
-    *post = dsv4_view_2d(ctx0, mixes, hc, nt, hc);
-    *post = dsv4_hc_affine(ctx0, *post, scale_post, base_post);
-    *post = ggml_sigmoid(ctx0, *post);
-    *post = ggml_scale(ctx0, *post, 2.0f);
-    cb(*post, "hc_post", il);
-
+    ggml_tensor * comb = nullptr;
     if (cparams.fused_dsv4_hc_comb) {
-        *comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
+        comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
                 (int32_t) hparams.dsv4_hc_sinkhorn_iters);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, *comb, il});
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, comb, il});
     } else {
         ggml_tensor * scale_comb = dsv4_view_1d(ctx0, hc_scale, 1, 2);
         ggml_tensor * base_comb  = dsv4_view_1d(ctx0, hc_base, hc*hc, 2*hc);
 
-        *comb = dsv4_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
-        *comb = dsv4_hc_affine(ctx0, *comb, scale_comb, base_comb);
-        *comb = ggml_reshape_3d(ctx0, *comb, hc, hc, nt);
-        *comb = build_hc_sinkhorn(*comb, il);
+        comb = dsv4_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
+        comb = dsv4_hc_affine(ctx0, comb, scale_comb, base_comb);
+        comb = ggml_reshape_3d(ctx0, comb, hc, hc, nt);
+        comb = build_hc_sinkhorn(comb, il);
     }
-    cb(*comb, "hc_comb", il);
+    cb(comb, "hc_comb", il);
+
+    return { pre, post, comb };
+}
+
+ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
+        ggml_tensor * x,
+        ggml_tensor * hc_fn,
+        ggml_tensor * hc_scale,
+        ggml_tensor * hc_base,
+        ggml_tensor ** post,
+        ggml_tensor ** comb,
+        int il,
+        ggml_tensor ** pre_out,
+        ggml_tensor  * mix_in,
+        bool           collapse) const {
+    const hc_mixes mixes = build_hc_mixes(x, hc_fn, hc_scale, hc_base, il);
+
+    if (pre_out) {
+        *pre_out = mixes.pre;
+    }
+
+    *post = mixes.post;
+    *comb = mixes.comb;
 
     // V4 collapses with the mix this sublayer just computed.
     // V4.1 hands its coefficients to the NEXT sublayer instead - attention uses the previous block's ffn mix, the FFN uses this block's attention mix - so the caller passes the carried one.
@@ -420,7 +436,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_pre(
     if (!collapse) {
         return nullptr;
     }
-    ggml_tensor * result = build_hc_pre(x, mix_in ? mix_in : pre, il);
+    ggml_tensor * result = build_hc_pre(x, mix_in ? mix_in : mixes.pre, il);
     return result;
 }
 
@@ -1306,25 +1322,6 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
     const bool hc_shift = model.hc_head_fn == nullptr;
     ggml_tensor * carry_pre = nullptr;
 
-    // LLAMA_DSV41_NO_ENGRAM=1 skips the engram contribution, to tell a broken gate from a broken stack.
-    // The flag is read here rather than inside the loop because an input that no consumer reads is still expanded, and an expanded input with no buffer aborts at load.
-    static const bool engram_off = [] {
-        const char * e = getenv("LLAMA_DSV41_NO_ENGRAM");
-        const bool off = e != nullptr && atoi(e) != 0;
-        if (off) {
-            LLAMA_LOG_WARN("deepseek41: LLAMA_DSV41_NO_ENGRAM=1, engram disabled\n");
-        }
-        return off;
-    }();
-
-    // one row index per hash column per table, hashed host side from the token history
-    // an embd ubatch is an image span, which the reference masks out of the engram entirely (gate 0, so the residual passes through)
-    ggml_tensor * inp_engram = nullptr;
-    if (hparams.engram_n_layers > 0 && !engram_off && ubatch.token) {
-        inp_engram = build_inp_engram(model);
-        ggml_build_forward_expand(gf, inp_engram);
-    }
-
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = build_hc_mean(inpL);
@@ -1333,12 +1330,6 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
             // the dependency chain in a different DFS order than the natural build
             // and interleaves every device boundary, adding 2 sched splits per
             // boundary under -sm layer (measured 65 vs 51 splits)
-        }
-
-        // the engram writes into the residual before the block body, so the whole layer sees it.
-        if (inp_engram && model.layers[il].engram_embed) {
-            inpL = build_engram(model, inpL, inp_engram, il);
-            cb(inpL, "engram_out", il);
         }
 
         ggml_tensor * residual = inpL;
