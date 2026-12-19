@@ -299,7 +299,7 @@ void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const st
             // a landed rid spawn holds the claim until tick sees the child ready or down,
             // so later rids skip past it; a failed attempt frees it for an immediate retry
             it->landed  = it->landed || ok;
-            it->loading = !(ok && replica_id >= 0);
+            it->loading = ok && replica_id >= 0;
             return;
         }
     }
