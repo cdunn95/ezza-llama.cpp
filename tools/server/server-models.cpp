@@ -423,14 +423,15 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, const st
             rendered.unset_option("LLAMA_ARG_TENSOR_SPLIT");
         }
         rendered.unset_option("LLAMA_ARG_MAIN_GPU");
-        // the MTP draft follows the assigned target device: an inherited draft device would
-        // pull it onto another device (e.g. back to the original's). the arg has no env so
-        // preset set/unset cannot reach it: match on any of its accepted aliases. the option
-        // is only overridden when present, its default follows --device
+        // scalar device refs equal to the model's own device follow the assigned card; a
+        // deviating ref stays where it was configured. these args have no env, match aliases
         for (auto & [opt, val] : rendered.options) {
-            const bool is_draft_dev = std::any_of(opt.args.begin(), opt.args.end(),
-                    [](const char * a) { return std::string(a) == "--spec-draft-device"; });
-            if (is_draft_dev) {
+            const bool is_dev_ref = std::any_of(opt.args.begin(), opt.args.end(),
+                    [](const char * a) {
+                        const std::string s(a);
+                        return s == "--spec-draft-device" || s == "--mmproj-device" || s == "-mmdev";
+                    });
+            if (is_dev_ref && !own_device.empty() && val == own_device) {
                 val = device;
             }
         }
@@ -2140,11 +2141,36 @@ void server_models::unload_all() {
     });
 }
 
+// a device ref naming neither the assigned card nor the model's own device stays fixed
+// across dupes: warn at the LOADED transition so the split is attributable
+static void warn_deviating_device_refs(const std::string & name, int replica_id, const replica_t & rep, const std::string & own_device) {
+    for (size_t i = 0; i < rep.args.size(); i++) {
+        const std::string & arg = rep.args[i];
+        std::string flag, val;
+        const size_t eq = arg.find('=');
+        if (eq != std::string::npos) {
+            flag = arg.substr(0, eq);
+            val  = arg.substr(eq + 1);
+        } else {
+            flag = arg;
+            if (i + 1 < rep.args.size()) {
+                val = rep.args[i + 1];
+            }
+        }
+        const bool is_ref = flag == "--spec-draft-device" || flag == "--mmproj-device" || flag == "-mmdev";
+        if (is_ref && !val.empty() && val != rep.device && val != own_device) {
+            SRV_WRN("model '%s' replica %d: %s '%s' matches neither the assigned device '%s' nor the model device, the ref stays fixed\n",
+                    name.c_str(), replica_id, flag.c_str(), val.c_str(), rep.device.empty() ? "-" : rep.device.c_str());
+        }
+    }
+}
+
 void server_models::update_status(const std::string & name, int replica_id, const update_status_args & args) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         auto & rep = it->second.replicas[replica_id];
+        const bool to_loaded = args.status == SERVER_MODEL_STATUS_LOADED && rep.status != SERVER_MODEL_STATUS_LOADED;
         rep.status    = args.status;
         rep.exit_code = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
@@ -2178,7 +2204,11 @@ void server_models::update_status(const std::string & name, int replica_id, cons
             rep.progress = args.progress;
         }
         switch (args.status) {
-            case SERVER_MODEL_STATUS_LOADED:   sched->on_ready(lk, name, replica_id, args.memory); break;
+            case SERVER_MODEL_STATUS_LOADED:
+                if (to_loaded) {
+                    warn_deviating_device_refs(name, replica_id, rep, it->second.meta.own_device);
+                }
+                sched->on_ready(lk, name, replica_id, args.memory); break;
             case SERVER_MODEL_STATUS_SLEEPING: sched->on_sleeping(lk, name, replica_id);           break;
             case SERVER_MODEL_STATUS_UNLOADED: sched->on_unloaded(lk, name, replica_id);           break;
             default:                                                                             break;

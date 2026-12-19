@@ -1529,6 +1529,9 @@ static void test_router_dupe_effective_max(testing & t) {
     t.assert_equal("rule-b no pool keeps max", 3, kept);
 }
 
+// the device-ref swap (update_args) needs an initialized common_preset_context with the
+// registered server args, and the deviating-ref warning needs a live server_models: both
+// are above component-test reach
 // the dupe claim hold (claim_done keeps an entry loading until tick sees its child ready or
 // terminally down) lives in server_models_sched, which needs a server_models reference
 
