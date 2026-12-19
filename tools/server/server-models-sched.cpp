@@ -936,10 +936,18 @@ bool server_models_sched::probe_blocked(const std::string & name, int replica_id
         return false;
     }
     const std::string & device = it->second.replicas[replica_id].device;
-    if (device.empty() || device_memory.count(device)) {
+    if (device.empty()) {
         return false;
     }
-    return probe_available(device) < 0;
+    // the device may be a list: the joined string is not a backend device name,
+    // check every member on its own instead
+    for (const auto & dev : string_split<std::string>(device, ',')) {
+        if (device_memory.count(dev) || probe_available(dev) >= 0) {
+            continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 std::map<std::string, size_t> server_models_sched::deficit(const std::string & name, int replica_id) const {
@@ -969,7 +977,9 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
                 break;
             }
         }
-        if (!measured_here && projected_warned.insert(name + "#" + device).second) {
+        // a list device is measured per member, there is no projection to warn about
+        if (!measured_here && device.find(',') == std::string::npos
+                && projected_warned.insert(name + "#" + device).second) {
             SRV_WRN("model name=%s: the footprint on device %s is projected from the replica 0 measurement, not measured there\n",
                     name.c_str(), device.c_str());
         }
