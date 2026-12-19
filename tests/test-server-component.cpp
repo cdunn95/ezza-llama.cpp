@@ -1489,6 +1489,8 @@ static void test_router_place_replica_device_priority(testing & t) {
 }
 
 static void test_router_dupe_effective_max(testing & t) {
+    // resolve_dupe_settings is private and its pool validation needs live backends, so the
+    // wiring is not test-reachable; the anchor falls back to the preset's --device when empty
     // effective set: the model device is the implicit first entry, then the pool, deduped in order
     std::vector<std::string> eff = server_effective_dupe_devices("ROCm1", { "ROCm2", "ROCm3", "ROCm4", "ROCm5", "ROCm6", "ROCm7" });
     t.assert_equal("owner example effective size", (size_t) 7, eff.size());

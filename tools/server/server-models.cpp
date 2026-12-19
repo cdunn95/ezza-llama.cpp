@@ -644,7 +644,12 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
     }
 
     // effective set = model device (implicit first) + pool, deduped; rule-(a)/(b) pick dupe_max from it
-    std::vector<std::string> effective_devices = server_effective_dupe_devices(meta.own_device, meta.dupe_devices);
+    // own_device is captured before the CLI overlay; fall back to the preset's --device
+    std::string anchor_device = meta.own_device;
+    if (anchor_device.empty() && meta.preset.get_option("LLAMA_ARG_DEVICE", val) && !val.empty()) {
+        anchor_device = val;
+    }
+    std::vector<std::string> effective_devices = server_effective_dupe_devices(anchor_device, meta.dupe_devices);
     meta.dupe_max = server_resolve_dupe_max(max_specified, meta.dupe_max, effective_devices,
                                             !meta.dupe_devices.empty(), base_params.n_parallel, meta.name);
 
