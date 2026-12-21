@@ -1986,6 +1986,38 @@ static std::vector<float> get_logits_kv_shift(
 }
 
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
+// the loader must reject a kv source on a ratio-0 layer, the load has to fail with that message
+static int test_dsv41_loader_rejects(const std::string & arch_filter, const size_t seed, const float stdev) {
+    if (!arch_matches(arch_filter, LLM_ARCH_DEEPSEEK41)) {
+        return 0;
+    }
+
+    gguf_context_ptr ctx = get_gguf_ctx(LLM_ARCH_DEEPSEEK41, true);
+    const std::vector<uint32_t> bad_src = { 0 };
+    gguf_set_arr_data(ctx.get(), llama_arch_kv_name(LLM_ARCH_DEEPSEEK41, LLM_KV_ATTENTION_KV_SOURCE_LAYERS).c_str(),
+            GGUF_TYPE_UINT32, bad_src.data(), bad_src.size());
+
+    std::string log;
+    llama_log_set([](ggml_log_level, const char * text, void * user_data) {
+        ((std::string *) user_data)->append(text);
+    }, &log);
+
+    int ret = 1;
+    try {
+        get_model(ctx.get(), nullptr, seed, stdev, {});
+        LOG_ERR("test_dsv41_loader_rejects: the loader accepted a ratio-0 kv source\n");
+    } catch (const std::runtime_error &) {
+        if (log.find("compress ratio 0") != std::string::npos) {
+            ret = 0;
+        } else {
+            LOG_ERR("test_dsv41_loader_rejects: the load failed for the wrong reason:\n%s\n", log.c_str());
+        }
+    }
+
+    llama_log_set(nullptr, nullptr);
+    return ret;
+}
+
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
         struct {
@@ -2388,6 +2420,9 @@ int main(int argc, char ** argv) {
     init_normal_pool(seed, stdev);
 
     try {
+        if (test_dsv41_loader_rejects(arch_filter, seed, stdev)) {
+            return 1;
+        }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }

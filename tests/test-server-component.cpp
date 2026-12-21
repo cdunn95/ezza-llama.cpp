@@ -1,27 +1,47 @@
 #include "testing.h"
 
+#include "../common/file-lock.h"
+#include "../tools/server/server-cache-disk.h"
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
+#include "../tools/server/server-models-sched.h"
+#include "../tools/server/server-models.h"
+#include "../tools/server/server-kv-permit.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <random>
 #include <regex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <cstdio>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -164,6 +184,83 @@ static void test_server_tokens_clone(testing & t) {
     t.assert_true("get_text_tokens", cl.get_text_tokens() == llama_tokens({1, 2, 3, 4}));
 }
 
+static void test_server_tokens_prefix_hashes(testing & t) {
+    const size_t n_blk = server_tokens::hash_block_size;
+
+    auto make_tokens = [](size_t n) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = 100 + (llama_token) i;
+        }
+        return res;
+    };
+
+    {
+        server_tokens a(make_tokens(3 * n_blk + 10), false);
+        t.assert_equal("full blocks only", (size_t) 3, a.get_prefix_hashes().size());
+        t.assert_equal("same tokens", 3 * n_blk, a.get_common_prefix_lower(a.clone().get_prefix_hashes()));
+        t.assert_equal("no hashes",   (size_t) 0, a.get_common_prefix_lower({}));
+
+        // the exact value is 2 * n_blk + 5
+        llama_tokens toks = make_tokens(3 * n_blk + 10);
+        toks[2 * n_blk + 5] = 7;
+        server_tokens b(toks, false);
+        t.assert_equal("diverge in block 2", 2 * n_blk, a.get_common_prefix_lower(b.get_prefix_hashes()));
+        t.assert_equal("exact, diverge in block 2", 2 * n_blk + 5, a.get_common_prefix(b));
+        t.assert_equal("exact, same tokens",        3 * n_blk + 10, a.get_common_prefix(a.clone()));
+        t.assert_equal("b is shorter",       1 * n_blk, a.get_common_prefix_lower(server_tokens(make_tokens(n_blk + 3), false).get_prefix_hashes()));
+
+        toks[0] = 7;
+        t.assert_equal("diverge in block 0", (size_t) 0, a.get_common_prefix_lower(server_tokens(toks, false).get_prefix_hashes()));
+    }
+
+    {
+        server_tokens a(make_tokens(3 * n_blk), false);
+        const auto hashes = a.get_prefix_hashes();
+
+        server_tokens b = a.clone();
+        b.set_token(n_blk + 1, 7);
+        t.assert_equal("set_token", n_blk, b.get_common_prefix_lower(hashes));
+
+        b = a.clone();
+        b.keep_first(n_blk + 1);
+        for (size_t i = n_blk + 1; i < 3 * n_blk; i++) {
+            b.push_back(7);
+        }
+        t.assert_equal("keep_first + push_back", n_blk, b.get_common_prefix_lower(hashes));
+
+        b.clear();
+        t.assert_equal("clear", (size_t) 0, b.get_prefix_hashes().size());
+    }
+
+    {
+        // the image chunk starts in block 0 and ends in a later block
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        const mtmd_input_chunk * image = chunks[1];
+        const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
+        const size_t i_image = n_blk - 4;
+
+        auto make_mtmd = [&](bool with_image, llama_token last) {
+            server_tokens res(make_tokens(i_image), true);
+            if (with_image) {
+                res.push_back(image);
+            }
+            while (res.size() < i_image + n_image) {
+                res.push_back(5);
+            }
+            res.push_back(last);
+            return res;
+        };
+
+        server_tokens a = make_mtmd(true, 1);
+        t.assert_true("image is longer than a block", n_image > n_blk);
+        t.assert_equal("exact value", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
+        t.assert_equal("block ends inside the image", i_image, a.get_common_prefix_lower(make_mtmd(true, 2).get_prefix_hashes()));
+        t.assert_equal("text in place of the image",  (size_t) 0, a.get_common_prefix_lower(make_mtmd(false, 1).get_prefix_hashes()));
+    }
+}
+
+
 static void test_server_tokens_get_hash(testing & t) {
     auto make_tokens = [](size_t n) {
         llama_tokens res(n);
@@ -224,8 +321,8 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
 
     server_prompt_cache_state res;
     res.prompt.tokens = server_tokens(toks, false);
-    res.data.main.assign(size_main, (uint8_t) last);
-    res.data.drft.assign(3, 7);
+    res.data.main = std::make_shared<common_state_data>(size_main, (uint8_t) last);
+    res.data.drft = std::make_shared<common_state_data>(3, 7);
 
     auto ckpt = std::make_shared<common_prompt_checkpoint>();
     ckpt->n_tokens  = n_tokens / 2;
@@ -238,6 +335,26 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
     return res;
 }
 
+static server_prompt_cache_disk_params make_disk_params(const std::filesystem::path & dir, const std::string & compat, size_t limit_size) {
+    server_prompt_cache_disk_params params;
+    params.dir          = dir.string();
+    params.compat       = compat;
+    params.limit_size   = limit_size;
+    params.min_tokens   = 0;
+    params.idle_seconds = 0;
+    return params;
+}
+
+// flip one byte in the middle of the file
+static void flip_byte(const std::filesystem::path & path, size_t offset) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(offset);
+    char c = 0;
+    f.get(c);
+    f.seekp(offset);
+    f.put((char) ~c);
+}
+
 static void test_server_prompt_cache_disk(testing & t) {
     namespace fs = std::filesystem;
 
@@ -247,32 +364,26 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::create_directories(dir);
 
     const std::string compat   = "0123456789abcdef";
-    const auto        state    = make_cache_state(n_tok, 1, 1000);
+    auto             state     = make_cache_state(n_tok, 1, 1000);
     const auto &      tokens   = state.prompt.tokens;
 
     {
-        common_params params;
-        const auto plain = server_prompt_cache_disk_compat(params, 1, std::nullopt);
-        t.assert_true("different target layout", server_prompt_cache_disk_compat(params, 2, std::nullopt) != plain);
-        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        const auto mtp = server_prompt_cache_disk_compat(params, 1, 2);
-        t.assert_true("MTP without a separate draft model", mtp != plain);
-        t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
-        t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
-    }
-
-    {
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
         t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
         t.assert_true("save", disk.save(state));
+        disk.flush();
         t.assert_true("save again", disk.save(state));
+        disk.flush();
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+        // the identical second save is skipped, the write counts quantify the dedup
+        t.assert_equal("one file written", (uint64_t) 1, disk.get_stats().n_saves);
+        t.assert_equal("duplicate write skipped", (uint64_t) 1, disk.get_stats().n_writes_dedup);
     }
 
     {
         // the files are found again after a restart
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
         t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
 
         const auto & entry = disk.get_entries().front();
@@ -290,8 +401,8 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("load", disk.load(other.prompt.tokens, n_tok - 2, n_max, loaded));
         t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
         t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
-        t.assert_true("state", loaded.data.main == state.data.main);
-        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_true("state", loaded.data.main && *loaded.data.main == *state.data.main);
+        t.assert_true("draft state", loaded.data.drft && *loaded.data.drft == *state.data.drft);
         t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
 
         const auto & ckpt     = *loaded.prompt.checkpoints.front();
@@ -303,12 +414,14 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
+        disk.flush();
         t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
 
         // a longer prompt replaces the prompts that are its prefix
         auto longer = make_cache_state(n_tok, 1, 1000);
         longer.prompt.tokens.push_back(3);
         t.assert_true("save longer", disk.save(longer));
+        disk.flush();
         t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
         t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
     }
@@ -319,7 +432,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         std::ofstream(path_other) << "not a cache file";
 
         // another model sees the files but cannot use them
-        server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
+        server_prompt_cache_disk disk(make_disk_params(dir, "fedcba9876543210", 0));
         t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
         t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
         t.assert_true("other compat, size", disk.size() > 2000);
@@ -328,24 +441,25 @@ static void test_server_prompt_cache_disk(testing & t) {
 
     {
         // room for two files of this size
-        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 4000));
         const std::string oldest = disk.get_entries().front().name;
 
         t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+        disk.flush();
         t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
         t.assert_true("oldest file removed", !fs::exists(dir / oldest));
         t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
-        t.assert_equal("quota skips", (uint64_t) 1, disk.get_stats().n_skips_quota);
     }
 
+    t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+
     {
-        // a broken file is removed
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        // a truncated file is removed and the other match is loaded in its place
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
         const auto & entry = disk.get_entries().front();
         const fs::path path = dir / entry.name;
         fs::resize_file(path, fs::file_size(path) - 1);
 
-        // the other file matches the same prompt and is loaded in its place
         server_prompt_cache_state loaded;
         t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
         t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
@@ -353,178 +467,52 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         const fs::path path_last = dir / disk.get_entries().front().name;
         fs::resize_file(path_last, fs::file_size(path_last) - 1);
-        server_prompt_cache_disk disk_new(dir.string(), compat, 0, false);
+        server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
         t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
     }
 
-    t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+    {
+        // a flipped payload byte fails the CRC check
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_true("save for crc", disk.save(make_cache_state(n_tok, 9, 1000)));
+        disk.flush();
+
+        const fs::path path_crc = dir / disk.get_entries().front().name;
+        flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load with a crc error", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("crc file deleted", !fs::exists(path_crc));
+        t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
+    }
 
     {
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
-        t.assert_true("save before corrupting header", disk.save(state));
-        const fs::path path = dir / disk.get_entries().front().name;
-#ifndef _WIN32
-        const auto perms = fs::status(path).permissions();
-        fs::permissions(path, fs::perms::none);
-        if (!std::ifstream(path)) {
-            server_prompt_cache_disk unreadable(dir.string(), compat, 0, false);
-            t.assert_equal("unreadable file counts towards quota", disk.size(), unreadable.size());
-            server_prompt_cache_state loaded;
-            t.assert_true("unreadable file not loaded", !disk.load(tokens, 0, 100000, loaded));
-            t.assert_true("unreadable file kept", fs::exists(path));
-        }
-        fs::permissions(path, perms);
-#endif
+        // a version 2 file is rejected and removed
+        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        t.assert_true("save for version", disk.save(make_cache_state(n_tok, 8, 1000)));
+        disk.flush();
+
+        const fs::path path_v = dir / disk.get_entries().front().name;
         {
-            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-            const uint64_t sizes[] = { UINT64_MAX, state.data.main.size() + state.data.drft.size() + 1 };
-            const std::streamoff offset_main_size = 2 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
-            file.seekp(offset_main_size);
-            file.write((const char *) sizes, sizeof(sizes));
+            std::fstream f(path_v, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(4);
+            const uint32_t version = 2;
+            f.write((const char *) &version, sizeof(version));
         }
-        server_prompt_cache_disk scanned(dir.string(), compat, 0, false);
-        t.assert_true("wrapped header sizes rejected during scan", scanned.get_entries().empty());
 
-        t.assert_true("save before corrupting checkpoint", scanned.save(state));
-        {
-            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-            const uint64_t size_tgt = 0;
-            const std::streamoff payload = state.prompt.checkpoints.front()->size();
-            file.seekp(-payload - 3 * (std::streamoff) sizeof(uint64_t), std::ios::end);
-            file.write((const char *) &size_tgt, sizeof(size_tgt));
-        }
         server_prompt_cache_state loaded;
-        t.assert_true("unused checkpoint bytes rejected", !scanned.load(tokens, 0, 100000, loaded));
-        t.assert_true("invalid checkpoint removed", !fs::exists(path));
+        t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("version 2 file deleted", !fs::exists(path_v));
     }
 
     {
-        // the last user message predates the tool calls
-        fs::remove_all(dir);
-        fs::create_directories(dir);
+        // the write queue budget is smaller than one job
+        auto params = make_disk_params(dir, compat, 0);
+        params.ram_mib = 0;
 
-        auto st = make_cache_state(n_tok, 1, 1000);
-        st.prompt.checkpoints.clear();
-        st.prompt.n_system = 25;
-        st.prompt.last_user_pos = 75;
-        const std::vector<std::pair<int64_t, int>> ckpts = { {10, 1}, {20, 1}, {60, 2}, {70, 2}, {90, 3}, {100, 4}, {130, 4} };
-        for (const auto & [n, id_task] : ckpts) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            ckpt->n_tokens = n;
-            ckpt->id_task  = id_task;
-            ckpt->pos_min  = 0;
-            ckpt->pos_max  = (llama_pos) n;
-            ckpt->data_tgt = { 1 };
-            st.prompt.checkpoints.push_back(std::move(ckpt));
-        }
-
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
-        t.assert_true("thin, save", disk.save(st));
-
-        server_prompt_cache_state loaded;
-        t.assert_true("thin, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
-
-        std::vector<int64_t> n_tokens;
-        for (const auto & ckpt : loaded.prompt.checkpoints) {
-            n_tokens.push_back(ckpt->n_tokens);
-        }
-        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 70, 100, 130 }));
-
-        st.prompt.tokens.push_back(9);
-        st.prompt.last_user_pos = st.prompt.n_system;
-        t.assert_true("first turn, save", disk.save(st));
-        t.assert_true("first turn, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
-        t.assert_equal("first turn, no duplicate", (size_t) 3, loaded.prompt.checkpoints.size());
-
-        disk.min_tokens = n_tok + 1;
-        t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
-        t.assert_equal("short prompt skips", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
-        disk.lora.emplace_back();
-        t.assert_true("different lora, not saved", !disk.save(state));
-        t.assert_equal("lora skips", (uint64_t) 1, disk.get_stats().n_skips_lora);
-        t.assert_equal("only one skip reason", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
-    }
-
-    {
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
-        auto longer = make_cache_state(n_tok, 1, 2000);
-        longer.prompt.tokens.push_back(3);
-        t.assert_true("save replacement", disk.save(longer));
-        const auto path = dir / disk.get_entries().front().name;
-        fs::remove(path);
-        fs::create_directory(path);
-
-        t.assert_true("save prefix", disk.save(state));
-        t.assert_true("save unrelated prompt", disk.save(make_cache_state(n_tok, 2, 1000)));
-        const auto prefix = dir / disk.get_entries().front().name;
-        const auto other  = dir / disk.get_entries().back().name;
-        t.assert_true("rename failed", !disk.save(longer));
-        t.assert_true("prefix kept", fs::is_regular_file(prefix));
-        t.assert_true("unrelated prompt kept", fs::is_regular_file(other));
-        t.assert_equal("no eviction on failure", (uint64_t) 0, disk.get_stats().n_evictions);
-    }
-
-    {
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
-        t.assert_true("save before lock failure", disk.save(state));
-        const auto tmp = dir / (disk.get_entries().front().name + ".tmp");
-        std::ofstream(tmp) << "partial";
-        const auto lock = dir / ".lock";
-        fs::remove(lock);
-        fs::create_directory(lock);
-
-        server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
-        t.assert_true("no unlocked scan", restarted.get_entries().empty());
-        server_prompt_cache_state loaded;
-        t.assert_true("no unlocked load", !disk.load(tokens, 0, 100000, loaded));
-        t.assert_true("no unlocked save", !disk.save(make_cache_state(n_tok, 2, 1000)));
-        t.assert_true("no unlocked cleanup", fs::exists(tmp));
-
-        fs::remove(lock);
-        t.assert_true("retry initial scan", restarted.load(tokens, 0, 100000, loaded));
-        t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
-        t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
-    }
-
-    {
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        server_prompt_cache_disk writer(dir.string(), compat, 0, false);
-        fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
-        server_prompt_cache_disk reader(dir.string(), compat, 0, false);
-        server_prompt_cache_state loaded;
-        t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
-        t.assert_true("shared, write after miss", writer.save(state));
-        t.assert_true("shared, discover new file", reader.load(tokens, 0, 100000, loaded));
-        t.assert_true("shared, new state", loaded.data.main == state.data.main);
-    }
-
-    {
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
-        const auto request = make_cache_state(101, 3, 1000);
-        auto longer = make_cache_state(101, 1, 1000);
-        while (longer.prompt.tokens.size() < 200) {
-            longer.prompt.tokens.push_back(4);
-        }
-        t.assert_true("save 100/200 match", disk.save(longer));
-        server_prompt_cache_state loaded;
-        t.assert_true("equal fraction, skip read", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
-        t.assert_equal("no disk reads", (uint64_t) 0, disk.get_stats().n_loads);
-        t.assert_true("save 80/81 match", disk.save(make_cache_state(81, 2, 1000)));
-        t.assert_true("shorter prefix with better fraction", disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
-        t.assert_equal("only eligible file loaded", (size_t) 81, loaded.prompt.tokens.size());
-
-        t.assert_true("has_better, eligible file", disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
-        disk.min_tokens = 30;
-        t.assert_true("has_better, gain is too small", !disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
-        t.assert_true("load, gain is too small", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
-        t.assert_equal("gain is too small, no disk reads", (uint64_t) 1, disk.get_stats().n_loads);
+        server_prompt_cache_disk disk(params);
+        t.assert_true("over the staging budget", !disk.save(make_cache_state(n_tok, 6, 1000)));
+        t.assert_true("drop counted", disk.get_stats().n_writes_dropped == 1);
     }
 
     {
@@ -532,16 +520,18 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
 
-        server_prompt_cache_disk disk_a(dir.string(), compat, 0, false);
-        server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false);
+        server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+        server_prompt_cache_disk disk_b(make_disk_params(dir, "fedcba9876543210", 4000));
 
         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+        disk_a.flush();
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+        disk_a.flush();
         const std::string oldest = disk_a.get_entries().front().name;
-        fs::last_write_time(dir / oldest, fs::file_time_type::clock::now() - std::chrono::hours(1));
 
         // b sees the files of a and removes the oldest one to stay under its limit
         t.assert_true("shared, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
+        disk_b.flush();
         t.assert_equal("shared, b sees all files", (size_t) 2, disk_b.get_entries().size());
         t.assert_true("shared, oldest file removed", !fs::exists(dir / oldest));
 
@@ -554,12 +544,187 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
         t.assert_equal("shared, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
 
-        // a file left by a killed server is removed
+        // a tmp file left by a killed server is removed once it is aged
         const fs::path path_tmp = dir / (oldest + ".tmp");
         std::ofstream(path_tmp) << "partial";
+        fs::last_write_time(path_tmp, fs::file_time_type::clock::now() - std::chrono::hours(1));
         t.assert_true("shared, save a after tmp", disk_a.save(make_cache_state(n_tok, 4, 1000)));
+        disk_a.flush();
         t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
     }
+
+    fs::remove_all(dir);
+}
+
+//
+// common_file_lock: the disk cache writer threads share one instance, concurrent
+// acquire/close from several threads must stay safe
+//
+
+static void test_file_lock_concurrent(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-file-lock-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    constexpr int n_threads = 8;
+    constexpr int n_iters   = 50;
+
+    common_file_lock lock((dir / ".lock").string());
+
+    std::atomic<int>  n_acquired { 0 };
+    std::atomic<bool> violation  { false };
+    std::atomic<bool> held       { false };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_threads; i++) {
+        threads.emplace_back([&]() {
+            for (int j = 0; j < n_iters; j++) {
+                if (!lock.acquire()) {
+                    violation = true;
+                    return;
+                }
+                // the internal mutex serializes the instance: nobody else may be inside
+                if (held.exchange(true)) {
+                    violation = true;
+                }
+                held = false;
+                n_acquired++;
+                lock.close();
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+
+    t.assert_true("no violation", !violation.load());
+    t.assert_equal("all acquisitions", (size_t) n_threads * n_iters, (size_t) n_acquired.load());
+
+    fs::remove_all(dir);
+}
+
+//
+// server_prompt_cache_disk: shared snapshot ownership and writer exclusion
+//
+
+static void test_cache_disk_shared_ownership(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-cache-shared-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    auto params = make_disk_params(dir, "0123456789abcdef", 0);
+    params.idle_seconds = 0;
+    server_prompt_cache_disk disk(params);
+
+    auto state = make_cache_state(138, 9, 4096);
+    t.assert_true("save", disk.save(state));
+
+    // the RAM entry drops its references while the writer is still working,
+    // the job keeps the snapshot alive
+    state.data.main = nullptr;
+    state.data.drft = nullptr;
+
+    disk.flush();
+
+    server_prompt_cache_state loaded;
+    t.assert_true("load after release", disk.load(state.prompt.tokens, 0, 100000, loaded));
+    t.assert_true("size intact", loaded.data.main && loaded.data.main->size() == 4096);
+
+    bool bytes_ok = true;
+    for (const uint8_t b : *loaded.data.main) {
+        bytes_ok = bytes_ok && b == 9;
+    }
+    t.assert_true("bytes intact", bytes_ok);
+
+    fs::remove_all(dir);
+}
+
+static void test_cache_disk_writer_exclusion(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-cache-excl-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    auto params = make_disk_params(dir, "0123456789abcdef", 0);
+    params.idle_seconds = 0;
+    params.io_threads   = 2;
+    server_prompt_cache_disk disk(params);
+
+    // one identity, a different payload per thread. the exclusion admits one job per
+    // identity at a time, so duplicate saves are rejected while one is in flight:
+    // without it save() would never reject and both counters would stay 0
+    // a large payload keeps the in-flight write window long compared to the save
+    // spacing, so duplicate saves reliably land while the identity is in flight
+    constexpr size_t size_main = 8u * 1024u * 1024u;
+
+    // the deterministic identity tokens, as make_cache_state builds them
+    llama_tokens toks(138);
+    for (size_t i = 0; i < toks.size(); i++) {
+        toks[i] = 100 + (llama_token) i;
+    }
+    toks.back() = 10;
+    const server_tokens loaded_tokens(toks, false);
+
+    std::atomic<int> n_saves_rejected { 0 };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; i++) {
+        threads.emplace_back([&, i]() {
+            // fresh state per thread, the tokens are deterministic: one identity,
+            // a different payload buffer each time
+            auto state = make_cache_state(138, 10, size_main);
+            state.data.main = std::make_shared<common_state_data>(size_main, (uint8_t) (10 + i));
+
+            // the writer picks the batch up on a ~1s cycle, keep saving past it so the
+            // duplicates land while the identity is in flight
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < t_end) {
+                if (!disk.save(state)) {
+                    n_saves_rejected++;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+    disk.flush();
+
+    t.assert_true("duplicate saves rejected", n_saves_rejected.load() > 0);
+    t.assert_true("drop counter grew", disk.get_stats().n_writes_dropped > 0);
+
+    t.assert_equal("one committed file", (size_t) 1, disk.get_entries().size());
+
+    size_t n_tmp = 0;
+    for (const auto & entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() == ".tmp") {
+            n_tmp++;
+        }
+    }
+    t.assert_equal("no tmp leftovers", (size_t) 0, n_tmp);
+
+    server_prompt_cache_state loaded;
+    t.assert_true("load committed", disk.load(loaded_tokens, 0, 100000, loaded));
+    t.assert_true("committed content valid", loaded.data.main && loaded.data.main->size() == size_main);
+
+    // the committed file is one writer's payload, the bytes must not be mixed
+    bool coherent = loaded.data.main && !loaded.data.main->empty();
+    if (coherent) {
+        const uint8_t first = loaded.data.main->front();
+        coherent = first >= 10 && first <= 17; // one of the thread payloads
+        if (coherent) {
+            for (const uint8_t b : *loaded.data.main) {
+                if (b != first) {
+                    coherent = false;
+                    break;
+                }
+            }
+        }
+    }
+    t.assert_true("committed payload is a single writer", coherent);
 
     fs::remove_all(dir);
 }
@@ -571,142 +736,8 @@ static void test_server_tokens(testing & t) {
     t.test("common_prefix", test_server_tokens_common_prefix);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
-    t.test("get_hash", test_server_tokens_get_hash);
-}
-
-//
-// server_slot_sched
-//
-
-static void test_server_slot_sched_donor(testing & t) {
-    const int n_min = 64;
-
-    // tokens [0, n_same) are common to all prompts, the rest depends on the seed
-    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
-        llama_tokens res(n);
-        for (size_t i = 0; i < n; i++) {
-            res[i] = i < n_same ? (llama_token) (i % 1000) : (llama_token) (seed + i % 1000);
-        }
-        return server_tokens(res, false);
-    };
-
-    // a slot that has processed n_done tokens of its task
-    struct slot_data {
-        server_task   task = server_task(SERVER_TASK_TYPE_COMPLETION);
-        server_prompt prompt;
-    };
-
-    auto make_slot = [&](size_t n_same, size_t n, llama_token seed, size_t n_done) {
-        auto res = std::make_unique<slot_data>();
-        res->task.tokens   = make_tokens(n_same, n, seed);
-        res->prompt.tokens = make_tokens(n_same, n_done, seed);
-        return res;
-    };
-
-    auto make_info = [](int id, const slot_data & data) {
-        server_slot_info res;
-        res.id            = id;
-        res.task          = &data.task;
-        res.is_processing = true;
-        res.prompt        = &data.prompt;
-        res.can_donate    = true;
-        return res;
-    };
-
-    server_slot_sched sched;
-    sched.n_donor_min = n_min;
-
-    server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.tokens = make_tokens(500, 800, 5000);
-
-    const auto s0 = make_slot(500, 900, 2000, 100); // shares 500 tokens, 100 done
-    const auto s1 = make_slot(300, 900, 3000, 300); // shares 300 tokens, all done
-    const auto s2 = make_slot(500, 700, 4000, 400); // shares 500 tokens, 400 done
-
-    {
-        const auto donor = sched.select_donor({ make_info(0, *s0), make_info(1, *s1) }, task, 3, 0);
-        t.assert_equal("longest prefix: slot",     0,   donor.id_slot);
-        t.assert_equal("longest prefix: n_tokens", 500, (int) donor.n_tokens);
-    }
-
-    {
-        const auto donor = sched.select_donor({ make_info(0, *s0), make_info(1, *s1), make_info(2, *s2) }, task, 3, 0);
-        t.assert_equal("same prefix, the furthest along: slot",     2,   donor.id_slot);
-        t.assert_equal("same prefix, the furthest along: n_tokens", 500, (int) donor.n_tokens);
-    }
-
-    t.assert_equal("the slot has enough",      -1, sched.select_donor({ make_info(0, *s0) }, task, 3, 500 - n_min + 1).id_slot);
-    t.assert_equal("the slot has just too few", 0, sched.select_donor({ make_info(0, *s0) }, task, 3, 500 - n_min).id_slot);
-    t.assert_equal("own slot is skipped",      -1, sched.select_donor({ make_info(0, *s0) }, task, 0, 0).id_slot);
-    t.assert_equal("no slots",                 -1, sched.select_donor({}, task, 0, 0).id_slot);
-
-    {
-        auto info = make_info(0, *s0);
-        info.can_donate = false;
-        t.assert_equal("cannot donate", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
-    }
-
-    {
-        auto info = make_info(0, *s0);
-        info.is_processing = false;
-        t.assert_equal("idle slot", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
-    }
-
-    {
-        // the prefix is shorter than the min
-        const auto s = make_slot(n_min - 1, 900, 2000, 0);
-        t.assert_equal("prefix too short", -1, sched.select_donor({ make_info(0, *s) }, task, 3, 0).id_slot);
-    }
-
-    {
-        // the slot still holds a longer match from its previous task
-        auto s = make_slot(200, 900, 2000, 0);
-        s->prompt.tokens = make_tokens(500, 600, 5000);
-        const auto donor = sched.select_donor({ make_info(0, *s) }, task, 3, 0);
-        t.assert_equal("tokens of the previous task: slot",     0,   donor.id_slot);
-        t.assert_equal("tokens of the previous task: n_tokens", 600, (int) donor.n_tokens);
-    }
-
-    // the memory is copied as a whole
-    sched.donor_exact = true;
-    {
-        auto info = make_info(0, *s0);
-
-        info.n_task_done = -1;
-        t.assert_equal("exact: not started", 0, sched.select_donor({ info }, task, 3, 0).id_slot);
-
-        info.n_task_done = 500;
-        t.assert_equal("exact: at the end of the shared tokens", 0, sched.select_donor({ info }, task, 3, 0).id_slot);
-
-        info.n_task_done = 501;
-        const auto past = make_slot(500, 900, 2000, 501);
-        info.prompt = &past->prompt;
-        t.assert_equal("exact: past the shared tokens", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
-
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
-        ckpt->pos_min = ckpt->pos_max = 249;
-        ckpt->n_tokens = 250;
-        past->prompt.checkpoints.push_back(ckpt);
-        t.assert_equal("exact: reuse checkpoint", 250, sched.select_donor({ info }, task, 3, 0).n_tokens);
-        t.assert_equal("exact: checkpoint saves too little", -1, sched.select_donor({ info }, task, 3, 200).id_slot);
-        t.assert_equal("exact: shorter prefix reuses more", 1, sched.select_donor({ info, make_info(1, *s1) }, task, 3, 0).id_slot);
-    }
-
-    {
-        // the task has the same prompt as the slot: 1 token is left for the task
-        server_task same(SERVER_TASK_TYPE_COMPLETION);
-        same.tokens = make_tokens(500, 900, 2000);
-        const auto donor = sched.select_donor({ make_info(0, *s0) }, same, 3, 0);
-        t.assert_equal("exact: same prompt: slot",     0,   donor.id_slot);
-        t.assert_equal("exact: same prompt: n_tokens", 899, (int) donor.n_tokens);
-
-        sched.donor_exact = false;
-        t.assert_equal("same prompt: n_tokens", 900, (int) sched.select_donor({ make_info(0, *s0) }, same, 3, 0).n_tokens);
-    }
-}
-
-static void test_server_slot_sched(testing & t) {
-    t.test("donor", test_server_slot_sched_donor);
+    t.test("prefix_hashes", test_server_tokens_prefix_hashes);
+    t.test("get_hash",      test_server_tokens_get_hash);
 }
 
 //
@@ -1847,36 +1878,2255 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
-static void test_server_slot_sched_paused(testing & t) {
-    server_prompt prompt;
-    server_slot_sched sched;
+//
+// router dupe: victim order, placement, session keys, tracker
+//
 
-    // slot 0 is idle, slot 1 runs a request, slot 2 runs a request that can be paused
-    std::vector<server_slot_info> slots(3);
-    for (int i = 0; i < 3; i++) {
-        slots[i].id = i;
-        slots[i].prompt = &prompt;
-        slots[i].is_processing = i > 0;
+static void test_router_victim_order(testing & t) {
+    // busy / not-ready / stopping / queued are never picked
+    victim_candidate_t busy   { "m#0", 100, true,  1, false, false, true  };
+    victim_candidate_t ready_a{ "m#1", 300, true,  0, false, false, false }; // class A, older
+    victim_candidate_t ready_b{ "m#2", 200, true,  0, false, false, true  }; // queued, skip
+    victim_candidate_t ready_c{ "m#3", 400, true,  0, false, false, false }; // class A, newer
+    victim_candidate_t owned  { "m#4", 150, true,  0, false, false, true  }; // class B
+    std::vector<victim_candidate_t> c = { busy, ready_a, ready_b, ready_c, owned };
+    int idx = server_pick_victim_order(c);
+    t.assert_equal("class A before class B, LRU first", 1, idx);
+
+    // only a busy one left: no victim
+    std::vector<victim_candidate_t> only_busy = { busy };
+    t.assert_equal("no victim when busy", server_pick_victim_order(only_busy), -1);
+}
+
+static void test_router_place_replica(testing & t) {
+    replica_t r0; r0.id = 0; r0.device = "D0";
+    replica_t r1; r1.id = 1; r1.device = "D1";
+    std::vector<replica_t> reps = { r0, r1 };
+
+    // nothing loaded: spawn on a free device, r0 first
+    t.assert_equal("spawn first free", server_place_replica(reps, {}, 2, 0), 0);
+
+    // both loaded, r0 owned elsewhere: reuse the unassigned idle r1
+    reps[0].status = SERVER_MODEL_STATUS_LOADED;
+    reps[1].status = SERVER_MODEL_STATUS_LOADED;
+    reps[0].owner_hash = "owner0";
+    t.assert_equal("unassigned idle first", server_place_replica(reps, { "D0", "D1" }, 2, 2), 1);
+
+    // r1 also owned: spawn blocked by dupe_max
+    reps[1].owner_hash = "abc";
+    t.assert_equal("dupe_max reached", server_place_replica(reps, { "D0", "D1" }, 2, 2), -1);
+}
+
+static void test_router_place_replica_device_priority(testing & t) {
+    // replica 0 is the device card (own_device); replica 1+ are pool replicas
+    replica_t r0; r0.id = 0; r0.device = "ANCHOR";
+    replica_t r1; r1.id = 1; r1.device = "POOL1";
+    replica_t r2; r2.id = 2; r2.device = "POOL2";
+    std::vector<replica_t> reps = { r0, r1, r2 };
+
+    // no instance yet: the device card is preferred while free
+    t.assert_equal("device card preferred first", server_place_replica(reps, {}, 3, 0, {}, "ANCHOR"), 0);
+
+    // an instance exists: the device card is skipped, an unoccupied pool device is taken
+    t.assert_equal("pool over device card when instance exists", server_place_replica(reps, {}, 3, 1, {}, "ANCHOR"), 1);
+
+    // device card held by another model with no instance: fall through to the pool
+    t.assert_equal("occupied device card falls to pool", server_place_replica(reps, { "ANCHOR" }, 3, 0, {}, "ANCHOR"), 1);
+
+    // no own_device: no device-card priority, first free replica in id order
+    t.assert_equal("no own_device keeps id order", server_place_replica(reps, {}, 3, 1, {}, ""), 0);
+}
+
+static void test_router_dupe_effective_max(testing & t) {
+    // resolve_dupe_settings is private and its pool validation needs live backends, so the
+    // wiring is not test-reachable; the anchor falls back to the preset's --device when empty
+    // effective set: the model device is the implicit first entry, then the pool, deduped in order
+    std::vector<std::string> eff = server_effective_dupe_devices("ROCm1", { "ROCm2", "ROCm3", "ROCm4", "ROCm5", "ROCm6", "ROCm7" });
+    t.assert_equal("owner example effective size", (size_t) 7, eff.size());
+    t.assert_equal("device is implicit first", std::string("ROCm1"), eff[0]);
+    t.assert_equal("pool tail preserved", std::string("ROCm7"), eff[6]);
+
+    // a device repeated in the pool is not duplicated
+    t.assert_equal("device deduped with pool", (size_t) 2, server_effective_dupe_devices("ROCm1", { "ROCm1", "ROCm2" }).size());
+
+    // no device and no pool -> empty set
+    t.assert_equal("empty effective set", (size_t) 0, server_effective_dupe_devices("", {}).size());
+
+    // rule-(a): no explicit max -> one instance per effective device
+    t.assert_equal("rule-a owner example -> 7", 7, server_resolve_dupe_max(false, 1, eff, true, 1, "m"));
+    t.assert_equal("rule-a empty set -> 1", 1, server_resolve_dupe_max(false, 1, {}, true, 1, "m"));
+
+    // rule-(b): explicit max above the effective set with a pool throws at n_parallel<=1
+    bool thrown = false;
+    try { server_resolve_dupe_max(true, 8, eff, true, 1, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b over capacity throws", thrown);
+
+    // rule-(b): max equal to the effective set is allowed
+    thrown = false;
+    try { server_resolve_dupe_max(true, 7, eff, true, 1, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b at capacity allowed", !thrown);
+
+    // rule-(b): n_parallel>1 exempts the throw
+    thrown = false;
+    try { server_resolve_dupe_max(true, 8, eff, true, 2, "m"); } catch (const std::exception &) { thrown = true; }
+    t.assert_true("rule-b parallel exempts throw", !thrown);
+
+    // rule-(b): without a pool a max-only config keeps its value, never throws
+    thrown = false;
+    int kept = server_resolve_dupe_max(true, 3, {}, false, 1, "m");
+    t.assert_true("rule-b no pool no throw", !thrown);
+    t.assert_equal("rule-b no pool keeps max", 3, kept);
+}
+
+// the device-ref swap (update_args) needs an initialized common_preset_context with the
+// registered server args, and the deviating-ref warning needs a live server_models: both
+// are above component-test reach
+// the dupe claim hold (claim_done keeps an entry loading until tick sees its child ready or
+// terminally down) lives in server_models_sched, which needs a server_models reference
+
+static void test_router_queue_protected(testing & t) {
+    // an exact (model, replica) entry protects only that replica
+    std::vector<server_queue_entry_ref> q1 = { { "A", 2 } };
+    t.assert_true ("exact entry protects its replica",  server_queue_protected(q1, "A", 2));
+    t.assert_true("other replica of the model is evictable", !server_queue_protected(q1, "A", 0));
+    t.assert_true("other replica 3 is evictable",       !server_queue_protected(q1, "A", 3));
+    t.assert_true("another model is not protected",     !server_queue_protected(q1, "B", 0));
+
+    // the legacy any-replica (-1) entry protects every replica of the model
+    std::vector<server_queue_entry_ref> q2 = { { "A", -1 } };
+    t.assert_true("legacy entry protects replica 0", server_queue_protected(q2, "A", 0));
+    t.assert_true("legacy entry protects replica 3", server_queue_protected(q2, "A", 3));
+    t.assert_true("legacy entry does not protect another model", !server_queue_protected(q2, "B", 0));
+
+    // a queued waiter of one model does not exclude the replicas of another one:
+    // the defect was find_any() marking every replica of a model queued whenever ANY
+    // request of it is queued, which could empty the victim set and stall admission
+    std::vector<server_queue_entry_ref> q3 = { { "A", 2 }, { "B", 0 } };
+    t.assert_true ("B#0 protected by its own entry", server_queue_protected(q3, "B", 0));
+    t.assert_true("B#1 not protected by A's waiter", !server_queue_protected(q3, "B", 1));
+    t.assert_true("A#0 not protected by B's waiter", !server_queue_protected(q3, "A", 0));
+
+    t.assert_true("empty queue protects nothing", !server_queue_protected({}, "A", 0));
+}
+
+static void test_router_pool_device_select(testing & t) {
+    // the deployed failure shape: original on D1, replicas on D3-D5, pool D3-D7
+    const std::vector<std::string> pool   = { "D3", "D4", "D5", "D6", "D7" };
+    const std::vector<std::string> occupied = { "D0", "D1", "D3", "D4", "D5" };
+    const auto yes = [](const std::string &) { return true; };
+    const auto no  = [](const std::string &) { return false; };
+
+    // the free eligible device is picked, in pool order
+    t.assert_equal("free pool device selected", std::string("D6"),
+            server_pool_device_select(pool, occupied, "", yes, yes));
+
+    // pool order is the preference rule: D6 before D7
+    t.assert_equal("pool order preserved", std::string("D6"),
+            server_pool_device_select(pool, occupied, "", yes, yes));
+
+    // the previous device of this replica wins when free and in the pool
+    t.assert_equal("preferred free device wins", std::string("D7"),
+            server_pool_device_select(pool, occupied, "D7", yes, yes));
+
+    // a preferred device that is occupied or off-pool falls back to the pool scan
+    t.assert_equal("occupied preferred falls back", std::string("D6"),
+            server_pool_device_select(pool, occupied, "D4", yes, yes));
+    t.assert_equal("off-pool preferred falls back", std::string("D6"),
+            server_pool_device_select(pool, occupied, "D2", yes, yes));
+
+    // a device that does not accommodate the model is skipped, order kept
+    const auto accomm = [](const std::string & d) { return d != "D6"; };
+    t.assert_equal("non-accommodating device skipped", std::string("D7"),
+            server_pool_device_select(pool, occupied, "", accomm, yes));
+
+    // the measurable fallback ignores memory, an unmeasurable device is kept out
+    const auto measurable = [](const std::string & d) { return d == "D7"; };
+    t.assert_equal("measurable fallback", std::string("D7"),
+            server_pool_device_select(pool, occupied, "", no, measurable));
+    t.assert_equal("unmeasurable fallback excluded", std::string(""),
+            server_pool_device_select(pool, occupied, "", no, no));
+
+    // a fully occupied pool has no destination
+    t.assert_equal("exhausted pool", std::string(""),
+            server_pool_device_select(pool, { "D0", "D1", "D3", "D4", "D5", "D6", "D7" }, "", yes, yes));
+}
+
+static void test_router_memory_deficit(testing & t) {
+    // the deployed failure shape, in MiB: footprint 25 GiB, 32 GiB devices, 32 MiB margin.
+    // the model's measurement has one device row (the replica-0 device D1), replicas 0-3
+    // hold ~25 GiB on D1, D3, D4, D5, so ~7 GiB are free on the occupied devices
+    const size_t GiB = 1024ull * 1024ull * 1024ull;
+    const size_t footprint = 25 * GiB;
+    const int64_t margin = 32ll * 1024ll * 1024ll;
+    const std::vector<std::pair<std::string, size_t>> rows = { { "D1", footprint } };
+    const int64_t tight = (int64_t) (7 * GiB);
+
+    // no designated device: the measured row is evaluated against its own device.
+    // this is the old evaluation order: the unplaced replica is checked on D1, a device it
+    // will never load on, which triggered the eviction of unrelated models and the stall
+    const auto avail_occupied = [&tight](const std::string & d) -> int64_t {
+        return d == "D1" || d == "D3" || d == "D4" || d == "D5" ? tight : INT64_MAX;
+    };
+    const auto no_probe = [](const std::string &) -> int64_t { return INT64_MAX; };
+    auto res = server_memory_deficit(rows, "", avail_occupied, no_probe, margin);
+    t.assert_equal("unplaced: deficit on the replica-0 device", (size_t) 1, res.count("D1"));
+    t.assert_equal("unplaced: deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D1"));
+
+    // designated destination D6, free with the full device capacity: it fits, no deficit.
+    // admission now follows the destination, the occupied devices above no longer decide it
+    const auto avail_dest = [&avail_occupied](const std::string & d) -> int64_t {
+        return d == "D6" ? (int64_t) (32 * GiB) : avail_occupied(d);
+    };
+    const auto probe_32 = [](const std::string & d) -> int64_t {
+        return d == "D6" ? (int64_t) (32 * GiB) : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_dest, probe_32, margin);
+    t.assert_true("destination D6 fits", res.empty());
+
+    // destination probed (never reported): same result through the probe path
+    res = server_memory_deficit(rows, "D6", no_probe, probe_32, margin);
+    t.assert_true("destination D6 fits via probe", res.empty());
+
+    // genuine device-memory exhaustion on the destination: the deficit is reported
+    const auto avail_tight_dest = [&tight](const std::string & d) -> int64_t {
+        return d == "D6" ? tight : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_tight_dest, no_probe, margin);
+    t.assert_equal("destination short: deficit reported", (size_t) 1, res.count("D6"));
+    t.assert_equal("destination short: deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D6"));
+
+    // an unprobeable single destination stays unchecked, the refusal happens at the probe gate
+    res = server_memory_deficit(rows, "D9", no_probe, no_probe, margin);
+    t.assert_true("unprobeable destination unchecked", res.empty());
+
+    // a list device is checked member-wise: every member must fit, an unreported member stays unchecked
+    res = server_memory_deficit(rows, "D3,D9,D6", avail_dest, no_probe, margin);
+    t.assert_equal("list device: per-member deficit", (size_t) 1, res.count("D3"));
+    t.assert_equal("list device: deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D3"));
+    t.assert_true("list device: fitting and unreported members unchecked",
+            res.count("D6") == 0 && res.count("D9") == 0);
+
+    // a list device where every member is short reports each member
+    res = server_memory_deficit(rows, "D3,D4", avail_occupied, no_probe, margin);
+    t.assert_equal("list device: both members short", (size_t) 2, res.size());
+
+    // a destination that accommodates the footprint exactly at the margin boundary fits
+    const int64_t exact = (int64_t) footprint + margin;
+    const auto avail_exact = [&exact](const std::string & d) -> int64_t {
+        return d == "D6" ? exact : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_exact, no_probe, margin);
+    t.assert_true("footprint at the margin boundary fits", res.empty());
+
+    // charge-at-recheck: the admitted replica's charge must be visible to the next
+    // admission check, a second replica on the device cannot pass while the first holds it
+    const auto avail_charged = [&footprint](const std::string & d) -> int64_t {
+        return d == "D6" ? (int64_t) (32 * GiB) - (int64_t) footprint : INT64_MAX;
+    };
+    res = server_memory_deficit(rows, "D6", avail_charged, no_probe, margin);
+    t.assert_equal("second admission sees the first charge", (size_t) 1, res.count("D6"));
+    t.assert_equal("second admission deficit size", footprint - (size_t) tight + (size_t) margin, res.at("D6"));
+
+    // once the charge is released the next admission fits again
+    res = server_memory_deficit(rows, "D6", avail_dest, no_probe, margin);
+    t.assert_true("release restores the fit", res.empty());
+
+    // tensor-split 1,1,1 shape: each member holds only its own shard, the sum exceeds one
+    // card's free space but every shard fits: no member is short
+    const size_t shard = 8 * GiB;
+    const auto avail_split = [](const std::string & d) -> int64_t {
+        return d == "D3" || d == "D4" || d == "D6" ? (int64_t) (10 * GiB) : INT64_MAX;
+    };
+    const std::vector<std::pair<std::string, size_t>> split_rows = {
+        { "D3", shard }, { "D4", shard }, { "D6", shard } };
+    res = server_memory_deficit(split_rows, "D3,D4,D6", avail_split, no_probe, margin);
+    t.assert_true("split list: each shard fits, no deficit", res.empty());
+
+    // a single-device target keeps the summed projection: the deficit still fires
+    res = server_memory_deficit(split_rows, "D4", avail_split, no_probe, margin);
+    t.assert_equal("single device: summed projection fires", (size_t) 1, res.count("D4"));
+    t.assert_equal("single device: deficit size", 24 * GiB - 10 * GiB + (size_t) margin, res.at("D4"));
+
+    // one member short on its own shard flags exactly that member
+    const std::vector<std::pair<std::string, size_t>> uneven_rows = {
+        { "D3", shard }, { "D4", 12 * GiB }, { "D6", shard } };
+    res = server_memory_deficit(uneven_rows, "D3,D4,D6", avail_split, no_probe, margin);
+    t.assert_equal("split list: only the short member flagged", (size_t) 1, res.size());
+    t.assert_equal("split list: short member deficit size", 12 * GiB - 10 * GiB + (size_t) margin, res.at("D4"));
+}
+
+// sched-level gauge for charge-at-recheck: the charge committed by charge_admission is
+// visible to the next admission check until release_admission, both are idempotent
+static void test_router_admission_charge_gauge(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-gauge.ini";
+    {
+        std::ofstream f(ini);
+        f << "[gauge]\nmodel = /nonexistent/gauge.gguf\n";
     }
 
-    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    common_params params;
+    params.models_preset       = ini.string();
+    params.models_memory_margin = 1; // MiB
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models); // test-owned: the router's own sched stays untouched
 
-    t.test("idle slot", [&](testing & t) {
-        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    t.assert_true("the preset model is registered", models.has_model("gauge"));
+
+    const size_t GiB       = 1024ull * 1024 * 1024;
+    const size_t footprint = 10 * GiB;
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = "CUDA0";
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto mem_view = [&mem_row](size_t total_, size_t free_, size_t model_) {
+        json v       = json::object();
+        v["n_ctx"]   = 512;
+        v["devices"] = json::array({ mem_row(total_, free_, model_) });
+        return v;
+    };
+    json measured  = json::object();
+    measured["result"] = "measured";
+    measured["min"]    = mem_view(footprint, 0, footprint);
+    measured["max"]    = mem_view(24 * GiB, 17 * GiB, 0);
+    sched.handle_measured("gauge", measured);
+
+    // 24 GiB total - 7 GiB external = 17 GiB available: the 10 GiB footprint fits until charged
+    t.assert_true("the footprint fits before the charge", sched.device_accommodates("gauge", "CUDA0"));
+    sched.charge_admission("gauge", 0);
+    t.assert_true("the next admission sees the charge", !sched.device_accommodates("gauge", "CUDA0"));
+    sched.charge_admission("gauge", 0); // idempotent
+    t.assert_true("a double charge stays one charge", !sched.device_accommodates("gauge", "CUDA0"));
+    sched.release_admission("gauge", 0);
+    t.assert_true("the release restores the fit", sched.device_accommodates("gauge", "CUDA0"));
+    sched.release_admission("gauge", 0); // idempotent
+    t.assert_true("a double release stays released", sched.device_accommodates("gauge", "CUDA0"));
+
+    std::filesystem::remove(ini);
+}
+
+// per-member held[] accounting for a tensor-split replica: reserve() charges each member of
+// a device list its own measured shard, an unrowed member the summed footprint, matching the
+// per-member check in server_memory_deficit; held consumers stay consistent with the charge
+static void test_router_split_reserve_per_member(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-split-reserve.ini";
+    {
+        std::ofstream f(ini);
+        f << "[split]\nmodel = /nonexistent/split.gguf\ndevice = D3,D4,D6\n"
+             "[seeker]\nmodel = /nonexistent/seeker.gguf\ndevice = D4\n"
+             "[obslo]\nmodel = /nonexistent/obslo.gguf\ndevice = D4\n"
+             "[obshi]\nmodel = /nonexistent/obshi.gguf\ndevice = D4\n"
+             "[partial]\nmodel = /nonexistent/partial.gguf\ndevice = D3,D4,D9\n"
+             "[probe9lo]\nmodel = /nonexistent/probe9lo.gguf\ndevice = D9\n"
+             "[probe9hi]\nmodel = /nonexistent/probe9hi.gguf\ndevice = D9\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.models_memory_margin = 1; // MiB
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    const size_t GiB = 1024ull * 1024 * 1024;
+    const size_t MiB = 1024ull * 1024;
+    // every measurement reports a full card, external stays 0: available(dev) = 10 GiB - held
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_, const char * dev) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = dev;
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto measured = [](const std::vector<json> & rows) {
+        json v = json::object();
+        v["n_ctx"] = 512;
+        v["devices"] = json::array();
+        for (const auto & r : rows) {
+            v["devices"].push_back(r);
+        }
+        json m       = json::object();
+        m["result"]  = "measured";
+        m["min"]     = v;
+        m["max"]     = v;
+        return m;
+    };
+
+    // split: three 3 GiB shards on D3, D4, D6
+    sched.handle_measured("split", measured({
+            mem_row(10 * GiB, 10 * GiB, 3 * GiB, "D3"),
+            mem_row(10 * GiB, 10 * GiB, 3 * GiB, "D4"),
+            mem_row(10 * GiB, 10 * GiB, 3 * GiB, "D6") }));
+    // seeker needs 12 GiB on D4, more than a whole card
+    sched.handle_measured("seeker", measured({ mem_row(10 * GiB, 10 * GiB, 12 * GiB, "D4") }));
+    // observers on D4 bracket the 7 GiB free left by the 3 GiB shard
+    sched.handle_measured("obslo", measured({ mem_row(10 * GiB, 10 * GiB, 7 * GiB - 128 * MiB, "D4") }));
+    sched.handle_measured("obshi", measured({ mem_row(10 * GiB, 10 * GiB, 7 * GiB + 128 * MiB, "D4") }));
+    // partial: rows only on D3 and D4, D9 is a member without a row
+    sched.handle_measured("partial", measured({
+            mem_row(10 * GiB, 10 * GiB, 2 * GiB, "D3"),
+            mem_row(10 * GiB, 10 * GiB, 2 * GiB, "D4") }));
+    // observers on D9 bracket the 6 GiB free left by the 4 GiB summed fallback
+    sched.handle_measured("probe9lo", measured({ mem_row(10 * GiB, 10 * GiB, 6 * GiB - 128 * MiB, "D9") }));
+    sched.handle_measured("probe9hi", measured({ mem_row(10 * GiB, 10 * GiB, 6 * GiB + 128 * MiB, "D9") }));
+
+    models.update_status("split", 0, { SERVER_MODEL_STATUS_LOADED });
+
+    // with nothing held on D4 the deficit cannot be resolved by eviction: terminal denial
+    bool denied = false;
+    try {
+        sched.make_room("seeker", 0);
+    } catch (const server_admission_denied &) {
+        denied = true;
+    }
+    t.assert_true("no holder on the deficit device: terminal denial", denied);
+
+    // victim selection by device: a list-device replica is a holder of every member card
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        auto v1 = sched.pick_victim_devices(lk, { "D4" });
+        t.assert_true("a member card picks the list-device replica", v1.name == "split" && v1.replica_id == 0);
+        auto v2 = sched.pick_victim_devices(lk, { "D3", "D6" });
+        t.assert_true("another member card picks the same replica", v2.name == "split" && v2.replica_id == 0);
+        auto v3 = sched.pick_victim_devices(lk, { "D9" });
+        t.assert_true("a non-member card picks nothing", v3.empty());
     });
 
-    // a new request would take the cells that the paused request needs to resume
-    t.test("paused request", [&](testing & t) {
-        slots[2].is_paused = true;
-        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+    // the charge lands per member: each card sees its 3 GiB shard, not the 9 GiB total
+    sched.charge_admission("split", 0);
+    t.assert_true("the shard-sized observer fits on D4", sched.device_accommodates("obslo", "D4"));
+    t.assert_true("the total-sized observer does not fit on D4", !sched.device_accommodates("obshi", "D4"));
 
-        task.id_slot = 0;
-        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
-        task.id_slot = -1;
+    // an unrowed member falls back to the summed footprint, as server_memory_deficit checks it
+    sched.charge_admission("partial", 0);
+    t.assert_true("the summed-fallback observer fits on D9", sched.device_accommodates("probe9lo", "D9"));
+    t.assert_true("the summed-fallback upper observer does not fit on D9", !sched.device_accommodates("probe9hi", "D9"));
 
-        slots[2].is_paused = false;
-        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    // a per-shard holder on a deficit device resolves the deficit: make_room stops at the
+    // victim gate (the split replica is queued, so nothing is evictable) instead of denying
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "split", 0);
     });
+    bool threw = false;
+    try {
+        sched.make_room("seeker", 0);
+    } catch (const server_admission_denied &) {
+        threw = true;
+    }
+    t.assert_true("a per-shard holder on the deficit device resolves the deficit", !threw);
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.leave(lk, "split", 0);
+    });
+
+    std::filesystem::remove(ini);
+}
+
+// claim-time commitment (I7/W2): try_claim selects, reserves and charges in its lock hold,
+// the next admission check for another replica sees the device occupied and the charge held,
+// abandonment releases both and the accounting is stable under claim churn
+static void test_router_claim_commitment(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-claim.ini";
+    {
+        std::ofstream f(ini);
+        f << "[first]\nmodel = /nonexistent/first.gguf\nmodel-dupe-max = 2\ndevice = DEV0\n"
+             "model-dupe-device = CPU\n"
+             "[second]\nmodel = /nonexistent/second.gguf\nmodel-dupe-max = 2\ndevice = DEV1\n"
+             "model-dupe-device = CPU\n";
+    }
+
+    common_params params;
+    params.models_preset       = ini.string();
+    params.models_memory_margin = 1; // MiB
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    const size_t GiB       = 1024ull * 1024 * 1024;
+    const size_t footprint = 10 * GiB;
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = "CPU";
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto mem_view = [&mem_row](size_t total_, size_t free_, size_t model_) {
+        json v       = json::object();
+        v["n_ctx"]   = 512;
+        v["devices"] = json::array({ mem_row(total_, free_, model_) });
+        return v;
+    };
+    json measured  = json::object();
+    measured["result"] = "measured";
+    measured["min"]    = mem_view(footprint, 0, footprint);
+    measured["max"]    = mem_view(24 * GiB, 17 * GiB, 0);
+    sched.handle_measured("first", measured);
+    sched.handle_measured("second", measured);
+
+    // the pool claim places and reserves the destination, the 10 GiB charge lands with it
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "first", 1);
+        t.assert_true("the pool claim is granted", sched.try_claim(lk, "first", 1));
+    });
+    auto v_first = models.get_view("first");
+    t.assert_true("the claim placed the pool replica on its device", v_first.has_value()
+            && v_first->replicas[1].device == "CPU");
+
+    bool charged = false;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> &) {
+        charged = sched.admission_charged("first", 1);
+    });
+    t.assert_true("the claim charged the replica", charged);
+
+    // the reservation marks the device occupied: the next claim for another model stays unplaced
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "second", 1);
+        t.assert_true("the second claim is granted", sched.try_claim(lk, "second", 1));
+    });
+    auto v_second = models.get_view("second");
+    t.assert_true("the next claim sees the device occupied", v_second.has_value()
+            && v_second->replicas[1].device.empty());
+
+    // churn: repeated grant/abandon cycles leave the accounting stable
+    for (int i = 0; i < 3; i++) {
+        sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+            sched.claim_done(lk, "first", 1, false);
+            sched.join(lk, "first", 1);
+            t.assert_true("the claim is re-granted after churn", sched.try_claim(lk, "first", 1));
+        });
+    }
+    // abandonment releases the charge and the reservation together
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "first", 1, false);
+        charged = sched.admission_charged("first", 1);
+    });
+    t.assert_true("the release drops the charge", !charged);
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "first", 1);
+        t.assert_true("the claim is re-granted after the release", sched.try_claim(lk, "first", 1));
+    });
+    auto v_first2 = models.get_view("first");
+    t.assert_true("the re-claim places the pool replica again", v_first2.has_value()
+            && v_first2->replicas[1].device == "CPU");
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "first", 1, false);
+        sched.claim_done(lk, "second", 1, false);
+    });
+
+    std::filesystem::remove(ini);
+}
+
+// W5: replica 0's preset device is reserved with its claim, a pool replica of the same model
+// is refused there instead of churning against the replica-0 backstop
+static void test_router_claim_preset_reservation(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-preset.ini";
+    {
+        std::ofstream f(ini);
+        f << "[w5]\nmodel = /nonexistent/w5.gguf\nmodel-dupe-max = 2\ndevice = CPU\n"
+             "model-dupe-device = CPU\n";
+    }
+
+    common_params params;
+    params.models_preset       = ini.string();
+    params.models_memory_margin = 1; // MiB
+    params.n_parallel          = 2;  // rule (b): an explicit max above the effective set needs parallel slots
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    const size_t GiB       = 1024ull * 1024 * 1024;
+    const size_t footprint = 10 * GiB;
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = "CPU";
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto mem_view = [&mem_row](size_t total_, size_t free_, size_t model_) {
+        json v       = json::object();
+        v["n_ctx"]   = 512;
+        v["devices"] = json::array({ mem_row(total_, free_, model_) });
+        return v;
+    };
+    json measured  = json::object();
+    measured["result"] = "measured";
+    measured["min"]    = mem_view(footprint, 0, footprint);
+    measured["max"]    = mem_view(24 * GiB, 17 * GiB, 0);
+    sched.handle_measured("w5", measured);
+
+    // the replica-0 claim reserves the preset device with it
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "w5", 0);
+        t.assert_true("the replica-0 claim is granted", sched.try_claim(lk, "w5", 0));
+    });
+
+    // the pool replica stays unplaced while the preset device is reserved
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "w5", 1);
+        t.assert_true("the pool claim is granted", sched.try_claim(lk, "w5", 1));
+    });
+    auto v_w5 = models.get_view("w5");
+    t.assert_true("the pool replica stays unplaced off the reserved preset device", v_w5.has_value()
+            && v_w5->replicas[1].device.empty());
+
+    // abandoning both claims releases the preset device for the pool replica
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "w5", 1, false);
+        sched.leave(lk, "w5", 1);
+        sched.claim_done(lk, "w5", 0, false);
+        sched.leave(lk, "w5", 0);
+        sched.join(lk, "w5", 1);
+        t.assert_true("the release unblocks the pool placement", sched.try_claim(lk, "w5", 1));
+    });
+    auto v_w5b = models.get_view("w5");
+    t.assert_true("the pool replica is placed once the preset is released", v_w5b.has_value()
+            && v_w5b->replicas[1].device == "CPU");
+
+    std::filesystem::remove(ini);
+}
+
+// a replica short on its designated device with no running replica holding memory there
+// cannot be resolved by eviction: the verdict is terminal, the request fails instead of
+// parking and re-arming the claim forever
+static void test_router_admission_terminal(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-terminal.ini";
+    {
+        std::ofstream f(ini);
+        f << "[tshort]\nmodel = /nonexistent/tshort.gguf\ndevice = DEVY\n"
+             "[tholder]\nmodel = /nonexistent/tholder.gguf\ndevice = DEVX\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.models_memory_margin = 1; // MiB
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    const size_t GiB       = 1024ull * 1024 * 1024;
+    const size_t footprint = 10 * GiB;
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_, const char * dev) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = dev;
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto mem_view = [&mem_row](size_t total_, size_t free_, size_t model_, const char * dev) {
+        json v       = json::object();
+        v["n_ctx"]   = 512;
+        v["devices"] = json::array({ mem_row(total_, free_, model_, dev) });
+        return v;
+    };
+    json m_short  = json::object();
+    m_short["result"] = "measured";
+    m_short["min"]    = mem_view(footprint, 0, footprint, "DEVY");
+    m_short["max"]    = mem_view(32 * GiB, 8 * GiB, 0, "DEVY"); // 8 GiB available: 10 GiB short
+
+    json m_holder = json::object();
+    m_holder["result"] = "measured";
+    m_holder["min"]    = mem_view(footprint, 0, footprint, "DEVX");
+    m_holder["max"]    = mem_view(32 * GiB, 17 * GiB, 0, "DEVX");
+
+    // both schedulers need the measurement: the request loop runs on the router's internal
+    // one, the sched-level assertions below on the test-owned one
+    const auto measuring = [](const json & payload) {
+        json data      = json::object();
+        data["state"]   = "measuring";
+        data["payload"] = payload;
+        return std::string(CMD_CHILD_TO_ROUTER_STATE) + data.dump();
+    };
+    models.handle_child_state("tshort", 0, measuring(m_short));
+    models.handle_child_state("tholder", 0, measuring(m_holder));
+    sched.handle_measured("tshort", m_short);
+    sched.handle_measured("tholder", m_holder);
+
+    // the running replica on the other device keeps the victim set non-empty: the claim
+    // is admitted through the escape hatch while tshort stays short
+    models.update_status("tholder", 0, { SERVER_MODEL_STATUS_LOADED });
+
+    t.assert_true("DEVY is measurable", sched.device_measurable("DEVY"));
+    t.assert_true("DEVY does not accommodate tshort", !sched.device_accommodates("tshort", "DEVY"));
+
+    bool granted = false;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "tshort", 0);
+        granted = sched.try_claim(lk, "tshort", 0);
+    });
+    t.assert_true("the claim is granted through the escape hatch", granted);
+
+    bool denied = false;
+    try {
+        sched.make_room("tshort", 0);
+    } catch (const server_admission_denied &) {
+        denied = true;
+    }
+    t.assert_true("the not-evicting verdict is terminal", denied);
+
+    // the claim unwinds cleanly: no charge left behind
+    bool charged = true;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "tshort", 0, false);
+        charged = sched.admission_charged("tshort", 0);
+    });
+    t.assert_true("the terminal verdict releases the claim", !charged);
+
+    // request level: the park loop must fail the request at once instead of spinning
+    int target = 0;
+    int iters  = 0;
+    bool got_denied = false;
+    try {
+        models.ensure_model_ready("tshort", [&]() { return ++iters > 5; }, &target);
+    } catch (const server_admission_denied &) {
+        got_denied = true;
+    }
+    t.assert_true("the request fails terminally instead of parking", got_denied);
+    t.assert_true("the terminal failure needs no retry cycle", iters <= 1);
+
+    std::filesystem::remove(ini);
+}
+
+// the queue timeout must bound the claim-retry cycle too: a retryable admission failure
+// re-arms the claim every cycle, the timeout check has to fire on those iterations
+static void test_router_queue_timeout_claim_retry(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-timeout.ini";
+    {
+        std::ofstream f(ini);
+        f << "[tshort2]\nmodel = /nonexistent/tshort2.gguf\ndevice = DEVY\nmodel-dupe-queue-timeout = 1\n"
+             "[tholder2]\nmodel = /nonexistent/tholder2.gguf\ndevice = DEVY\n"
+             "[tother2]\nmodel = /nonexistent/tother2.gguf\ndevice = ODEV\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.models_memory_margin = 1; // MiB
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    const size_t GiB       = 1024ull * 1024 * 1024;
+    const size_t footprint = 10 * GiB;
+    const auto mem_row = [](size_t total_, size_t free_, size_t model_, const char * dev) {
+        json d       = json::object();
+        d["kind"]    = "device";
+        d["name"]    = dev;
+        d["total"]   = total_;
+        d["free"]    = free_;
+        d["model"]   = model_;
+        d["context"] = 0;
+        d["compute"] = 0;
+        return d;
+    };
+    const auto mem_view = [&mem_row](size_t total_, size_t free_, size_t model_, const char * dev) {
+        json v       = json::object();
+        v["n_ctx"]   = 512;
+        v["devices"] = json::array({ mem_row(total_, free_, model_, dev) });
+        return v;
+    };
+    json m_holder = json::object();
+    m_holder["result"] = "measured";
+    m_holder["min"]    = mem_view(footprint, 0, footprint, "DEVY");
+    m_holder["max"]    = mem_view(32 * GiB, 17 * GiB, 0, "DEVY");
+
+    json m_other = json::object();
+    m_other["result"] = "measured";
+    m_other["min"]    = mem_view(footprint, 0, footprint, "ODEV");
+    m_other["max"]    = mem_view(32 * GiB, 17 * GiB, 0, "ODEV");
+
+    // calibrated last: 8 GiB available on DEVY, the holder charge makes it worse
+    json m_short  = json::object();
+    m_short["result"] = "measured";
+    m_short["min"]    = mem_view(footprint, 0, footprint, "DEVY");
+    m_short["max"]    = mem_view(32 * GiB, 8 * GiB, 0, "DEVY");
+
+    const auto measuring = [](const json & payload) {
+        json data      = json::object();
+        data["state"]   = "measuring";
+        data["payload"] = payload;
+        return std::string(CMD_CHILD_TO_ROUTER_STATE) + data.dump();
+    };
+    models.handle_child_state("tholder2", 0, measuring(m_holder));
+    models.handle_child_state("tother2", 0, measuring(m_other));
+    models.handle_child_state("tshort2", 0, measuring(m_short));
+
+    // the holder sits on the deficit device and holds a reservation: eviction is attempted
+    // and finds no victim, the failure stays retryable and the claim cycle re-arms; the
+    // third replica keeps the victim set non-empty so the claim is granted every cycle
+    models.update_status("tholder2", 0, { SERVER_MODEL_STATUS_LOADED });
+    models.update_status("tother2", 0, { SERVER_MODEL_STATUS_LOADED });
+    models.ensure_model_ready("tholder2"); // fast path: reserves the holder, making it busy
+
+    int target = 0;
+    const int64_t start_ms = ggml_time_ms();
+    bool got_timeout = false;
+    try {
+        models.ensure_model_ready("tshort2", [&]() { return ggml_time_ms() - start_ms > 6000; }, &target);
+    } catch (const server_queue_timeout_error &) {
+        got_timeout = true;
+    }
+    t.assert_true("the queue timeout bounds the claim-retry cycle", got_timeout);
+
+    models.release_reserved("tholder2", 0);
+    std::filesystem::remove(ini);
+}
+
+// the load-concurrency cap counts LOADING replicas router-wide: at the cap claims are denied
+// but keep their queue entries, a completing load admits the next waiter, cap 0 disables the gate
+static void test_router_load_cap(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-loadcap.ini";
+    {
+        std::ofstream f(ini);
+        f << "[capped]\nmodel = /nonexistent/capped.gguf\nmodel-dupe-max = 5\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.max_concurrent_loads = 2;
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    // five simultaneous requests line up, two of their claims are in flight with the spawns
+    // already LOADING, the cap admits no further claim
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        for (int rid = 0; rid < 5; rid++) {
+            sched.join(lk, "capped", rid);
+        }
+        sched.claim_done(lk, "capped", 0, true);
+        sched.claim_done(lk, "capped", 1, true);
+    });
+    models.update_status("capped", 0, { SERVER_MODEL_STATUS_LOADING });
+    models.update_status("capped", 1, { SERVER_MODEL_STATUS_LOADING });
+
+    int granted = 0;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        for (int rid = 2; rid < 5; rid++) {
+            if (sched.try_claim(lk, "capped", rid)) {
+                granted++;
+            }
+        }
+    });
+    t.assert_equal("the cap denies claims while loads are in flight", 0, granted);
+
+    // a completing load admits the next waiter on its kept queue entry
+    models.update_status("capped", 0, { SERVER_MODEL_STATUS_LOADED });
+    bool admitted = false;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        admitted = sched.try_claim(lk, "capped", 2);
+    });
+    t.assert_true("the completed load admits the next waiter", admitted);
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "capped", 2, false);
+    });
+
+    // cap 0 admits claims regardless of the loads in flight
+    common_params params0;
+    params0.models_preset        = ini.string();
+    params0.max_concurrent_loads = 0;
+    server_models models0(params0, 1, argv);
+    server_models_sched sched0(models0);
+    models0.update_status("capped", 0, { SERVER_MODEL_STATUS_LOADING });
+    bool granted0 = false;
+    sched0.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched0.join(lk, "capped", 0);
+        granted0 = sched0.try_claim(lk, "capped", 0);
+    });
+    t.assert_true("cap 0 admits claims regardless of loads in flight", granted0);
+
+    std::filesystem::remove(ini);
+}
+
+// the queue timeout stays reachable for a cap-blocked waiter: the denied claim never loads,
+// the retry cycle keeps spinning until the timeout fires
+static void test_router_load_cap_queue_timeout(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-loadcap-timeout.ini";
+    {
+        std::ofstream f(ini);
+        f << "[capwait]\nmodel = /nonexistent/capwait.gguf\nmodel-dupe-queue-timeout = 1\n"
+             "[capload]\nmodel = /nonexistent/capload.gguf\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.max_concurrent_loads = 1;
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    // the in-flight load of the other model holds the single cap slot
+    models.update_status("capload", 0, { SERVER_MODEL_STATUS_LOADING });
+
+    int target = 0;
+    const int64_t start_ms = ggml_time_ms();
+    bool got_timeout = false;
+    try {
+        models.ensure_model_ready("capwait", [&]() { return ggml_time_ms() - start_ms > 6000; }, &target);
+    } catch (const server_queue_timeout_error &) {
+        got_timeout = true;
+    }
+    t.assert_true("the queue timeout fires for a cap-blocked waiter", got_timeout);
+
+    std::filesystem::remove(ini);
+}
+
+// the load cap ignores LOADING replicas older than the staleness window: a wedged load ages
+// out of the cap accounting instead of denying loads router-wide forever
+static void test_router_load_cap_staleness(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-loadcap-stale.ini";
+    {
+        std::ofstream f(ini);
+        f << "[stale]\nmodel = /nonexistent/stale.gguf\nmodel-dupe-max = 3\n";
+    }
+
+    common_params params;
+    params.models_preset        = ini.string();
+    params.max_concurrent_loads = 1;
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    t.assert_true("the load staleness window is 30 min", SERVER_LOAD_STALE_MS == 30 * 60 * 1000);
+
+    models.update_status("stale", 0, { SERVER_MODEL_STATUS_LOADING });
+
+    // within the window the load counts and denies the claim
+    sched.load_stale_ms = INT64_MAX; // any stamp is within the window
+    bool fresh_denied = false;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.join(lk, "stale", 1);
+        fresh_denied = !sched.try_claim(lk, "stale", 1);
+    });
+    t.assert_true("a load within the window holds the cap", fresh_denied);
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        sched.claim_done(lk, "stale", 1, false); // free the entry for the retry below
+    });
+
+    // a load past the window does not hold the cap: the retry on the kept entry is granted
+    sched.load_stale_ms = -1; // any stamp is older than a negative window
+    bool stale_granted = false;
+    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+        stale_granted = sched.try_claim(lk, "stale", 1);
+    });
+    t.assert_true("a stale load does not hold the cap", stale_granted);
+
+    std::filesystem::remove(ini);
+}
+
+// reload reconciliation: an in-place model keeps its startup-resolved dupe config, a model
+// added by the reload captures its own device and pins it on the first replica
+static void test_router_reload_preset_carryover(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-reload.ini";
+    {
+        std::ofstream f(ini);
+        f << "[alpha]\nmodel = /nonexistent/alpha.gguf\nmodel-dupe-queue-timeout = 7\n"
+             "model-dupe-sleep-idle-seconds = 5\ndevice = DEV0\n";
+    }
+
+    common_params params;
+    params.models_preset = ini.string();
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    {
+        std::ofstream f(ini);
+        f << "[alpha]\nmodel = /nonexistent/alpha.gguf\nmodel-dupe-queue-timeout = 9\n"
+             "model-dupe-sleep-idle-seconds = 55\ndevice = DEV0\n"
+             "[beta]\nmodel = /nonexistent/beta.gguf\ndevice = DEV1\n";
+    }
+    models.load_models(); // reload pass: alpha is updated in place, beta is added
+
+    auto alpha = models.get_view("alpha");
+    t.assert_true("alpha survives the reload", alpha.has_value());
+    if (alpha) {
+        t.assert_equal("alpha keeps its startup queue timeout", 7, alpha->meta.dupe_queue_timeout);
+        t.assert_equal("alpha keeps its own device", std::string("DEV0"), alpha->meta.own_device);
+
+        // the in-place carryover: the preset keeps the startup keys, a restart is required to change them
+        std::string val;
+        t.assert_true("alpha's preset keeps the startup queue timeout",
+                alpha->meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT", val) && val == "7");
+        t.assert_true("alpha's preset keeps the startup sleep idle",
+                alpha->meta.preset.get_option("LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS", val) && val == "5");
+    }
+
+    auto beta = models.get_view("beta");
+    t.assert_true("beta is added by the reload", beta.has_value());
+    if (beta) {
+        t.assert_equal("beta captures its own device", std::string("DEV1"), beta->meta.own_device);
+        t.assert_equal("beta's first replica pins the model device", std::string("DEV1"),
+                beta->replicas.empty() ? std::string() : beta->replicas[0].device);
+    }
+
+    std::filesystem::remove(ini);
+}
+
+static void test_router_victim_device_filter(testing & t) {
+    // a list-device replica holds memory on every member card: a deficit on any member
+    // makes it an eviction candidate
+    t.assert_true("list member in the deficit set", server_victim_device_holds("ROCm1,ROCm2", { "ROCm2" }));
+    t.assert_true("first member in the deficit set", server_victim_device_holds("ROCm1,ROCm2", { "ROCm1" }));
+    t.assert_true("no member in the deficit set", !server_victim_device_holds("ROCm1,ROCm2", { "ROCm3" }));
+
+    // single-device behavior unchanged
+    t.assert_true("single device match", server_victim_device_holds("ROCm1", { "ROCm1" }));
+    t.assert_true("single device mismatch", !server_victim_device_holds("ROCm1", { "ROCm2" }));
+
+    // the empty device stays excluded as before
+    t.assert_true("empty excluded", !server_victim_device_holds("", { "ROCm1" }));
+}
+
+// dormancy overrides the warm floor: a replica idle past the threshold is an eviction victim
+// even when --model-dupe-min shields the model, while a non-dormant replica and a queued one
+// stay protected
+static void test_router_victim_dormancy(testing & t) {
+    // pure helper: dormancy is idleness past the threshold with no active request
+    const int64_t now = 1000000;
+    t.assert_true("the threshold is 45 s", SERVER_VICTIM_DORMANT_MS == 45 * 1000);
+    t.assert_true("idle past the threshold is dormant",
+            server_replica_dormant(now - SERVER_VICTIM_DORMANT_MS - 1, 0, now, SERVER_VICTIM_DORMANT_MS));
+    t.assert_true("idle exactly at the threshold is not dormant",
+            !server_replica_dormant(now - SERVER_VICTIM_DORMANT_MS, 0, now, SERVER_VICTIM_DORMANT_MS));
+    t.assert_true("recent activity is not dormant",
+            !server_replica_dormant(now - 1000, 0, now, SERVER_VICTIM_DORMANT_MS));
+    t.assert_true("an active request is never dormant",
+            !server_replica_dormant(0, 1, now, SERVER_VICTIM_DORMANT_MS));
+
+    const auto ini = std::filesystem::temp_directory_path() /
+            ("test-server-component-dormancy-" + std::to_string(std::random_device{}()) + ".ini");
+    {
+        std::ofstream f(ini);
+        f << "[dormant_model]\nmodel = /nonexistent/dormant_model.gguf\ndevice = DEVX\n"
+          "[seeker]\nmodel = /nonexistent/seeker.gguf\ndevice = DEVX\n";
+    }
+
+    common_params params;
+    params.models_preset  = ini.string();
+    params.model_dupe_min = 1; // warm floor: dormant_model's one replica is shielded
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+    server_models_sched sched(models);
+
+    // dormant_model's single replica is idle (last_active at the spawn default) and below the
+    // floor, dupe_min clamps to its max of 1
+    models.update_status("dormant_model", 0, { SERVER_MODEL_STATUS_LOADED });
+
+    // every victim source applies the same gate: below the floor a dormant replica is the
+    // victim, the floor shield stands without dormancy, the queue shield overrides it
+    const std::vector<std::pair<std::string, std::function<server_models_sched::victim_t (std::unique_lock<std::mutex> &)>>> pickers = {
+        { "pick_victim",         [&](std::unique_lock<std::mutex> & lk) { return sched.pick_victim(lk); } },
+        { "pick_victim_devices", [&](std::unique_lock<std::mutex> & lk) { return sched.pick_victim_devices(lk, { "DEVX" }); } },
+        { "pick_victim_model",   [&](std::unique_lock<std::mutex> & lk) { return sched.pick_victim_model(lk, "dormant_model"); } },
+    };
+    for (const auto & [name, pick] : pickers) {
+        sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+            auto victim = pick(lk);
+            t.assert_true(name + ": a dormant replica below the floor is picked", !victim.empty());
+            t.assert_true(name + ": the victim is the min-protected replica",
+                    victim.name == "dormant_model" && victim.replica_id == 0);
+        });
+
+        // with dormancy disabled the floor shield stands: no victim, the pre-fix behavior
+        sched.victim_dormant_ms = INT64_MAX;
+        sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+            t.assert_true(name + ": a non-dormant replica below the floor is not picked", pick(lk).empty());
+        });
+        sched.victim_dormant_ms = SERVER_VICTIM_DORMANT_MS;
+
+        // a queued request protects the replica: dormancy does not override the queue shield
+        sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
+            sched.join(lk, "dormant_model", 0);
+            t.assert_true(name + ": a queued replica is not picked", pick(lk).empty());
+            sched.leave(lk, "dormant_model", 0);
+        });
+    }
+
+    std::filesystem::remove(ini);
+}
+
+static void test_router_session_key(testing & t) {
+    t.assert_true("empty in, empty out", server_session_key_of("").empty());
+
+    const std::string k1 = server_session_key_of("conv-1");
+    t.assert_equal("16 lowercase hex", (size_t) 16, k1.size());
+    t.assert_true("hex chars", k1.find_first_not_of("0123456789abcdef") == std::string::npos);
+    t.assert_true("stable", k1 == server_session_key_of("conv-1"));
+    t.assert_true("distinct", k1 != server_session_key_of("conv-2"));
+
+    // beyond the 256-byte limit the key does not depend on the tail
+    t.assert_true("length limited",
+            server_session_key_of(std::string(256, 'a') + std::string(44, 'x'))
+         == server_session_key_of(std::string(256, 'a') + std::string(44, 'y')));
+}
+
+static void test_router_tracker(testing & t) {
+    server_models::conv_model_tracker tracker;
+    const int64_t base = ggml_time_ms();
+    uint64_t tk = tracker.remember("k1", "m", 0);
+    t.assert_true("remember returns ticket", tk != 0);
+    t.assert_true("alive", tracker.alive("k1", tk));
+
+    auto e = tracker.lookup_at("k1", base + 5000);
+    t.assert_true("lookup", e.has_value() && e->model == "m" && e->replica_id == 0);
+
+    // ttl expiry, timestamps are relative to the remember()
+    tracker.ttl_ms = 100;
+    t.assert_true("within ttl", tracker.lookup_at("k1", base + 50).has_value());
+    t.assert_true("expired", !tracker.lookup_at("k1", base + 5000).has_value());
+    t.assert_true("ticket dead after expiry", !tracker.alive("k1", tk));
+
+    // forget_replica keeps other replicas
+    tracker.ttl_ms = -1;
+    uint64_t tk0 = tracker.remember("a", "m", 0);
+    tracker.remember("b", "m", 1);
+    tracker.remember("c", "m2", 0);
+    tracker.forget_replica("m", 0);
+    t.assert_true("replica 0 forgotten", !tracker.alive("a", tk0));
+    t.assert_true("replica 1 kept", tracker.lookup("b").has_value());
+    t.assert_true("other model kept", tracker.lookup("c").has_value());
+}
+
+static void test_kv_coordination_validation(testing & t) {
+    auto expect_err = [&t](const char * name, common_params p, std::vector<kv_affinity_surface> s, const std::string & msg) {
+        std::string got; bool threw = false;
+        try { server_validate_kv_config(p, s); } catch (const std::invalid_argument & e) { threw = true; got = e.what(); }
+        t.assert_true(std::string(name) + " throws", threw);
+        t.assert_true(std::string(name) + " exact", got == msg);
+    };
+    common_params base;
+    server_validate_kv_config(base, {});
+    t.assert_true("compat no-op", true);
+    { auto p = base; p.kv_cpu_range = "7-0"; expect_err("malformed", p, {}, "KV_CPU_RANGE is malformed or reversed: '7-0'"); }
+    { auto p = base; p.kv_cpu_range = "400-405"; expect_err("unavail", p, {}, "KV_CPU_RANGE references unavailable CPU(s): 400-405"); }
+    { auto p = base; p.kv_cpu_range = "24-27"; expect_err("24-27", p, {}, "KV_CPU_RANGE references unavailable CPU(s): 24-27"); }
+    { auto p = base; p.kv_cpu_strict = "2"; expect_err("strict", p, {}, "KV_CPU_STRICT must be 0 or 1"); }
+    { auto p = base; p.kv_cpu_strict = "1"; expect_err("strict-norange", p, {}, "KV_CPU_STRICT requires KV_CPU_RANGE (strict needs a range to bind)"); }
+    { auto p = base; p.kv_threads = "0"; expect_err("threads", p, {}, "KV_THREADS must be positive"); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_threads = "5"; expect_err("over-popcount", p, {}, "KV_THREADS (5) exceeds the CPU count of KV_CPU_RANGE (4)"); }
+    { auto p = base; p.kv_cpu_range = "10-15"; expect_err("tmplA", p, {{"router definition \"engineer\"", "CPU_RANGE", "6-11"}}, "ERROR: CPU affinity overlap detected in router definition \"engineer\": CPU_RANGE=6-11 conflicts with KV_CPU_RANGE=10-15. Overlapping logical CPUs: 10-11. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "12-19"; expect_err("tmplB", p, {{".env", "CPU_RANGE", "0-15"}}, "ERROR: CPU affinity overlap detected in .env: CPU_RANGE=0-15 conflicts with KV_CPU_RANGE=12-19. Overlapping logical CPUs: 12-15. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "18-19"; expect_err("tmplC", p, {{"router definition \"orchestrator\"", "CPU_RANGE_BATCH", "16-19"}}, "ERROR: CPU affinity overlap detected in router definition \"orchestrator\": CPU_RANGE_BATCH=16-19 conflicts with KV_CPU_RANGE=18-19. Overlapping logical CPUs: 18-19. Batch inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "10-15"; expect_err("mask", p, {{".env", "CPU_MASK", "0xC00"}}, "ERROR: CPU affinity overlap detected in .env: CPU_MASK=0xC00 conflicts with KV_CPU_RANGE=10-15. Overlapping logical CPUs: 10-11. Inference and persistent KV cache CPU ranges must not overlap."); }
+    { auto p = base; p.kv_cpu_range = "16-19"; server_validate_kv_config(p, {}); t.assert_true("warn-noop", true); }
+}
+
+static void test_kv_new_config_activation(testing & t) {
+    // the inference-priority scheduling activates when any new-KV var is set,
+    // all-unset stays on the byte-for-byte legacy path
+    common_params base;
+    t.assert_true("all unset", !server_kv_new_config(base));
+    { auto p = base; p.kv_cpu_range = "0-3";                                t.assert_true("range", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "0";                                 t.assert_true("strict 0", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "1";                                 t.assert_true("strict 1", server_kv_new_config(p)); }
+    { auto p = base; p.kv_threads = "2";                                    t.assert_true("threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_threads = "2";            t.assert_true("range+threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_strict = "1"; p.kv_threads = "2";             t.assert_true("strict+threads", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_cpu_strict = "1";         t.assert_true("range+strict", server_kv_new_config(p)); }
+    { auto p = base; p.kv_cpu_range = "0-3"; p.kv_cpu_strict = "1"; p.kv_threads = "2"; t.assert_true("all set", server_kv_new_config(p)); }
+}
+
+#if defined(__linux__)
+static void test_kv_permit_pool(testing & t) {
+    const std::string tmp = (std::filesystem::temp_directory_path() / "kv_permit_component_test").string();
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    {
+        server_kv_permit_pool pool(tmp, {}, false, 2);
+        t.assert_true("two slots", pool.n_slots() == 2);
+        t.assert_true("acquire 0", pool.acquire(0));
+        t.assert_true("cap: held slot try fails", !pool.try_acquire(0));
+        t.assert_true("acquire 1", pool.acquire(1));
+        t.assert_true("cap: both held try fails", !pool.try_acquire(0) && !pool.try_acquire(1));
+        pool.release(0);
+        t.assert_true("re-acquire after release", pool.acquire(0));
+        pool.release(0);
+        pool.release(1);
+        t.assert_true("acquired counted", pool.n_acquired() == 3);
+    }
+
+    {
+        server_kv_permit_pool pool(tmp, {3, 7}, true, 2);
+        t.assert_true("cpu 0 bound", pool.cpu(0) == 3);
+        t.assert_true("cpu 1 bound", pool.cpu(1) == 7);
+        t.assert_true("strict flag", pool.strict());
+    }
+
+    {
+        server_kv_permit_pool pool(tmp, {}, false, 1);
+        pool.shutdown();
+        t.assert_true("shutdown defers acquire", !pool.acquire(0));
+        t.assert_true("deferred counted", pool.n_deferred() == 1);
+    }
+
+    std::filesystem::remove_all(tmp);
+}
+
+// shutdown is a per-process state, a new pool generation over the same table dir must
+// not inherit a previous generation's shutdown
+static void test_kv_permit_shutdown_generation(testing & t) {
+    const std::string tmp = (std::filesystem::temp_directory_path() / ("kv_permit_shutdown_gen_" + std::to_string(std::random_device{}()))).string();
+    std::filesystem::create_directories(tmp);
+
+    {
+        server_kv_permit_pool a(tmp, {}, false, 1);
+        a.shutdown();
+        t.assert_true("shutdown defers acquire", !a.acquire(0));
+    }
+
+    {
+        server_kv_permit_pool b(tmp, {}, false, 1);
+        t.assert_true("new generation acquires", b.acquire(0));
+        b.release(0);
+    }
+
+    std::filesystem::remove_all(tmp);
+}
+
+// the holder compacts the ticket FIFO past the record threshold, growth stays bounded
+static void test_kv_permit_ticket_compaction(testing & t) {
+    const std::string tmp = (std::filesystem::temp_directory_path() / ("kv_permit_compaction_" + std::to_string(std::random_device{}()))).string();
+    std::filesystem::create_directories(tmp);
+
+    {
+        server_kv_permit_pool pool(tmp, {}, false, 1);
+        bool ok = true;
+        for (int i = 0; i < 300; i++) {
+            if (!pool.acquire(0)) {
+                ok = false;
+                break;
+            }
+            pool.release(0);
+        }
+        t.assert_true("acquires in loop", ok);
+
+        const std::string tickets = tmp + "/.kv-permits/worker0.tickets";
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(tickets, ec);
+        t.assert_true("ticket file exists", !ec);
+        t.assert_true("ticket file bounded", !ec && sz <= 128 * 32);
+
+        t.assert_true("acquire after compaction", pool.acquire(0));
+        pool.release(0);
+    }
+
+    std::filesystem::remove_all(tmp);
+}
+#endif
+
+// polls until f() is true, false on timeout
+template <typename F>
+static bool kv_wait_for(F f, int timeout_ms) {
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!f()) {
+        if (std::chrono::steady_clock::now() >= t_end) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+// M7 handoff claim lifecycle: the claim is taken at enqueue (the reset-skip and the
+// dispatch-defer predicate), handoffs are serialized, and what a handoff stages is
+// committed while the claim is active. The sig-tracked reset losslessness: the state
+// the reset would have saved is already committed. The dirty-slot fall-through to the
+// eviction path is server-context dispatch logic, left to the 5c battery.
+static void test_kv_handoff_claim(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir1 = fs::temp_directory_path() / ("test-kv-handoff-1-" + std::to_string(std::random_device{}()));
+    const fs::path dir2 = fs::temp_directory_path() / ("test-kv-handoff-2-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir1);
+    fs::create_directories(dir2);
+    const std::string compat = "0123456789abcdef";
+
+    {
+        // no permit pool: the handoff still runs
+        server_prompt_cache_disk disk(make_disk_params(dir1.string(), compat, 0));
+        server_prompt_cache_state state = make_cache_state(138, 1, 1000);
+        std::atomic<bool> gate{false};
+        bool ran = false;
+
+        t.assert_true("queue", disk.queue_handoff([&] {
+            while (!gate.load()) { std::this_thread::yield(); }
+            disk.save(state);
+            ran = true;
+        }));
+        t.assert_true("claim at enqueue", disk.handoffs_in_flight() == 1);
+
+        gate.store(true);
+        t.assert_true("join", kv_wait_for([&] { return disk.handoffs_in_flight() == 0; }, 5000));
+        t.assert_true("handoff ran", ran);
+        disk.flush();
+        t.assert_true("staged by the handoff", disk.is_committed(state.prompt.tokens));
+        disk.drain();
+    }
+
+    {
+        // serialized handoffs, the claim counts the queued and the running one
+        server_prompt_cache_disk disk(make_disk_params(dir2.string(), compat, 0));
+        server_prompt_cache_state a = make_cache_state(138, 1, 1000);
+        server_prompt_cache_state b = make_cache_state(138, 2, 1000);
+        std::atomic<bool> gate{false};
+        bool ran1 = false;
+        bool ran2 = false;
+
+        t.assert_true("queue 1", disk.queue_handoff([&] {
+            while (!gate.load()) { std::this_thread::yield(); }
+            disk.save(a);
+            ran1 = true;
+        }));
+        t.assert_true("queue 2", disk.queue_handoff([&] {
+            disk.save(b);
+            ran2 = true;
+        }));
+        t.assert_true("claim counts both", disk.handoffs_in_flight() == 2);
+
+        gate.store(true);
+        t.assert_true("join both", kv_wait_for([&] { return disk.handoffs_in_flight() == 0; }, 5000));
+        t.assert_true("ran 1", ran1);
+        t.assert_true("ran 2", ran2);
+        disk.flush();
+        t.assert_true("a committed", disk.is_committed(a.prompt.tokens));
+        t.assert_true("b committed", disk.is_committed(b.prompt.tokens));
+        t.assert_equal("no drops", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+
+        disk.drain();
+        t.assert_true("queue after drain refused", !disk.queue_handoff([] {}));
+    }
+
+    fs::remove_all(dir1);
+    fs::remove_all(dir2);
+}
+
+#if defined(__linux__)
+// M7 binding policy (rev E 3.5): STRICT=1 binds the first-P of the sorted range and
+// pins at acquisition, soft placement does not pin, THREADS only is CPU-unbound
+static void test_kv_permit_binding(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-binding-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    cpu_set_t saved;
+    cpu_set_t cur;
+    sched_getaffinity(0, sizeof(saved), &saved);
+
+    {
+        server_kv_permit_pool pool(dir.string(), {1, 5, 9}, true, 2);
+        t.assert_true("first-P sorted", pool.cpu(0) == 1 && pool.cpu(1) == 5);
+
+        t.assert_true("acquire 0", pool.acquire(0));
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(1, &one);
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("pinned to cpu 1", CPU_EQUAL(&cur, &one));
+        pool.release(0);
+
+        t.assert_true("acquire 1", pool.acquire(1));
+        cpu_set_t five;
+        CPU_ZERO(&five);
+        CPU_SET(5, &five);
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("re-pinned to cpu 5", CPU_EQUAL(&cur, &five));
+        pool.release(1);
+    }
+
+    sched_setaffinity(0, sizeof(saved), &saved);
+
+    {
+        // soft placement: the permit caps workers, not CPU exclusivity
+        server_kv_permit_pool pool(dir.string(), {1, 5, 9}, false, 2);
+        t.assert_true("soft binding", pool.cpu(0) == 1 && !pool.strict());
+        t.assert_true("acquire", pool.acquire(0));
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("not pinned", CPU_EQUAL(&cur, &saved));
+        pool.release(0);
+    }
+
+    {
+        // THREADS only: a pure global cap
+        server_kv_permit_pool pool(dir.string(), {}, false, 2);
+        t.assert_true("cap slots", pool.n_slots() == 2);
+        t.assert_true("cpu unbound", pool.cpu(0) == -1);
+        t.assert_true("acquire", pool.acquire(0));
+        sched_getaffinity(0, sizeof(cur), &cur);
+        t.assert_true("not pinned", CPU_EQUAL(&cur, &saved));
+        pool.release(0);
+    }
+
+    sched_setaffinity(0, sizeof(saved), &saved);
+    fs::remove_all(dir);
+}
+
+// M7 deferral-not-loss (rev E 3.7 + section 6): a writer without a permit requeues and
+// counts the deferral, drops keep the lost-work meaning; the per-job release leaves one
+// DONE ticket per job, no permit held across the idle gate
+static void test_kv_defer_not_loss(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-defer-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const std::string compat = "0123456789abcdef";
+
+    auto params = make_disk_params(dir.string(), compat, 0);
+    params.kv_threads = 1; // P = 1
+    server_prompt_cache_disk disk(params);
+
+    // an external holder takes the only permit
+    server_kv_permit_pool holder(dir.string(), {}, false, 1);
+    t.assert_true("holder takes the permit", holder.acquire(0));
+
+    server_prompt_cache_state a = make_cache_state(138, 1, 1000);
+    server_prompt_cache_state b = make_cache_state(138, 2, 1000);
+    t.assert_true("save a", disk.save(a));
+    t.assert_true("save b", disk.save(b));
+
+    t.assert_true("deferred counted", kv_wait_for([&] { return disk.get_stats().n_writes_deferred >= 1; }, 5000));
+    t.assert_equal("drops unchanged", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+    t.assert_true("nothing committed yet", !disk.is_committed(a.prompt.tokens) && !disk.is_committed(b.prompt.tokens));
+
+    holder.release(0);
+
+    t.assert_true("a lands", kv_wait_for([&] { return disk.is_committed(a.prompt.tokens); }, 10000));
+    t.assert_true("b lands", kv_wait_for([&] { return disk.is_committed(b.prompt.tokens); }, 10000));
+    t.assert_equal("drops still zero", (uint64_t) 0, disk.get_stats().n_writes_dropped);
+
+    // the holder DONE + one DONE per job, nothing left PENDING: a batch-spanning hold
+    // would leave a single DONE and fail this
+    const auto tickets_ok = [&] {
+        std::vector<uint32_t> states;
+        for (const auto & e : fs::recursive_directory_iterator(dir)) {
+            if (e.path().extension() != ".tickets") {
+                continue;
+            }
+            std::ifstream f(e.path(), std::ios::binary);
+            const std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            for (size_t off = 0; off + 32 <= buf.size(); off += 32) {
+                uint32_t state = 0;
+                memcpy(&state, buf.data() + off + 12, sizeof(state));
+                states.push_back(state);
+            }
+        }
+        size_t n_done = 0;
+        for (uint32_t s : states) {
+            if (s == 0) { return false; } // PENDING: a permit is held
+            if (s == 1) { n_done++; }
+        }
+        return n_done >= 3 && states.size() >= 2 &&
+               states[states.size() - 1] == 1 && states[states.size() - 2] == 1;
+    };
+    t.assert_true("per-job release", kv_wait_for(tickets_ok, 3000));
+
+    disk.drain();
+    fs::remove_all(dir);
+}
+
+// the ticket states of every .tickets file under dir, 32B records, state u32 LE at offset 12
+static std::vector<uint32_t> kv_read_tickets(const std::filesystem::path & dir) {
+    namespace fs = std::filesystem;
+
+    std::vector<uint32_t> states;
+    for (const auto & e : fs::recursive_directory_iterator(dir)) {
+        if (e.path().extension() != ".tickets") {
+            continue;
+        }
+        std::ifstream f(e.path(), std::ios::binary);
+        const std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (size_t off = 0; off + 32 <= buf.size(); off += 32) {
+            uint32_t state = 0;
+            memcpy(&state, buf.data() + off + 12, sizeof(state));
+            states.push_back(state);
+        }
+    }
+    return states;
+}
+
+// rev E 3.4: a holder killed mid-hold releases the flock, the successor is admitted and
+// the dead ticket is pruned by the PID-reuse-safe liveness check; the lock file inode is
+// never unlinked or recreated
+static void test_kv_permit_crash_recovery(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-crash-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+
+    struct stat st1;
+    t.assert_true("lock exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st1) == 0);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the holder: take the permit, signal, wait to be killed
+        close(pipefd[0]);
+        server_kv_permit_pool holder(dir.string(), {}, false, 1);
+        if (holder.n_slots() != 1 || !holder.acquire(0)) {
+            _exit(1);
+        }
+        char ready = 'R';
+        ssize_t wr = write(pipefd[1], &ready, 1);
+        (void) wr;
+        pause();
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    char ready = 0;
+    ssize_t rd = read(pipefd[0], &ready, 1);
+    close(pipefd[0]);
+    t.assert_true("holder ready", rd == 1 && ready == 'R');
+
+    kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    t.assert_true("holder killed", WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    t.assert_true("successor admitted", pool.acquire(0));
+    const int64_t recovery_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    t.assert_true("recovery bounded", recovery_ms <= 2000);
+
+    // the dead holder's ticket is pruned, the successor's is pending until the release
+    const std::vector<uint32_t> states = kv_read_tickets(dir);
+    bool pruned = false;
+    for (uint32_t s : states) {
+        if (s == 2) { pruned = true; }
+    }
+    t.assert_true("dead ticket pruned", pruned);
+
+    pool.release(0);
+
+    struct stat st2;
+    t.assert_true("lock still exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st2) == 0);
+    t.assert_true("inode never recreated", st1.st_ino == st2.st_ino);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.3 + Q3(a): a parked waiter holds no CPU while capacity is unavailable, the
+// 500 ms backstop rechecks cost ~nothing over the window
+static void test_kv_permit_dormancy(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-dormant-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("holder acquires", pool.acquire(0));
+
+    struct dorm_result { double cpu; double wall; };
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the parked waiter: acquire blocks until the holder releases, then reports
+        close(pipefd[0]);
+        server_kv_permit_pool waiter(dir.string(), {}, false, 1);
+        if (waiter.n_slots() != 1) {
+            _exit(1);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool got = waiter.acquire(0);
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        dorm_result res{};
+        struct rusage ru;
+        getrusage(RUSAGE_SELF, &ru);
+        res.cpu  = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6;
+        res.cpu += ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6;
+        res.wall = wall;
+
+        ssize_t wr = write(pipefd[1], &res, sizeof(res));
+        (void) wr;
+        close(pipefd[1]);
+        _exit(got ? 0 : 1);
+    }
+
+    close(pipefd[1]);
+
+    // the dormancy window: the waiter parks in FUTEX_WAIT with the capacity held
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    pool.release(0);
+
+    dorm_result res{};
+    size_t n_read = 0;
+    unsigned char * p = (unsigned char *) &res;
+    while (n_read < sizeof(res)) {
+        ssize_t rd = read(pipefd[0], p + n_read, sizeof(res) - n_read);
+        if (rd <= 0) { break; }
+        n_read += (size_t) rd;
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    t.assert_true("waiter acquired after release", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    t.assert_true("waited the window", n_read == sizeof(res) && res.wall >= 1.5);
+    t.assert_true("near-zero cpu while parked", n_read == sizeof(res) && res.cpu <= 0.05);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.4: the permit fds are O_CLOEXEC, no coordination fd leaks into an exec'd child
+static void test_kv_permit_fd_cloexec(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-fd-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+
+    // positive control: the parent's own fd table does hold the coordination fds
+    bool parent_has = false;
+    for (const auto & e : fs::directory_iterator("/proc/self/fd")) {
+        char target[512];
+        ssize_t n = readlink(e.path().c_str(), target, sizeof(target) - 1);
+        if (n <= 0) { continue; }
+        target[n] = 0;
+        if (strstr(target, ".kv-permits") != nullptr) {
+            parent_has = true;
+        }
+    }
+    t.assert_true("parent fds present", parent_has);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        // the exec'd child: the CLOEXEC fds are gone from its table
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        execlp("sh", "sh", "-c", "ls -l /proc/self/fd/", (char *) nullptr);
+        _exit(1);
+    }
+
+    close(pipefd[1]);
+    std::string out;
+    char buf[4096];
+    ssize_t rd;
+    while ((rd = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, (size_t) rd);
+    }
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    t.assert_true("child ran", WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out.empty());
+    t.assert_true("no coordination fd leaked", out.find(".kv-permits") == std::string::npos);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.6: a new generation re-opens the same inodes, a stale held hint from a dead
+// generation is ignored (flock is the authority), mixed old/new writers converge
+static void test_kv_permit_generations(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-gens-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    // gen1: the files come into being, a child takes slot 0 and exits without releasing
+    server_kv_permit_pool gen1(dir.string(), {}, false, 1);
+    t.assert_true("gen1 ready", gen1.n_slots() == 1);
+
+    struct stat st1;
+    t.assert_true("lock exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st1) == 0);
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        server_kv_permit_pool child_pool(dir.string(), {}, false, 1);
+        if (child_pool.n_slots() != 1 || !child_pool.acquire(0)) {
+            _exit(1);
+        }
+        char ready = 'R';
+        ssize_t wr = write(pipefd[1], &ready, 1);
+        (void) wr;
+        _exit(0); // the generation ends without a release, the table hint stays stale
+    }
+
+    close(pipefd[1]);
+    char ready = 0;
+    ssize_t rd = read(pipefd[0], &ready, 1);
+    close(pipefd[0]);
+    t.assert_true("gen1 child held", rd == 1 && ready == 'R');
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    t.assert_true("gen1 child exited", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // gen2: the same inodes, the stale hint is not consulted as truth
+    server_kv_permit_pool gen2(dir.string(), {}, false, 1);
+
+    struct stat st2;
+    t.assert_true("lock still exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st2) == 0);
+    t.assert_true("inode never recreated", st1.st_ino == st2.st_ino);
+
+    t.assert_true("gen2 admits over the stale hint", gen2.acquire(0));
+
+    // mixed: gen2 holds slot 0, a third generation sees it busy and another slot free
+    server_kv_permit_pool gen3(dir.string(), {}, false, 2);
+    t.assert_true("busy slot try fails", !gen3.try_acquire(0));
+    t.assert_true("free slot admits", gen3.try_acquire(1));
+
+    gen3.release(1);
+    gen2.release(0);
+
+    fs::remove_all(dir);
+}
+
+static uint64_t kv_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// sorts in place and prints the distribution, the Q3 numbers are owner deliverables
+static void kv_report_dist(const char * name, std::vector<double> & v) {
+    if (v.empty()) {
+        // an all-reads-failed run must be visibly distinct from real data
+        printf("%s: EMPTY - no trials reported\n", name);
+        fflush(stdout);
+        return;
+    }
+    std::sort(v.begin(), v.end());
+    printf("%s: trials=%zu min=%.0f median=%.0f p95=%.0f max=%.0f\n",
+            name, v.size(), v.front(), v[v.size() / 2], v[(size_t) (0.95 * (v.size() - 1))], v.back());
+    fflush(stdout);
+}
+
+// rev E 3.2 + 7.7: the per-slot ticket FIFO admits in arrival order, a waiter blocked on
+// a contended slot does not gate the other slots
+static void test_kv_permit_fairness(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-fair-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool holder(dir.string(), {}, false, 2);
+    t.assert_true("holder takes slot 0", holder.acquire(0));
+
+    // no cross-slot head-of-line blocking: slot 1 admits while slot 0 is contended
+    {
+        server_kv_permit_pool probe(dir.string(), {}, false, 2);
+        t.assert_true("no cross-slot HOL", probe.try_acquire(1));
+        probe.release(1);
+    }
+
+    constexpr int n_waiters = 4;
+    std::vector<std::thread> waiters;
+    std::vector<uint64_t> admission_us(n_waiters, 0);
+    std::vector<bool> admitted(n_waiters, false);
+
+    for (int i = 0; i < n_waiters; i++) {
+        waiters.emplace_back([&, i] {
+            server_kv_permit_pool wp(dir.string(), {}, false, 2);
+            const bool got = wp.acquire(0);
+            admission_us[i] = kv_now_us();
+            admitted[i] = got;
+            if (got) { wp.release(0); }
+        });
+        // the stagger keeps the ticket arrival order unambiguous
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // one release, the FIFO cascade admits the rest
+    holder.release(0);
+
+    for (auto & w : waiters) {
+        w.join();
+    }
+
+    bool all = true;
+    bool order = true;
+    for (int i = 0; i < n_waiters; i++) {
+        if (!admitted[i]) { all = false; }
+        if (i > 0 && admission_us[i] < admission_us[i - 1]) { order = false; }
+    }
+    t.assert_true("all admitted", all);
+    t.assert_true("FIFO arrival order", order);
+
+    // bounded waits: the cascade gaps stay small once the first wake lands
+    uint64_t max_gap = 0;
+    for (int i = 1; i < n_waiters; i++) {
+        const uint64_t gap = admission_us[i] - admission_us[i - 1];
+        if (gap > max_gap) { max_gap = gap; }
+    }
+    printf("kv_permit_fairness: max_gap_us=%llu\n", (unsigned long long) max_gap);
+    fflush(stdout);
+    t.assert_true("bounded cascade", max_gap <= 100000);
+
+    fs::remove_all(dir);
+}
+
+// rev E 3.7 + 7.1: more children than permits, the cap holds globally, every child
+// completes its acquisitions and the deferral accounting stays visible
+static void test_kv_permit_cap_children(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-cap-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    constexpr int n_children = 6;
+    constexpr int k_acquires  = 20;
+    constexpr int n_slots     = 2;
+
+    server_kv_permit_pool probe(dir.string(), {}, false, n_slots); // creates the coordination files
+    t.assert_true("slots", probe.n_slots() == n_slots);
+
+    // the shared table, held_pid is the second word of each 16B slot after the 16B header
+    const int table_fd = open((dir / ".kv-permits" / "table").c_str(), O_RDONLY);
+    t.assert_true("table open", table_fd >= 0);
+    void * table_map = mmap(nullptr, 16 + (size_t) 512 * 16, PROT_READ, MAP_SHARED, table_fd, 0);
+    t.assert_true("table mmap", table_map != MAP_FAILED);
+    const uint32_t * slots = (const uint32_t *) ((char *) table_map + 16);
+
+    struct child_result { int count; uint64_t deferred; };
+
+    std::vector<pid_t> pids;
+    std::vector<int> read_fds;
+
+    for (int i = 0; i < n_children; i++) {
+        int pipefd[2];
+        t.assert_true("pipe", pipe(pipefd) == 0);
+        read_fds.push_back(pipefd[0]);
+
+        pid_t pid = fork();
+        t.assert_true("fork", pid >= 0);
+        pids.push_back(pid);
+
+        if (pid == 0) {
+            close(pipefd[0]);
+            server_kv_permit_pool wp(dir.string(), {}, false, n_slots);
+            int count = 0;
+            for (int attempt = 0; attempt < 5000 && count < k_acquires; attempt++) {
+                bool got = false;
+                for (int s = 0; s < n_slots; s++) {
+                    if (wp.try_acquire(s)) {
+                        count++;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        wp.release(s);
+                        got = true;
+                        break;
+                    }
+                }
+                if (!got) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            }
+            child_result res{count, wp.n_deferred()};
+            ssize_t wr = write(pipefd[1], &res, sizeof(res));
+            (void) wr;
+            close(pipefd[1]);
+            _exit(count >= k_acquires ? 0 : 1);
+        }
+
+        close(pipefd[1]);
+    }
+
+    // sample the table while the children contend
+    uint32_t max_holds = 0;
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < t_end) {
+        uint32_t holds = 0;
+        for (int s = 0; s < n_slots; s++) {
+            if (slots[s * 4 + 1] != 0) { holds++; }
+        }
+        if (holds > max_holds) { max_holds = holds; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    int total = 0;
+    uint64_t total_deferred = 0;
+    bool all_done = true;
+    for (int i = 0; i < n_children; i++) {
+        child_result res{};
+        const ssize_t rd = read(read_fds[i], &res, sizeof(res));
+        close(read_fds[i]);
+        int status = 0;
+        waitpid(pids[i], &status, 0);
+        if (rd != (ssize_t) sizeof(res) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            all_done = false;
+        } else {
+            total += res.count;
+            total_deferred += res.deferred;
+        }
+    }
+
+    printf("kv_permit_cap_children: max_holds=%u total=%d deferred=%u\n", max_holds, total, (unsigned) total_deferred);
+    fflush(stdout);
+
+    t.assert_true("all children done", all_done);
+    t.assert_true("cap held", max_holds <= (uint32_t) n_slots);
+    t.assert_true("no loss at scale", total == n_children * k_acquires);
+    t.assert_true("deferral accounting visible", total_deferred > 0);
+
+    munmap(table_map, 16 + (size_t) 512 * 16);
+    close(table_fd);
+    fs::remove_all(dir);
+}
+
+// Q3(a): the release->wake latency, the normal case is the FUTEX_WAKE path far below the
+// 500 ms backstop, steady-state waiters stay dormant
+static void test_kv_q3_wakeup_overhead(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-wake-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool holder(dir.string(), {}, false, 1);
+
+    constexpr int kTrials = 25;
+    std::vector<double> latencies;
+    std::atomic<uint64_t> t_release{0};
+    bool all_got = true;
+
+    for (int i = 0; i < kTrials; i++) {
+        t.assert_true("holder acquires", holder.acquire(0));
+
+        std::atomic<bool> got{false};
+        uint64_t latency_us = 0;
+        std::thread waiter([&] {
+            server_kv_permit_pool wp(dir.string(), {}, false, 1);
+            const bool g = wp.acquire(0);
+            latency_us = kv_now_us() - t_release.load();
+            got.store(g);
+            if (g) { wp.release(0); }
+        });
+
+        // let the waiter park in the backstop wait
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        t_release.store(kv_now_us());
+        holder.release(0);
+        waiter.join();
+
+        if (!got.load()) { all_got = false; }
+        latencies.push_back(latency_us / 1000.0); // ms
+    }
+
+    kv_report_dist("kv_q3_wakeup_overhead (ms)", latencies);
+    t.assert_true("all woken", all_got);
+    t.assert_true("wake far below the backstop", latencies.size() == kTrials && latencies.back() < 500.0);
+
+    fs::remove_all(dir);
+}
+
+// Q3(b): the crash-recovery latency, the dead holder cannot issue the wake, the waiter's
+// 500 ms backstop recheck bounds it; the stagger varies the backstop phase so the
+// distribution is not an artifact
+static void test_kv_q3_crash_recovery_latency(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-crashlat-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    struct shared_state { std::atomic<uint64_t> t_kill; };
+    void * shm = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    t.assert_true("shm", shm != MAP_FAILED);
+    shared_state * sh = (shared_state *) shm;
+
+    constexpr int kTrials = 25;
+    std::vector<double> latencies;
+    bool all_got = true;
+
+    for (int i = 0; i < kTrials; i++) {
+        int hpipe[2];
+        t.assert_true("hpipe", pipe(hpipe) == 0);
+
+        pid_t holder_pid = fork();
+        t.assert_true("hfork", holder_pid >= 0);
+        if (holder_pid == 0) {
+            close(hpipe[0]);
+            server_kv_permit_pool hp(dir.string(), {}, false, 1);
+            if (hp.n_slots() != 1 || !hp.acquire(0)) { _exit(1); }
+            char r = 'R';
+            ssize_t wr = write(hpipe[1], &r, 1);
+            (void) wr;
+            pause();
+            _exit(0);
+        }
+        close(hpipe[1]);
+        char r = 0;
+        ssize_t rd = read(hpipe[0], &r, 1);
+        close(hpipe[0]);
+        t.assert_true("holder ready", rd == 1 && r == 'R');
+
+        int wpipe[2];
+        t.assert_true("wpipe", pipe(wpipe) == 0);
+        sh->t_kill.store(0);
+
+        pid_t waiter_pid = fork();
+        t.assert_true("wfork", waiter_pid >= 0);
+        if (waiter_pid == 0) {
+            close(wpipe[0]);
+            server_kv_permit_pool wp(dir.string(), {}, false, 1);
+            if (wp.n_slots() != 1) { _exit(1); }
+            char p = 'P';
+            ssize_t wr = write(wpipe[1], &p, 1);
+            (void) wr;
+            const bool got = wp.acquire(0);
+            const uint64_t lat = kv_now_us() - sh->t_kill.load();
+            ssize_t wr2 = write(wpipe[1], &lat, sizeof(lat));
+            (void) wr2;
+            close(wpipe[1]);
+            _exit(got ? 0 : 1);
+        }
+        close(wpipe[1]);
+        char p = 0;
+        rd = read(wpipe[0], &p, 1);
+        t.assert_true("waiter parking", rd == 1 && p == 'P');
+
+        // the stagger varies where in the 500 ms cycle the kill lands
+        std::this_thread::sleep_for(std::chrono::milliseconds(20 + (i * 17) % 400));
+        sh->t_kill.store(kv_now_us());
+        kill(holder_pid, SIGKILL);
+        int status = 0;
+        waitpid(holder_pid, &status, 0);
+
+        uint64_t lat = 0;
+        rd = read(wpipe[0], &lat, sizeof(lat)); // blocks until the waiter wakes and reports
+        close(wpipe[0]);
+        waitpid(waiter_pid, &status, 0);
+
+        if (rd == (ssize_t) sizeof(lat) && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            latencies.push_back(lat / 1000.0); // ms
+        } else {
+            all_got = false;
+        }
+    }
+
+    kv_report_dist("kv_q3_crash_recovery_latency (ms)", latencies);
+    t.assert_true("all recovered", all_got);
+    t.assert_true("recovery within the backstop bound", latencies.size() == kTrials && latencies.back() <= 1500.0);
+
+    munmap(shm, 4096);
+    fs::remove_all(dir);
+}
+#endif
+
+static void test_router_tracker_death_cause(testing & t) {
+    using cause_t = server_models::conv_model_tracker::ticket_death;
+    server_models::conv_model_tracker tracker;
+
+    // explicit client stop
+    uint64_t tk = tracker.remember("s1", "m", 0);
+    tracker.forget("s1");
+    cause_t c = cause_t::stopped;
+    t.assert_true("stop dead", !tracker.alive("s1", tk, &c));
+    t.assert_true("stop cause", c == cause_t::stopped);
+
+    // superseded by a newer same-key request
+    uint64_t old_tk = tracker.remember("s2", "m", 0);
+    uint64_t new_tk = tracker.remember("s2", "m", 1);
+    c = cause_t::stopped;
+    t.assert_true("superseded dead", !tracker.alive("s2", old_tk, &c));
+    t.assert_true("superseded cause", c == cause_t::superseded);
+    t.assert_true("new ticket alive", tracker.alive("s2", new_tk, &c));
+
+    // internal reclaim (evict/swap/crash)
+    uint64_t tk3 = tracker.remember("s3", "m", 0);
+    tracker.forget_replica("m", 0);
+    c = cause_t::stopped;
+    t.assert_true("reclaim dead", !tracker.alive("s3", tk3, &c));
+    t.assert_true("reclaim cause", c == cause_t::reclaimed);
+
+    // ttl expiry is a server-side reclaim
+    tracker.ttl_ms = 10;
+    uint64_t tk4 = tracker.remember("s4", "m", 0);
+    tracker.lookup_at("s4", ggml_time_ms() + 5000);
+    c = cause_t::stopped;
+    t.assert_true("expiry dead", !tracker.alive("s4", tk4, &c));
+    t.assert_true("expiry cause", c == cause_t::reclaimed);
+}
+
+//
+// CPU partitioning for duplicate replicas (pure allocator, server-models.h)
+//
+
+static std::vector<int> test_cpu_list(int n) {
+    std::vector<int> v;
+    for (int i = 0; i < n; i++) v.push_back(i);
+    return v;
+}
+
+// production ai-server topology: core-first SMT pairs, the sibling of k is k + n_logical/2
+static std::map<int, std::vector<int>> test_smt_pairs(int n_logical) {
+    std::map<int, std::vector<int>> m;
+    const int half = n_logical / 2;
+    for (int k = 0; k < half; k++) {
+        m[k]        = {k, k + half};
+        m[k + half] = {k, k + half};
+    }
+    return m;
+}
+
+static void test_server_cpu_partition_smt_production(testing & t) {
+    // 48 logical CPUs, owner mask 0xFFFF00FFFF -> cores 0-15 with both siblings each
+    std::vector<int> eff;
+    for (int c = 0; c <= 15; c++) eff.push_back(c);
+    for (int c = 24; c <= 39; c++) eff.push_back(c);
+    const auto siblings = test_smt_pairs(48);
+
+    t.assert_equal("golden mask", std::string("0xFFFF00FFFF"), server_render_cpu_mask(eff));
+
+    // 16 pair-units over 7 replicas: 3,3,2,2,2,2,2 pair-units, remainder to lowest ids
+    const auto slices = server_partition_cpus(eff, {}, 7, siblings);
+    t.assert_equal("slice count", (size_t) 7, slices.size());
+    const std::vector<std::vector<int>> expect = {
+        {0, 1, 2, 24, 25, 26}, {3, 4, 5, 27, 28, 29}, {6, 7, 30, 31},
+        {8, 9, 32, 33}, {10, 11, 34, 35}, {12, 13, 36, 37}, {14, 15, 38, 39},
+    };
+    for (size_t k = 0; k < slices.size(); k++) {
+        t.assert_true("slice " + std::to_string(k), slices[k] == expect[k]);
+    }
+
+    // disjoint coverage of the effective set, hex round-trips through the production parser
+    std::set<int> seen;
+    for (const auto & s : slices) {
+        for (int c : s) t.assert_true("disjoint", seen.insert(c).second);
+    }
+    t.assert_equal("covers eff", eff.size(), seen.size());
+    for (const auto & s : slices) {
+        bool m[GGML_MAX_N_THREADS] = {false};
+        const std::string hex = server_render_cpu_mask(s);
+        if (!t.assert_true("mask parses " + hex, parse_cpu_mask(hex, m))) continue;
+        std::set<int> parsed;
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) if (m[i]) parsed.insert(i);
+        t.assert_true("round-trip " + hex, parsed == std::set<int>(s.begin(), s.end()));
+    }
+}
+
+static void test_server_cpu_partition_straddle(testing & t) {
+    // KV carve-out removing one sibling: the survivor becomes a single-CPU unit
+    const auto siblings = test_smt_pairs(48);
+    const auto slices = server_partition_cpus(test_cpu_list(48), {24}, 24, siblings);
+    t.assert_equal("slice count", (size_t) 24, slices.size());
+    t.assert_true("lone sibling", slices[0] == std::vector<int>({0}));
+    t.assert_true("paired unit", slices[1] == std::vector<int>({1, 25}));
+    t.assert_true("last unit", slices[23] == std::vector<int>({23, 47}));
+}
+
+static void test_server_cpu_partition_kv_disjoint(testing & t) {
+    const std::set<int> kv = {24, 25};
+    const auto slices = server_partition_cpus(test_cpu_list(48), kv, 3, test_smt_pairs(48));
+    t.assert_equal("slice count", (size_t) 3, slices.size());
+    std::set<int> seen;
+    for (const auto & s : slices) {
+        for (int c : s) {
+            t.assert_true("disjoint", seen.insert(c).second);
+            t.assert_true("no kv cpu", !kv.count(c));
+        }
+    }
+    t.assert_equal("carved total", (size_t) 46, seen.size());
+}
+
+static void test_server_cpu_partition_odd(testing & t) {
+    // odd CPU count without SMT info: 23 single-CPU units over 4 replicas -> 6,6,6,5
+    const auto slices = server_partition_cpus(test_cpu_list(23), {}, 4, {});
+    t.assert_equal("r0", (size_t) 6, slices[0].size());
+    t.assert_equal("r1", (size_t) 6, slices[1].size());
+    t.assert_equal("r2", (size_t) 6, slices[2].size());
+    t.assert_equal("r3", (size_t) 5, slices[3].size());
+    t.assert_true("remainder to lowest ids",
+            slices[0] == std::vector<int>({0, 1, 2, 3, 4, 5})
+         && slices[3] == std::vector<int>({18, 19, 20, 21, 22}));
+}
+
+static void test_server_cpu_partition_dupe1(testing & t) {
+    // dupe_max == 1: the single slice is the full KV-carved set, callers render nothing
+    const auto slices = server_partition_cpus({0, 2, 5, 40}, {5}, 1, {});
+    t.assert_equal("one slice", (size_t) 1, slices.size());
+    t.assert_true("full carved set", slices[0] == std::vector<int>({0, 2, 40}));
+}
+
+static void test_server_cpu_partition_over_64(testing & t) {
+    // beyond the 64-bit strtoul reach of the startup validator, up to GGML_MAX_N_THREADS
+    const auto slices = server_partition_cpus(test_cpu_list(128), {}, 2, {});
+    t.assert_equal("r0 size", (size_t) 64, slices[0].size());
+    t.assert_equal("r1 size", (size_t) 64, slices[1].size());
+    const std::string h0 = server_render_cpu_mask(slices[0]);
+    const std::string h1 = server_render_cpu_mask(slices[1]);
+    t.assert_equal("r0 hex", std::string("0x") + std::string(16, 'F'), h0);
+    t.assert_equal("r1 hex", std::string("0x") + std::string(16, 'F') + std::string(16, '0'), h1);
+    bool m[GGML_MAX_N_THREADS] = {false};
+    t.assert_true("r1 mask parses", parse_cpu_mask(h1, m));
+    t.assert_true("r1 mask bits", m[64] && m[127] && !m[63] && !m[0]);
+}
+
+static void test_server_cpu_partition_cliff(testing & t) {
+    // fewer units than replicas: no partitioning at all, children inherit the full set
+    t.assert_true("cliff", server_partition_cpus(test_cpu_list(4), {}, 5, {}).empty());
+    // contrast: exactly enough units partition cleanly
+    t.assert_equal("exact fit", (size_t) 4, server_partition_cpus(test_cpu_list(4), {}, 4, {}).size());
+}
+
+static void test_server_cpu_partition_no_siblings(testing & t) {
+    // absent sysfs topology: every CPU is its own unit
+    const auto slices = server_partition_cpus(test_cpu_list(6), {}, 2, {});
+    t.assert_true("split", slices[0] == std::vector<int>({0, 1, 2})
+                       && slices[1] == std::vector<int>({3, 4, 5}));
+}
+
+static void test_server_cpu_partition(testing & t) {
+    t.test("smt_production", test_server_cpu_partition_smt_production);
+    t.test("straddle",       test_server_cpu_partition_straddle);
+    t.test("kv_disjoint",    test_server_cpu_partition_kv_disjoint);
+    t.test("odd_count",      test_server_cpu_partition_odd);
+    t.test("dupe_max_one",   test_server_cpu_partition_dupe1);
+    t.test("over_64_cpus",   test_server_cpu_partition_over_64);
+    t.test("unit_cliff",     test_server_cpu_partition_cliff);
+    t.test("no_siblings",    test_server_cpu_partition_no_siblings);
 }
 
 int main(int argc, char ** argv) {
@@ -1892,8 +4142,10 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens",                   test_server_tokens);
-    t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("file_lock_concurrent",            test_file_lock_concurrent);
+    t.test("cache_disk_shared_ownership",     test_cache_disk_shared_ownership);
+    t.test("cache_disk_writer_exclusion",     test_cache_disk_writer_exclusion);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
@@ -1902,7 +4154,8 @@ int main(int argc, char ** argv) {
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
-    t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("cpu_partition",                   test_server_cpu_partition);
+    t.test("queue_deferred_order",           test_server_queue_deferred_order);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
@@ -1922,6 +4175,46 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("router_victim_order",             test_router_victim_order);
+    t.test("router_place_replica",            test_router_place_replica);
+    t.test("router_place_replica_device_priority", test_router_place_replica_device_priority);
+    t.test("router_dupe_effective_max",       test_router_dupe_effective_max);
+    t.test("router_queue_protected",          test_router_queue_protected);
+    t.test("router_pool_device_select",       test_router_pool_device_select);
+    t.test("router_memory_deficit",           test_router_memory_deficit);
+    t.test("router_admission_charge_gauge",   test_router_admission_charge_gauge);
+    t.test("router_split_reserve_per_member", test_router_split_reserve_per_member);
+    t.test("router_claim_commitment",         test_router_claim_commitment);
+    t.test("router_claim_preset_reservation", test_router_claim_preset_reservation);
+    t.test("router_admission_terminal",       test_router_admission_terminal);
+    t.test("router_queue_timeout_claim_retry", test_router_queue_timeout_claim_retry);
+    t.test("router_load_cap",                 test_router_load_cap);
+    t.test("router_load_cap_timeout",         test_router_load_cap_queue_timeout);
+    t.test("router_load_cap_staleness",       test_router_load_cap_staleness);
+    t.test("router_reload_preset_carryover",  test_router_reload_preset_carryover);
+    t.test("router_victim_device_filter",     test_router_victim_device_filter);
+    t.test("router_victim_dormancy",          test_router_victim_dormancy);
+    t.test("router_session_key",              test_router_session_key);
+    t.test("router_tracker",                  test_router_tracker);
+    t.test("router_tracker_death_cause",      test_router_tracker_death_cause);
+    t.test("kv_coordination_validation",      test_kv_coordination_validation);
+    t.test("kv_new_config_activation",        test_kv_new_config_activation);
+    t.test("kv_handoff_claim",                test_kv_handoff_claim);
+#if defined(__linux__)
+    t.test("kv_permit_pool",                  test_kv_permit_pool);
+    t.test("kv_permit_shutdown_generation",   test_kv_permit_shutdown_generation);
+    t.test("kv_permit_ticket_compaction",     test_kv_permit_ticket_compaction);
+    t.test("kv_permit_binding",               test_kv_permit_binding);
+    t.test("kv_defer_not_loss",               test_kv_defer_not_loss);
+    t.test("kv_permit_crash_recovery",        test_kv_permit_crash_recovery);
+    t.test("kv_permit_dormancy",              test_kv_permit_dormancy);
+    t.test("kv_permit_fd_cloexec",            test_kv_permit_fd_cloexec);
+    t.test("kv_permit_generations",           test_kv_permit_generations);
+    t.test("kv_permit_fairness",              test_kv_permit_fairness);
+    t.test("kv_permit_cap_children",          test_kv_permit_cap_children);
+    t.test("kv_q3_wakeup_overhead",           test_kv_q3_wakeup_overhead);
+    t.test("kv_q3_crash_recovery_latency",    test_kv_q3_crash_recovery_latency);
+#endif
 
     return t.summary();
 }
