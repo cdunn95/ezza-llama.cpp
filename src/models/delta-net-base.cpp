@@ -75,7 +75,29 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
     cb(conv_input, "conv_input", il);
 
-    build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0);
+    if (cparams.n_rs_seq > 0 && inp->s_write != nullptr) {
+        const int64_t K         = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
+        const int64_t n_new     = conv_input->ne[0] - conv_states->ne[0];
+        const int64_t n_written = std::min<int64_t>(K, std::max<int64_t>(1, n_new));
+
+        GGML_ASSERT(inp->n_snap == n_written);
+        GGML_ASSERT((int64_t) inp->s_write_slices.size() == n_written);
+
+        for (int64_t snap = 0; snap < n_written; ++snap) {
+            ggml_tensor * window = ggml_view_3d(ctx0, conv_input,
+                    conv_kernel_size - 1, conv_channels, n_seqs,
+                    conv_input->nb[1], conv_input->nb[2],
+                    ggml_row_size(conv_input->type, n_new - snap));
+            ggml_tensor * rows = ggml_reshape_2d(
+                    ctx0, ggml_cont(ctx0, window), row_count, n_seqs);
+
+            ggml_build_forward_expand(gf,
+                    ggml_set_rows(ctx0, conv_states_all, rows, inp->s_write_slices[snap]));
+        }
+    } else {
+        build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0);
+    }
 
     return conv_input;
 }
@@ -303,22 +325,97 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
 
-    // a rollback replays the kept tokens, the gdn op does not write state snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
+    const auto * mctx_cur   = inp->mctx;
+    const auto   kv_head    = mctx_cur->get_head();
+    const uint32_t mem_size = mctx_cur->get_size();
 
-    const auto    kv_head = inp->mctx->get_head();
-    const int64_t n_seqs  = s->ne[3];
+    const int64_t S_v          = s->ne[0];
+    const int64_t H_v          = s->ne[2];
+    const int64_t n_seqs       = s->ne[3];
+    const int64_t n_seq_tokens = q->ne[2];
 
-    auto attn_out = build_delta_net(q, k, v, g, b, s);
-    ggml_tensor * output    = attn_out.first;
-    ggml_tensor * new_state = attn_out.second;
+    const bool keep = cparams.n_rs_seq > 0;
+
+    if (!keep) {
+        auto attn_out = build_delta_net(q, k, v, g, b, s);
+        ggml_tensor * output    = attn_out.first;
+        ggml_tensor * new_state = attn_out.second;
+        cb(output, "attn_output", il);
+        cb(new_state, "new_state", il);
+
+        ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0, new_state,
+                    ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                        kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+
+        return output;
+    }
+
+    const int64_t D = S_v * S_v * H_v;
+    const int64_t K = cparams.n_rs_seq + 1;
+
+    // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
+    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
+    const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
+
+    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+        S_v, H_v, n_seq_tokens, n_seqs,
+        ggml_row_size(gdn_out->type, S_v),
+        ggml_row_size(gdn_out->type, S_v * H_v),
+        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+        0);
     cb(output, "attn_output", il);
-    cb(new_state, "new_state", il);
 
-    ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, new_state,
-                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+    const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+
+    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
+    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+
+    // Produced snapshot rows are ordered j + n_seqs*s.
+    ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
+        D, n_seqs, n_written,
+        ggml_row_size(gdn_out->type, D),
+        ggml_row_size(gdn_out->type, state_size_per_snap),
+        ggml_row_size(gdn_out->type, attn_score_elems));
+
+    if (inp->s_write != nullptr) {
+        GGML_ASSERT(inp->n_snap == n_written);
+        ggml_tensor * rows = ggml_reshape_2d(
+                ctx0, ggml_cont(ctx0, src), D, n_seqs * n_written);
+        ggml_build_forward_expand(gf,
+                ggml_set_rows(ctx0, ssm_states_all, rows, inp->s_write));
+    } else {
+        // Plane-indexed fallback for recurrent architectures which have not opted into the ring.
+        // Move surviving snapshots before overwriting the newest planes.
+        const int64_t n_keep = K - n_written;
+        ggml_tensor * shifted = nullptr;
+        if (n_keep > 0) {
+            ggml_tensor * old_planes = ggml_view_3d(ctx0, ssm_states_all,
+                    D, n_seqs, n_keep,
+                    ssm_states_all->nb[1],
+                    (size_t) mem_size * row_size,
+                    (size_t) kv_head * row_size);
+            shifted = ggml_cont(ctx0, old_planes);
+            ggml_build_forward_expand(gf, shifted);
+        }
+
+        ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all,
+                D, n_seqs, n_written,
+                ssm_states_all->nb[1],
+                (size_t) mem_size * row_size,
+                (size_t) kv_head * row_size);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+
+        if (shifted != nullptr) {
+            ggml_tensor * shift_dst = ggml_view_3d(ctx0, ssm_states_all,
+                    D, n_seqs, n_keep,
+                    ssm_states_all->nb[1],
+                    (size_t) mem_size * row_size,
+                    (size_t) (kv_head + (uint32_t) n_written * mem_size) * row_size);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, shifted, shift_dst));
+        }
+    }
 
     return output;
 }

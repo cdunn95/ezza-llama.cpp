@@ -162,11 +162,25 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+// Key the filters on the tensors the file actually has: a head-only export carries
+// just the MTP block, so an arithmetic filter would admit trunk layers that were
+// never loaded and the split-state resolver would abort on their missing siblings.
+llama_model::memory_layers llama_model_llama_model_qwen35moe::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+    res.attn = [this](uint32_t il) {
+        return il < layers.size() && layers[il].wo != nullptr && il < hparams.n_layer() && !hparams.is_recr(il);
+    };
+    res.recr = [this](uint32_t il) {
+        return il < layers.size() && layers[il].ssm_out != nullptr && il < hparams.n_layer() && hparams.is_recr(il);
+    };
+    return res;
+}
+
 llama_memory_i * llama_model_qwen35moe::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         memory_layers layers;
-        layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        layers.attn = [this](uint32_t il) { return il < layers.size() && layers[il].wo != nullptr && il >= hparams.n_layer(); };
 
         return create_memory_attn(params, cparams, layers);
     }
@@ -632,7 +646,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     res->add_input(std::move(inp));
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // n_outputs-conditional: the deferred-prefill / KV-only replay decodes with n_outputs == 0
+    // (batch logits all 0). build_inp_out_ids() would then make a 0-size out_ids whose buffer is
+    // never allocated, tripping the buffer assert in llm_graph_input_out_ids::set_input. Skip it
+    // when there is nothing to select (n_outputs == 0, or == n_tokens where the rows are identity).
+    ggml_tensor * inp_out_ids = n_outputs > 0 && n_outputs < n_tokens ? build_inp_out_ids() : nullptr;
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -757,7 +775,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "h_nextn", -1);
     res->t_h_nextn= cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;

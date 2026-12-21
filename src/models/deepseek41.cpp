@@ -7,8 +7,10 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
@@ -17,7 +19,19 @@ static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
 static bool dsv41_env_on(const char * name) {
     const char * v = getenv(name);
-    return !v || atoi(v) != 0;
+    if (v == nullptr) {
+        return true;
+    }
+    char * end = nullptr;
+    const long val = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || val < 0 || val > 1) {
+        LLAMA_LOG_WARN("deepseek41: %s='%s' is not 0 or 1, ignoring\n", name, v);
+        return true;
+    }
+    if (val == 0) {
+        LLAMA_LOG_WARN("deepseek41: %s=0\n", name);
+    }
+    return val != 0;
 }
 
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
@@ -96,6 +110,7 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES,       primes);
         ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        hparams.engram_pad_id);
         ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP,           engram_token_map);
+        llama_model::engram_token_map = engram_token_map; // the model saver reads the base member
 
         const size_t n_e    = e_layers.size();
         const size_t n_gram = hparams.ple_ngram_size;
@@ -125,6 +140,34 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         hparams.ple_n_heads   = (uint32_t) n_cols;
         hparams.ple_n_modules = (uint32_t) n_e;
     }
+
+    // fork consumers (kv-cache tier filters, dspark v41 flag) read the fork family; fill it from the same metadata
+    hparams.dsv41_n_kv_source    = (uint32_t) kv_src.size();
+    hparams.dsv41_n_index_source = (uint32_t) idx_src.size();
+    for (uint32_t i = 0; i < kv_src.size();  ++i) { hparams.dsv41_kv_source_layers[i]    = kv_src[i];  }
+    for (uint32_t i = 0; i < idx_src.size(); ++i) { hparams.dsv41_index_source_layers[i] = idx_src[i]; }
+
+    // the two tiers run at ratios 2 and 1; the kv-cache tier filters pick them out of the declared array
+    uint32_t lo = 0, hi = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        const uint32_t r = hparams.dsv4_compress_ratios[il];
+        if (r == 0 || r == lo || r == hi) {
+            continue;
+        }
+        if (hi == 0 || r > hi) {
+            lo = hi;
+            hi = r;
+        } else if (lo == 0 || r > lo) {
+            lo = r;
+        } else {
+            throw std::runtime_error("DeepSeek-V4.1: more than two compression ratios");
+        }
+    }
+    if (hi == 0) {
+        throw std::runtime_error("DeepSeek-V4.1: no compressed layers in compress_ratios");
+    }
+    hparams.dsv4_ratio_idx   = hi;
+    hparams.dsv4_ratio_plain = lo ? lo : hi;
 }
 
 void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
@@ -401,8 +444,11 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
             if (nv > 0) {
-                GGML_ASSERT((nv - 1)/bs < n_blk);
-                pin[i*n_blk + (nv - 1)/bs] = 1e30f;
+                const int64_t blk = (nv - 1)/bs;
+                GGML_ASSERT(blk < n_blk);
+                if (blk < n_blk) { // keep the write in bounds in release builds
+                    pin[i*n_blk + blk] = 1e30f;
+                }
             }
         }
         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
@@ -963,6 +1009,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
 
     const auto n_stream = inp_dsv4->get_raw()->self_attn_mask.raw->ne[3];
+    if (n_stream <= 0 || n_tokens % n_stream != 0) {
+        throw std::runtime_error("DeepSeek-V4.1: ubatch tokens must be divisible by the attention stream count");
+    }
     const int64_t n_slice_tokens = n_tokens / n_stream;
     ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 

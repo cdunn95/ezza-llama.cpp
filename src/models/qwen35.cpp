@@ -145,11 +145,25 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+// Key the filters on the tensors the file actually has: a head-only export carries
+// just the MTP block, so an arithmetic filter would admit trunk layers that were
+// never loaded and the split-state resolver would abort on their missing siblings.
+llama_model::memory_layers llama_model_llama_model_qwen35::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+    res.attn = [this](uint32_t il) {
+        return il < layers.size() && layers[il].wo != nullptr && il < hparams.n_layer() && !hparams.is_recr(il);
+    };
+    res.recr = [this](uint32_t il) {
+        return il < layers.size() && layers[il].ssm_out != nullptr && il < hparams.n_layer() && hparams.is_recr(il);
+    };
+    return res;
+}
+
 llama_memory_i * llama_model_qwen35::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         memory_layers layers;
-        layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        layers.attn = [this](uint32_t il) { return il < layers.size() && layers[il].wo != nullptr && il >= hparams.n_layer(); };
 
         return create_memory_attn(params, cparams, layers);
     }
@@ -598,7 +612,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     res->add_input(std::move(inp));
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // n_outputs-conditional: the deferred-prefill / KV-only replay decodes with n_outputs == 0
+    // (batch logits all 0). build_inp_out_ids() would then make a 0-size out_ids whose buffer is
+    // never allocated, tripping the buffer assert in llm_graph_input_out_ids::set_input. Skip it
+    // when there is nothing to select (n_outputs == 0, or == n_tokens where the rows are identity).
+    ggml_tensor * inp_out_ids = n_outputs > 0 && n_outputs < n_tokens ? build_inp_out_ids() : nullptr;
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -618,6 +636,31 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+
+    // Phase 2b: KV-only prefill replay. The deferred replay builds the head's prompt K/V so the
+    // head can attend over the prompt when drafting; its attention/FFN/logits output is discarded
+    // (process_decode reads the TRUNK hidden, batch logits=0). So when LLAMA_MTP_PREFILL_KV_ONLY is
+    // armed, build + store ONLY K/V (identical to the full path) and skip Q/attention/gate/wo/FFN/
+    // output - removing the O(n^2) attention and the FFN that dominate the replay cost.
+    // A fused QKV weight has no separate K and V projections to run alone, so it takes the full path.
+    if (cparams.mtp_prefill_kv_only && layer.wqkv == nullptr) {
+        ggml_tensor * Kc = build_lora_mm(layer.wk, cur, layer.wk_s);
+        Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
+        Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        ggml_tensor * Vc = build_lora_mm(layer.wv, cur, layer.wv_s);
+        Vc = ggml_reshape_3d(ctx0, Vc, n_embd_head, n_head_kv, n_tokens);
+
+        Kc = build_rope(Kc, inp_pos, il);
+
+        build_attn_store_kv(inp_attn, Kc, Vc, il);
+
+        // Minimal valid result: a cheap non-null nextn slot (not consumed during the replay,
+        // process_decode reads the trunk hidden), no logits (n_outputs == 0).
+        res->t_h_nextn = inpSA;
+        ggml_build_forward_expand(gf, inpSA);
+        return;
+    }
 
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
@@ -693,7 +736,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;

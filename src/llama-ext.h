@@ -51,6 +51,8 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+// true if the context keeps a per-token recurrent snapshot ring, so rollbacks can go deeper than the last ubatch
+LLAMA_API bool llama_memory_rs_ring_active(const struct llama_context * ctx);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
@@ -191,6 +193,19 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 //   cls / last = result of the first / last span
 LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
+// Phase 2b: when enabled, the MTP head graph builds and stores ONLY its K/V (skips the
+// discarded attention/FFN/output). Enable around the deferred-prefill replay (a pure prompt
+// KV-build whose head output is unused), disable for generation drafting (which needs logits).
+LLAMA_API void llama_set_mtp_prefill_kv_only(struct llama_context * ctx, bool value);
+
+// Enable (n_tokens_cap > 0) or disable (0) a pinned, position-indexed accumulation buffer
+// into which the unmasked pre-norm extraction also copies each ubatch's hidden rows. Lets
+// the MTP hook stage the whole prompt hidden across decode calls and skip its
+// per-prefill-chunk synchronize. The context owns/allocates the buffer (pinned for fast
+// async D2H); returns its base. The companion getter synchronizes and returns the base.
+LLAMA_API float * llama_set_embeddings_pre_norm_accum(struct llama_context * ctx, int32_t n_tokens_cap);
+LLAMA_API float * llama_get_embeddings_pre_norm_accum(struct llama_context * ctx);
+
 // role of a span, read by a decision head (clef, vllm-decision2)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it
@@ -219,6 +234,46 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
+// Run any pending scheduler re-reserve now instead of inside the next decode.
+// Setters that change the graph topology (layer-input taps, samplers, loras)
+// only flag the reserve, and the next llama_decode then pays a full scheduler
+// rebuild plus worst-case graph reservation across all devices inside its
+// measured wall time. A no-op when nothing is pending.
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
+// Enable (n_tokens_cap > 0) or disable (0) a pinned position-indexed accumulation
+// buffer for the layer-input taps, one region per tap layer enabled at call time.
+// Single-seq ubatches with sequential positions are also async-copied there at their
+// sequence-position offset, so the whole prompt's taps survive across decode calls
+// without a per-chunk synchronize. Lets the DFlash/DSpark hook defer its prompt
+// gather+encode to the first draft and keep the target's prefill pipeline overlap.
+// Returns the buffer base (or nullptr on failure/disable).
+LLAMA_API float * llama_set_embeddings_layer_inp_accum(struct llama_context * ctx, int32_t n_tokens_cap);
+// Returns the base of lid's accum region for sequence zero (or nullptr). Does
+// NOT synchronize; bound the read with a readiness wait or a full
+// llama_synchronize. Use the sequence-aware form when n_seq_max > 1.
+LLAMA_API const float * llama_get_embeddings_layer_inp_accum(struct llama_context * ctx, uint32_t lid);
+LLAMA_API const float * llama_get_embeddings_layer_inp_accum_seq(
+        struct llama_context * ctx, uint32_t lid, llama_seq_id seq_id);
+LLAMA_API uint64_t llama_layer_inp_accum_span_epoch(
+        struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, int32_t n_tokens);
+LLAMA_API bool llama_layer_inp_accum_wait_epoch(struct llama_context * ctx, uint64_t epoch);
+LLAMA_API bool llama_layer_inp_accum_ready_epoch(struct llama_context * ctx, uint64_t epoch);
+// Block until every accum row below position p_end is on the host, using the
+// per-ubatch readiness events. Unlike llama_synchronize this does not wait for
+// work enqueued afterwards. Returns false when no live event covers p_end - the
+// caller must then fall back to llama_synchronize.
+LLAMA_API bool llama_layer_inp_accum_wait(struct llama_context * ctx, llama_pos p_end);
+
+// Non-blocking form: true if the accum rows below p_end have already landed.
+// Lets a consumer replay finished work without giving up the host's queue lead.
+LLAMA_API bool llama_layer_inp_accum_ready(struct llama_context * ctx, llama_pos p_end);
+
+// Fork-local declaration of a ggml symbol rather than an edit to the public
+// ggml-backend.h. Defined in ggml-backend.cpp, dispatched through the device
+// interface. Backends without a query report true so a poller still advances.
+struct ggml_backend_event;
+GGML_API bool ggml_backend_event_query(struct ggml_backend_event * event);
 
 //
 // model/context data extraction

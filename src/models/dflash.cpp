@@ -94,7 +94,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         // optional interleaved sliding-window attention with per-layer pattern array.
         // DFlash has a single rope, so the SWA rope == main rope.
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-        ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+        // the per-layer pattern is optional, as it is for every other arch that reads it.
+        // A sidecar that declares a window without one means a uniform window on all
+        // layers, which is what set_swa_pattern(0) gives. Loading threw before this.
+        hparams.set_swa_pattern(0);
+        ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl, hparams.n_layer(), false);
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
     }
@@ -718,7 +722,8 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             switch (backbone) {
                 case BACKBONE_BASE:           break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
-                case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
+                // V4.1 runs graph_dsv4 as well: shifted hc mix, head fold without output HC tensors
+                case BACKBONE_DSV41:          return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {

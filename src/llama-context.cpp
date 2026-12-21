@@ -7,12 +7,17 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+
+#include "../ggml/src/ggml-backend-sched-impl.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -22,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
 
 //
 // llama_context
@@ -196,6 +202,13 @@ llama_context::llama_context(
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
+    } else if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max > 1) {
+        // The snapshot ring currently has no cross-sequence plane-copy planner.
+        // Keep multi-slot Qwen4exp on the no-rollback behavior instead of using the unproven plane-indexed path.
+        LLAMA_LOG_WARN(
+                "%s: qwen4exp recurrent rollback currently requires n_seq_max=1; clamping n_rs_seq to 0\n",
+                __func__);
+        cparams.n_rs_seq = 0;
     }
 
     // TODO: consider a dedicated llm_arch_supports_rs_replay helper for the delta-net architecture list
@@ -369,6 +382,16 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    const uint64_t n_ubatch_min_rs = (uint64_t) cparams.n_rs_seq + 2;
+    if (cparams.n_rs_seq > 0 && cparams.n_ubatch < n_ubatch_min_rs) {
+        // split_equal() must keep the trailing (n_rs_seq + 1) tokens in one ubatch.
+        // Preserve the requested physical batch cap and use the existing full-state checkpoint fallback instead of aborting inside the batch allocator.
+        LLAMA_LOG_WARN("%s: recurrent partial rollback with n_rs_seq=%u requires n_ubatch >= %" PRIu64
+                "; n_ubatch=%u, clamping n_rs_seq to 0; full-state checkpoints are required\n",
+                __func__, cparams.n_rs_seq, n_ubatch_min_rs, cparams.n_ubatch);
+        cparams.n_rs_seq = 0;
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -475,6 +498,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
+
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
@@ -625,13 +649,38 @@ llama_context::llama_context(
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        // -sm tensor with -tps T < n_devs creates an internally multi-stage Meta device that benefits from sched n_copies>1 (multiple ubatches in flight across stages); the model exposes only one llama_device (the Meta) so model.n_devices() == 1, hence the n_devices > 1 gate is replaced by a per-mode guard.
+        // The test is meant to say every layer is on a GPU.
+        // Strictly-greater only holds when the user overshoots -ngl, which for a model this size forces a split that does not fit: 41 units over 10 devices leaves one card with five layers and no -ts value avoids it.
+        // The auto-fitter does place all n_layer_all layers on GPU and lands exactly on equality, so >= enables the ring in precisely the case the condition was describing.
         bool pipeline_parallel =
-            model.n_devices() > 1 &&
-            model.n_gpu_layers() > model.hparams.n_layer_all &&
-            model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+            model.n_gpu_layers() >= model.hparams.n_layer_all &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
+            ((model.split_mode() == LLAMA_SPLIT_MODE_LAYER && model.n_devices() > 1) ||
+             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
+
+        // The MTP draft context replays only a few small (single-layer) decodes at begin(); a deep
+        // pipeline ring adds idle compute-buffer copies with no throughput benefit for that tiny
+        // graph. Disabling it for the draft measurably improves generation throughput (+~6% TG,
+        // bit-exact) and frees the draft's ring memory, with no effect on prompt-eval. Opt back in
+        // with LLAMA_MTP_DRAFT_PIPELINE for debugging.
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !getenv("LLAMA_MTP_DRAFT_PIPELINE")) {
+            pipeline_parallel = false;
+        }
+
+        // A sidecar drafter - identified by borrowing the target's context - drafts
+        // one token at a time, so the ring buys it nothing while its idle
+        // compute-buffer copies cost real time on a layer-split draft. Its prompt
+        // encode does not lose anything either, since that replays deferred against
+        // the target's chunks. Measured with the DSpark sidecar on
+        // DeepSeek-V4-Flash over 8 MI50 at 16k: -sm layer generation 23.0 -> 25.5
+        // t/s with prefill flat, -sm tensor unchanged. Opt back in with
+        // LLAMA_DRAFT_PIPELINE for debugging.
+        if (cparams.ctx_other != nullptr && !getenv("LLAMA_DRAFT_PIPELINE")) {
+            pipeline_parallel = false;
+        }
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -704,6 +753,7 @@ llama_context::~llama_context() {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
     }
+    layer_inp_accum_events_free();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -757,6 +807,18 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+
+            // A fused node that the scheduler placed on a sibling device of the same kind, one that supports the op, is not a
+            // missing-support fallback. It happens when every input of the node was produced on the previous layer's device,
+            // as with the DeepSeek-V4.1 carried hyper-connection mix under -sm layer. The unfused chain would sit there too.
+            const bool sibling_ok = device_fused != nullptr && device_layer != nullptr && device_fused != device_layer &&
+                ggml_backend_dev_type(device_fused) == ggml_backend_dev_type(device_layer) &&
+                ggml_backend_dev_supports_op(device_fused, node.tensor);
+            if (sibling_ok) {
+                LLAMA_LOG_INFO("%s: layer %d is assigned to device %s and %s runs on sibling device %s, accepted\n",
+                        func, node.il, ggml_backend_dev_name(device_layer), probe.name, ggml_backend_dev_name(device_fused));
+                continue;
+            }
 
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
@@ -879,6 +941,15 @@ void llama_context::sched_new(const sched_params & params) {
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
 
     sched.reset(sched_next);
+
+    // Tiny-ubatch multi-GPU pipelining can race split-input reuse on ROCm.
+    // Keep the policy local to this context. An explicit environment value
+    // remains a diagnostic override sampled when the scheduler is created.
+    bool sync_non_graph_inputs = cparams.n_ubatch < 64;
+    if (const char * value = getenv("GGML_SCHED_SYNC_NONGRAPH")) {
+        sync_non_graph_inputs = atoi(value) != 0;
+    }
+    ggml_backend_sched_set_sync_non_graph_inputs(sched.get(), sync_non_graph_inputs);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1082,6 +1153,54 @@ void llama_context::sched_reserve() {
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
+    }
+
+    // Persistent device tensors for the layer-input taps. Allocated OUTSIDE the
+    // scheduler's compute arena: with the tap tensors inside it, the packing
+    // shifts and runtime graphs stop fitting the reserved plan - measured as an
+    // unexpected same-size graph reallocation (plus its all-backend synchronize)
+    // on EVERY prefill chunk, costing 2.4x prefill under -sm layer. Tensor split
+    // does not exhibit that realloc, but its in-arena tap readbacks still require
+    // a full scheduler drain whenever the compute ring wraps. A persistent tap
+    // replaces that drain with the event dependency in graph_compute. This is
+    // especially important for deferred DSpark prefill. LLAMA_TAP_STATIC=0
+    // restores in-arena taps for all split modes.
+    layer_tap_dev.assign(cparams.embeddings_layer_inp.size(), nullptr);
+    buf_layer_tap_dev.reset();
+    ctx_layer_tap_dev.reset();
+    {
+        static const char * s_tap_static = getenv("LLAMA_TAP_STATIC");
+        const bool want_static = s_tap_static == nullptr || atoi(s_tap_static) != 0;
+        int n_taps = 0;
+        for (bool enabled : cparams.embeddings_layer_inp) {
+            n_taps += enabled ? 1 : 0;
+        }
+        if (want_static && n_taps > 0 && model.dev_output()) {
+            const ggml_init_params ip = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * (size_t) n_taps,
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_layer_tap_dev.reset(ggml_init(ip));
+            for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+                if (cparams.embeddings_layer_inp[il]) {
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx_layer_tap_dev.get(), GGML_TYPE_F32,
+                            model.hparams.n_embd, cparams.n_ubatch);
+                    ggml_format_name(t, "layer_tap_dev-%u", il);
+                    layer_tap_dev[il] = t;
+                }
+            }
+            auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+            buf_layer_tap_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_tap_dev.get(), buft));
+            if (!buf_layer_tap_dev) {
+                LLAMA_LOG_WARN("%s: failed to allocate persistent tap buffer, falling back to in-arena taps\n", __func__);
+                layer_tap_dev.assign(cparams.embeddings_layer_inp.size(), nullptr);
+                ctx_layer_tap_dev.reset();
+            } else {
+                LLAMA_LOG_INFO("%s: %d persistent tap tensors on %s (%zu x %u each)\n", __func__,
+                        n_taps, ggml_backend_buft_name(buft), (size_t) model.hparams.n_embd, cparams.n_ubatch);
+            }
+        }
     }
 
     // reserve worst-case graph
@@ -1726,7 +1845,11 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
     if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
-        // these flags change the graph shape
+        // Changing the nextn mode changes the graph output requirements, and the reservation
+        // computed for the previous mode is then too small.
+        // Without this the next graph runs on an inadequate memory plan and pays repeated
+        // allocation and rebind work on every MTP prefill chunk.
+        // The flag is set only when a mode actually changes, so a steady run reserves once.
         sched_need_reserve = true;
     }
 
@@ -2011,6 +2134,237 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+float * llama_context::set_embeddings_pre_norm_accum(int32_t n_tokens_cap) {
+    if (n_tokens_cap <= 0) {
+        buf_pre_norm_accum.reset();
+        embd_pre_norm_accum      = nullptr;
+        embd_pre_norm_accum_size = 0;
+        return nullptr;
+    }
+
+    const uint32_t n_embd   = model.hparams.n_embd_nextn(); // match the t_h_nextn extract stride
+    const size_t   nfloats  = (size_t) n_tokens_cap * n_embd;
+    const size_t   nbytes   = nfloats * sizeof(float);
+
+    // Pinned host buffer so the per-chunk pre-norm D2H stays truly asynchronous (a D2H
+    // into pageable memory blocks the stream). Same buffer type as the output buffer.
+    auto * buft = ggml_backend_cpu_buffer_type();
+    auto * output_dev = model.dev_output();
+    auto * host_buft  = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+    if (host_buft) {
+        buft = host_buft;
+    }
+
+    buf_pre_norm_accum.reset(ggml_backend_buft_alloc_buffer(buft, nbytes));
+    if (buf_pre_norm_accum == nullptr) {
+        LLAMA_LOG_ERROR("%s: failed to allocate pre-norm accum buffer of size %.2f MiB\n",
+                __func__, nbytes / (1024.0 * 1024.0));
+        embd_pre_norm_accum      = nullptr;
+        embd_pre_norm_accum_size = 0;
+        return nullptr;
+    }
+
+    // Clear so any prompt position that is not extracted (e.g. served from the prompt
+    // cache without a fresh decode) reads as zero rather than garbage / NaN, which would
+    // otherwise poison the draft and trip the non-finite fallback.
+    ggml_backend_buffer_clear(buf_pre_norm_accum.get(), 0);
+
+    embd_pre_norm_accum      = (float *) ggml_backend_buffer_get_base(buf_pre_norm_accum.get());
+    embd_pre_norm_accum_size = nfloats;
+    embd_pre_norm_accum_ub   = 0;
+    return embd_pre_norm_accum;
+}
+
+float * llama_context::get_embeddings_pre_norm_accum() {
+    synchronize();
+    return embd_pre_norm_accum;
+}
+
+float * llama_context::set_embeddings_layer_inp_accum(int32_t n_tokens_cap) {
+    buf_layer_inp_accum.reset();
+    layer_inp_accum     = nullptr;
+    layer_inp_accum_cap = 0;
+    layer_inp_accum_n_seq = 0;
+    layer_inp_accum_idx.assign(cparams.embeddings_layer_inp.size(), -1);
+    layer_inp_accum_row_epoch.clear();
+    layer_inp_accum_epoch = 0;
+    layer_inp_accum_events_free();
+
+    if (n_tokens_cap <= 0) {
+        return nullptr;
+    }
+
+    int32_t n_regions = 0;
+    for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            layer_inp_accum_idx[il] = n_regions++;
+        }
+    }
+    if (n_regions == 0) {
+        return nullptr;
+    }
+
+    const uint32_t n_embd  = model.hparams.n_embd; // matches the t_layer_inp row stride
+    const int32_t  n_seq   = (int32_t) cparams.n_seq_max;
+    const size_t   nfloats = (size_t) n_regions * n_seq * n_tokens_cap * n_embd;
+    const size_t   nbytes  = nfloats * sizeof(float);
+
+    // Pinned host buffer so the per-ubatch tap D2H stays truly asynchronous (a D2H
+    // into pageable memory blocks the stream). Same buffer type as the output buffer.
+    auto * buft = ggml_backend_cpu_buffer_type();
+    auto * output_dev = model.dev_output();
+    auto * host_buft  = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+    if (host_buft) {
+        buft = host_buft;
+    }
+
+    buf_layer_inp_accum.reset(ggml_backend_buft_alloc_buffer(buft, nbytes));
+    if (buf_layer_inp_accum == nullptr) {
+        LLAMA_LOG_ERROR("%s: failed to allocate layer-inp accum buffer of size %.2f MiB\n",
+                __func__, nbytes / (1024.0 * 1024.0));
+        layer_inp_accum_idx.assign(cparams.embeddings_layer_inp.size(), -1);
+        return nullptr;
+    }
+
+    LLAMA_LOG_INFO("%s: layer-inp accum: %d regions x %d seq x %d tokens, %.2f MiB pinned\n",
+            __func__, n_regions, n_seq, n_tokens_cap, nbytes / (1024.0 * 1024.0));
+
+    // Clear so any prompt position that is never extracted (e.g. served from the
+    // prompt cache without a fresh decode) reads as zero rather than garbage.
+    ggml_backend_buffer_clear(buf_layer_inp_accum.get(), 0);
+
+    layer_inp_accum     = (float *) ggml_backend_buffer_get_base(buf_layer_inp_accum.get());
+    layer_inp_accum_cap = n_tokens_cap;
+    layer_inp_accum_n_seq = n_seq;
+    layer_inp_accum_ub  = 0;
+    layer_inp_accum_row_epoch.assign((size_t) n_seq * n_tokens_cap, 0);
+    return layer_inp_accum;
+}
+
+const float * llama_context::get_embeddings_layer_inp_accum(uint32_t lid) {
+    return get_embeddings_layer_inp_accum_seq(lid, 0);
+}
+
+const float * llama_context::get_embeddings_layer_inp_accum_seq(uint32_t lid, llama_seq_id seq_id) {
+    if (!layer_inp_accum || lid >= layer_inp_accum_idx.size() || layer_inp_accum_idx[lid] < 0) {
+        return nullptr;
+    }
+    if (seq_id < 0 || seq_id >= layer_inp_accum_n_seq) {
+        return nullptr;
+    }
+    const uint32_t n_embd = model.hparams.n_embd;
+    const size_t region_seq = (size_t) layer_inp_accum_idx[lid] * layer_inp_accum_n_seq + seq_id;
+    return layer_inp_accum + region_seq * layer_inp_accum_cap * n_embd;
+}
+
+uint64_t llama_context::layer_inp_accum_span_epoch(
+        llama_seq_id seq_id, llama_pos p0, int32_t n_tokens) const {
+    if (seq_id < 0 || seq_id >= layer_inp_accum_n_seq || p0 < 0 || n_tokens <= 0 ||
+            (size_t) p0 + n_tokens > (size_t) layer_inp_accum_cap) {
+        return 0;
+    }
+
+    uint64_t epoch = 0;
+    const size_t offset = (size_t) seq_id * layer_inp_accum_cap + p0;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const uint64_t row_epoch = layer_inp_accum_row_epoch[offset + i];
+        if (row_epoch == 0) {
+            return 0;
+        }
+        epoch = std::max(epoch, row_epoch);
+    }
+    return epoch;
+}
+
+void llama_context::layer_inp_accum_events_free() {
+    for (auto & ev : layer_inp_accum_events) {
+        for (auto & backend_ev : ev.events) {
+            if (backend_ev.event) {
+                ggml_backend_event_free(backend_ev.event);
+            }
+        }
+        ev.events.clear();
+    }
+    layer_inp_accum_events.clear();
+    layer_inp_accum_ev_next = 0;
+}
+
+bool llama_context::layer_inp_accum_wait(llama_pos p_end) {
+    // Stream order makes any event with pos_end >= p_end a valid guarantee for
+    // p_end. The one with the smallest such pos_end minimizes the wait.
+    const layer_inp_accum_ev * best = nullptr;
+    for (const auto & ev : layer_inp_accum_events) {
+        if (!ev.events.empty() && ev.pos_end >= p_end && (!best || ev.pos_end < best->pos_end)) {
+            best = &ev;
+        }
+    }
+    if (!best) {
+        return false;
+    }
+    for (const auto & backend_ev : best->events) {
+        ggml_backend_event_synchronize(backend_ev.event);
+    }
+    return true;
+}
+
+bool llama_context::layer_inp_accum_ready(llama_pos p_end) {
+    // Same search as the wait, but it never blocks. Lets the drafter replay only
+    // what the target has already finished and hand the host straight back to
+    // feeding the target, instead of surrendering the whole queue lead: the
+    // events fire in stream order, so waiting on one means waiting for the
+    // device to reach that position, not for a copy to land.
+    for (const auto & ev : layer_inp_accum_events) {
+        if (!ev.events.empty() && ev.pos_end >= p_end) {
+            bool ready = true;
+            for (const auto & backend_ev : ev.events) {
+                ready = ready && ggml_backend_event_query(backend_ev.event);
+            }
+            if (ready) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool llama_context::layer_inp_accum_wait_epoch(uint64_t epoch) {
+    if (epoch == 0) {
+        return false;
+    }
+    const layer_inp_accum_ev * best = nullptr;
+    for (const auto & ev : layer_inp_accum_events) {
+        if (!ev.events.empty() && ev.epoch >= epoch && (!best || ev.epoch < best->epoch)) {
+            best = &ev;
+        }
+    }
+    if (!best) {
+        return false;
+    }
+    for (const auto & backend_ev : best->events) {
+        ggml_backend_event_synchronize(backend_ev.event);
+    }
+    return true;
+}
+
+bool llama_context::layer_inp_accum_ready_epoch(uint64_t epoch) {
+    if (epoch == 0) {
+        return false;
+    }
+    for (const auto & ev : layer_inp_accum_events) {
+        if (ev.events.empty() || ev.epoch < epoch) {
+            continue;
+        }
+        bool ready = true;
+        for (const auto & backend_ev : ev.events) {
+            ready = ready && ggml_backend_event_query(backend_ev.event);
+        }
+        if (ready) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2153,12 +2507,43 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+    bool graph_sequence_layout_changed = false;
+
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
+        // with pipeline parallelism, the previous graph_compute_async may still be running
+        // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+        // that the previous compute is still reading.
+        // LLAMA_REUSE_NO_DRAIN=1: skip this drain. The scheduler stages graph
+        // inputs through per-copy pinned buffers guarded by events, and the
+        // reused graph's kernels are stream-ordered behind the in-flight
+        // graph on every lane, so the overwrite hazard this drain guards
+        // against is already handled for staged inputs. Experimental gate to
+        // measure cross-chunk prefill overlap.
+        static const bool reuse_no_drain = []() {
+            const char * env = getenv("LLAMA_REUSE_NO_DRAIN");
+            return env && atoi(env) != 0;
+        }();
+        if (cparams.pipeline_parallel && !reuse_no_drain) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+
         n_reused++;
     } else {
+        graph_sequence_layout_changed = graph_seq_ids.size() != ubatch.n_seqs_unq;
+        for (size_t i = 0; !graph_sequence_layout_changed && i < graph_seq_ids.size(); ++i) {
+            graph_sequence_layout_changed = graph_seq_ids[i] != ubatch.seq_id_unq[i];
+        }
+
+        // A sequence-layout transition rebuilds persistent per-sequence graph state.
+        // Pipeline compute is asynchronous, so a previous graph may still be using it
+        // when a server slot joins, leaves, or is replaced. Ordinary single-sequence
+        // shape changes retain their cross-ubatch overlap.
+        if (cparams.pipeline_parallel && !graph_seq_ids.empty() && graph_sequence_layout_changed) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2211,9 +2596,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
+        if (mctx) {
+            mctx->finish_compute(false);
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (mctx) {
+        mctx->finish_compute(true);
+    }
+
+    if (graph_sequence_layout_changed) {
+        graph_seq_ids.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -2869,7 +3265,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2886,8 +3282,57 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 const uint32_t n_embd  = hparams.n_embd_nextn();
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                // MTP deferred prefill: when an accum buffer is set (unmasked target during
+                // prompt prefill), extract straight into the position-indexed accum buffer
+                // and skip the per-batch embd_nextn copy, which is unused during prefill.
+                // Sequential positions use one D2H; unusual non-contiguous positions are
+                // copied row-by-row so replay indexes the actual positions safely.
+                const bool accum_active = embd_pre_norm_accum && !masked && ubatch.pos;
+                if (accum_active) {
+                    bool positions_valid = true;
+                    bool positions_contiguous = true;
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        const llama_pos pos = ubatch.pos[i];
+                        positions_valid = positions_valid && pos >= 0 &&
+                            ((size_t) pos + 1) * n_embd <= embd_pre_norm_accum_size;
+                        positions_contiguous = positions_contiguous &&
+                            (i == 0 || pos == ubatch.pos[0] + i);
+                    }
+
+                    if (positions_valid) {
+                        if (positions_contiguous) {
+                            float * dst = embd_pre_norm_accum + (size_t) ubatch.pos[0] * n_embd;
+                            ggml_backend_tensor_get_async(backend_h, t_h_nextn, dst, 0,
+                                    n_rows * n_embd * sizeof(float));
+                        } else {
+                            const size_t row_bytes = (size_t) n_embd * sizeof(float);
+                            for (int64_t i = 0; i < n_rows; ++i) {
+                                float * dst = embd_pre_norm_accum + (size_t) ubatch.pos[i] * n_embd;
+                                ggml_backend_tensor_get_async(backend_h, t_h_nextn, dst,
+                                        (size_t) i * row_bytes, row_bytes);
+                            }
+                        }
+
+                        // The async extract reads t_h_nextn straight from the scheduler's
+                        // rotating compute buffer (one slot per copy in the pipeline ring). With
+                        // pipeline parallelism the ring wraps every n_copies ubatches and reuses a
+                        // slot's buffer/stream; without a synchronize the next-wrap compute clobbers
+                        // a slot whose async D2H has not drained, corrupting the staged hidden. The
+                        // normal path is safe because callers synchronize before reading the output;
+                        // the deferred-prefill path does not. Bound the in-flight extracts to the
+                        // ring size: drain once every n_copies ubatches (vs the per-chunk synchronize
+                        // that serialized the prefill and caused the MTP PP regression). This keeps
+                        // the prefill pipelining within each ring-sized window.
+                        const int n_copies = ggml_backend_sched_get_n_copies(sched.get());
+                        if (n_copies > 1 && (++embd_pre_norm_accum_ub % n_copies) == 0) {
+                            ggml_backend_sched_synchronize(sched.get());
+                        }
+                    }
+                } else {
+                    float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+                    GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -3160,11 +3605,66 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, const llama_ubatch & ubatch) {
+    const size_t n_tokens = ubatch.n_tokens;
     bool extracted = false;
+
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
     }
+
+    // Position-indexed accum, partitioned by sequence. Build contiguous source
+    // runs once and reuse them for every tapped layer. The common single-request
+    // prefill remains one D2H per layer; combined server batches are split into
+    // sequence runs so identical positions in different slots cannot collide.
+    static const int32_t accum_min = []() {
+        const char * e = getenv("LLAMA_TAP_ACCUM_MIN");
+        return e != nullptr ? atoi(e) : 16;
+    }();
+
+    struct accum_run {
+        llama_seq_id seq_id;
+        llama_pos    p0;
+        size_t       i0;
+        size_t       n;
+    };
+    std::vector<accum_run> accum_runs;
+
+    bool accum_ok = layer_inp_accum && ubatch.pos && ubatch.n_pos == 1 &&
+                    (int32_t) n_tokens >= accum_min;
+    for (size_t i = 0; accum_ok && i < n_tokens; ++i) {
+        const llama_pos pos = ubatch.pos[i];
+        if (pos < 0 || pos >= layer_inp_accum_cap || ubatch.n_seq_id[i] <= 0) {
+            accum_ok = false;
+            break;
+        }
+
+        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][j];
+            if (seq_id < 0 || seq_id >= layer_inp_accum_n_seq) {
+                accum_ok = false;
+                break;
+            }
+
+            if (ubatch.n_seq_id[i] == 1 && !accum_runs.empty()) {
+                auto & last = accum_runs.back();
+                if (last.seq_id == seq_id && last.i0 + last.n == i && last.p0 + (llama_pos) last.n == pos) {
+                    last.n++;
+                    continue;
+                }
+            }
+            accum_runs.push_back({seq_id, pos, i, 1});
+        }
+    }
+    if (!accum_ok) {
+        accum_runs.clear();
+    }
+
+    bool accum_wrote = false;
+    bool accum_complete = accum_ok;
+    bool taps_static = true;
+    std::vector<ggml_backend_t> accum_backends;
+
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -3192,6 +3692,115 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
+
+        const bool layer_accum_ok = accum_ok && layer_inp_accum_idx[il] >= 0 &&
+                                    row_floats == model.hparams.n_embd;
+        if (layer_accum_ok) {
+            const size_t row_bytes = row_floats * sizeof(float);
+            for (const auto & run : accum_runs) {
+                const size_t region_seq =
+                    (size_t) layer_inp_accum_idx[il] * layer_inp_accum_n_seq + run.seq_id;
+                float * dst = layer_inp_accum +
+                    (region_seq * layer_inp_accum_cap + run.p0) * row_floats;
+                ggml_backend_tensor_get_async(backend, t, dst, run.i0 * row_bytes, run.n * row_bytes);
+            }
+            accum_wrote = true;
+            if (std::find(accum_backends.begin(), accum_backends.end(), backend) == accum_backends.end()) {
+                accum_backends.push_back(backend);
+            }
+            if (il >= layer_tap_dev.size() || layer_tap_dev[il] == nullptr) {
+                taps_static = false;
+            }
+        } else if (accum_ok) {
+            accum_complete = false;
+        }
+    }
+
+    // The accum extracts read straight from the scheduler's rotating compute buffers.
+    // With pipeline parallelism the ring wraps every n_copies ubatches and reuses a
+    // slot's buffer, so an async D2H that has not drained by then would read clobbered
+    // data. Bound the in-flight extracts to the ring size, same as the pre-norm accum.
+    if (accum_wrote) {
+        // Record one event per backend participating in the tap extraction. A
+        // readiness epoch is published only after all tapped layers have queued
+        // their copies, so a deferred consumer never observes a partially filled row.
+        if (layer_inp_accum_events.empty()) {
+            layer_inp_accum_events.resize(4);
+        }
+        if (!layer_inp_accum_events.empty()) {
+            auto & ev = layer_inp_accum_events[layer_inp_accum_ev_next];
+            layer_inp_accum_ev_next = (layer_inp_accum_ev_next + 1) % layer_inp_accum_events.size();
+
+            bool same_backends = ev.events.size() == accum_backends.size();
+            for (size_t i = 0; same_backends && i < accum_backends.size(); ++i) {
+                same_backends = ev.events[i].backend == accum_backends[i];
+            }
+            if (!same_backends) {
+                for (auto & backend_ev : ev.events) {
+                    if (backend_ev.event) {
+                        ggml_backend_event_synchronize(backend_ev.event);
+                        ggml_backend_event_free(backend_ev.event);
+                    }
+                }
+                ev.events.clear();
+                for (ggml_backend_t backend : accum_backends) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                    ggml_backend_event_t event = dev ? ggml_backend_event_new(dev) : nullptr;
+                    if (!event) {
+                        for (auto & backend_ev : ev.events) {
+                            ggml_backend_event_free(backend_ev.event);
+                        }
+                        ev.events.clear();
+                        break;
+                    }
+                    ev.events.push_back({backend, event});
+                }
+            }
+
+            if (!ev.events.empty()) {
+                ev.pos_end = -1;
+                ev.epoch   = ++layer_inp_accum_epoch;
+                for (auto & backend_ev : ev.events) {
+                    ggml_backend_event_record(backend_ev.event, backend_ev.backend);
+                }
+
+                if (accum_complete) {
+                    for (const auto & run : accum_runs) {
+                        const size_t row = (size_t) run.seq_id * layer_inp_accum_cap + run.p0;
+                        std::fill_n(layer_inp_accum_row_epoch.begin() + row, run.n, ev.epoch);
+                        if (run.seq_id == 0) {
+                            ev.pos_end = std::max(ev.pos_end, run.p0 + (llama_pos) run.n);
+                        }
+                    }
+                }
+
+                if (taps_static) {
+                    tap_readback_waits.clear();
+                    tap_readback_waits.reserve(ev.events.size());
+                    for (const auto & backend_ev : ev.events) {
+                        tap_readback_waits.emplace_back(backend_ev.backend, backend_ev.event);
+                    }
+                }
+            }
+        }
+
+        // Two different hazards, two different bounds.
+        //
+        // An in-arena tap reads the scheduler's rotating compute buffers, which
+        // wrap every n_copies ubatches - bounding in-flight extracts to the ring
+        // size is the right guard and it stays.
+        //
+        // A persistent tap (layer_tap_dev) holds a SINGLE ubatch, so the correct
+        // bound is one, not n_copies: ubatch i+1 can overwrite the slot while
+        // ubatch i's readback is still draining. That is why output varies run to
+        // run once a drafter is attached while the same model without one is
+        // reproducible. Handle it where it belongs, as a dependency rather than a
+        // stall - the event recorded above is handed to the next graph_compute,
+        // whose copy waits on it on the device.
+        const int n_copies = ggml_backend_sched_get_n_copies(sched.get());
+        if (!taps_static && n_copies > 1 && (++layer_inp_accum_ub % n_copies) == 0) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
     }
     return extracted;
 }
@@ -3480,6 +4089,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.layer_tap_dev =*/ &layer_tap_dev,
     };
 }
 
@@ -3523,6 +4133,15 @@ ggml_status llama_context::graph_compute(
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
+
+    // A persistent layer tap is a single ubatch deep, so this graph's copies into
+    // it would overwrite rows the previous ubatch's D2H may still be reading.
+    // Each tapped pipeline stage owns a separate writer stream and needs its own
+    // dependency; waiting only on the last stage leaves the other taps exposed.
+    for (const auto & wait : tap_readback_waits) {
+        ggml_backend_event_wait(wait.first, wait.second);
+    }
+    tap_readback_waits.clear();
 
     copy_experts.reset();
 
@@ -5102,6 +5721,20 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 
 bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
+bool llama_memory_rs_ring_active(const llama_context * ctx) {
+    llama_memory_t mem = ctx->get_memory();
+    if (!mem) {
+        return false;
+    }
+    const llama_memory_recurrent * recr = dynamic_cast<const llama_memory_recurrent *>(mem);
+    if (!recr) {
+        if (auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+            recr = hyb->get_mem_recr();
+        } else if (auto * hyb_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+            recr = hyb_iswa->get_mem_recr();
+        }
+    }
+    return recr && recr->uses_ring();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
@@ -5237,6 +5870,56 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_sched_reserve(llama_context * ctx) {
+    ctx->sched_reserve();
+}
+
+float * llama_set_embeddings_layer_inp_accum(llama_context * ctx, int32_t n_tokens_cap) {
+    return ctx->set_embeddings_layer_inp_accum(n_tokens_cap);
+}
+
+const float * llama_get_embeddings_layer_inp_accum(llama_context * ctx, uint32_t lid) {
+    return ctx->get_embeddings_layer_inp_accum(lid);
+}
+
+const float * llama_get_embeddings_layer_inp_accum_seq(
+        llama_context * ctx, uint32_t lid, llama_seq_id seq_id) {
+    return ctx->get_embeddings_layer_inp_accum_seq(lid, seq_id);
+}
+
+uint64_t llama_layer_inp_accum_span_epoch(
+        llama_context * ctx, llama_seq_id seq_id, llama_pos p0, int32_t n_tokens) {
+    return ctx->layer_inp_accum_span_epoch(seq_id, p0, n_tokens);
+}
+
+bool llama_layer_inp_accum_wait_epoch(llama_context * ctx, uint64_t epoch) {
+    return ctx->layer_inp_accum_wait_epoch(epoch);
+}
+
+bool llama_layer_inp_accum_ready_epoch(llama_context * ctx, uint64_t epoch) {
+    return ctx->layer_inp_accum_ready_epoch(epoch);
+}
+
+bool llama_layer_inp_accum_wait(llama_context * ctx, llama_pos p_end) {
+    return ctx->layer_inp_accum_wait(p_end);
+}
+
+bool llama_layer_inp_accum_ready(llama_context * ctx, llama_pos p_end) {
+    return ctx->layer_inp_accum_ready(p_end);
+}
+
+void llama_set_mtp_prefill_kv_only(llama_context * ctx, bool value) {
+    ctx->set_mtp_prefill_kv_only(value);
+}
+
+float * llama_set_embeddings_pre_norm_accum(llama_context * ctx, int32_t n_tokens_cap) {
+    return ctx->set_embeddings_pre_norm_accum(n_tokens_cap);
+}
+
+float * llama_get_embeddings_pre_norm_accum(llama_context * ctx) {
+    return ctx->get_embeddings_pre_norm_accum();
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

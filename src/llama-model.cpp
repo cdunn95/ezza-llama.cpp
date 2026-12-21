@@ -21,6 +21,8 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -446,10 +448,68 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+// PLE gather table VRAM shard, opt in with LLAMA_PLE_SHARD=1. Upstream's default is
+// a host resident, demand paged table: no VRAM, one PCIe read per token. The shard
+// splits the table across the TP group instead so the gather is local. Only -sm
+// tensor can split, so this does nothing in the other split modes.
+static bool llama_ple_shard_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_PLE_SHARD");
+        const bool on = s != nullptr && atoi(s) != 0;
+        if (on) {
+            LLAMA_LOG_WARN("%s: LLAMA_PLE_SHARD=1, sharding the PLE gather table across the TP group\n", __func__);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// PLE gather table prefault, opt in with LLAMA_PLE_PREFAULT=1.
+// The lazily mapped table is paged in one row at a time by the first requests of a fresh process, and the rows a prompt touches are hash-selected, so there is nothing to predict:
+// touch every page once at load from a few threads and join, so the first request runs on a warm table.
+// Costs load time and page cache, which the kernel may reclaim under pressure.
+// file-backed pages count in RSS while mapped.
+// No VRAM.
+static void llama_ple_prefault(const ggml_tensor * tab) {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_PLE_PREFAULT");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    if (!enabled || tab == nullptr || tab->data == nullptr || tab->buffer == nullptr ||
+            !ggml_backend_buffer_is_host(tab->buffer)) {
+        return;
+    }
+    const size_t nbytes = ggml_nbytes(tab);
+    const size_t page   = 4096;
+    const int n_threads = 8;
+    const int64_t t0 = ggml_time_us();
+    std::vector<std::thread> workers;
+    std::atomic<uint64_t> sink{0};
+    for (int t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&, t]() {
+            const size_t lo = (nbytes * t) / n_threads;
+            const size_t hi = (nbytes * (t + 1)) / n_threads;
+            const volatile uint8_t * p = (const volatile uint8_t *) tab->data;
+            uint64_t acc = 0;
+            for (size_t off = lo; off < hi; off += page) {
+                acc += p[off];
+            }
+            sink += acc;
+        });
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+    LLAMA_LOG_WARN("%s: LLAMA_PLE_PREFAULT=1, touched %zu MiB of %s in %.1f s (%d threads)\n", __func__,
+                   nbytes / (1024 * 1024), tab->name, (ggml_time_us() - t0) / 1e6, n_threads);
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
+    // V4.1 shares V4's grouped attention output, so every rule that sizes a per-head or per-group segment by dsv4_o_group_count applies to it as well.
+    // Left out, the attention sinks fell to the generic per-head granularity, which put all 64 of a layer's sink values on one lane while the attention node held 32 heads per lane.
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
@@ -479,7 +539,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
-    static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
+    // upstream also declares pattern_dsv4_state here and uses it in its own
+    // is_dsv4 block. This fork routes DSV4 through the design-B head-split path
+    // and never matches on it, so the declaration is deliberately not carried -
+    // do not re-add it on the next bump.
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
     static const std::regex pattern_attn_gate_bias  ("blk\\.\\d*\\.attn_gate\\.bias");
     static const std::regex pattern_attn_out_weight ("blk\\.\\d*\\.attn_output.weight");
@@ -489,6 +552,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+
+    // Shared-expert split, see LLAMA_SHEXP_SPLIT below
+    static const std::regex pattern_ffn_up_shexp    ("blk\\.\\d*\\.ffn_(up|gate)_shexp.weight");
+    static const std::regex pattern_ffn_down_shexp  ("blk\\.\\d*\\.ffn_down_shexp.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -515,9 +582,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps)?.weight");
     static const std::regex pattern_ffn_down_bias         ("blk\\.\\d*\\.ffn_down.bias");
     static const std::regex pattern_ffn_down_exps_bias    ("blk\\.\\d*\\.ffn_down_exps.bias");
-    static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
-    static const std::regex pattern_ffn_gate_shexp_weight ("blk\\.\\d*\\.ffn_gate_shexp.weight");
-    static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
 
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
@@ -588,6 +652,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         const ggml_tensor * tensor_axis_0 = suffix.empty() ? tensor : ud->model->get_tensor((prefix + suffix).c_str());
         if (tensor_axis_0 == nullptr) {
+            if (suffix_fallback.empty()) {
+                LLAMA_LOG_ERROR("%s: split-state lookup FAILED: tensor [%s] wanted sibling [%s%s] n_layer=%u nextn=%u ",
+                        __func__, tensor_name.c_str(), prefix.c_str(), suffix.c_str(),
+                        ud->model->hparams.n_layer(), ud->model->hparams.n_layer_nextn);
+            }
             GGML_ASSERT(!suffix_fallback.empty());
             tensor_axis_0 = ud->model->get_tensor((prefix + suffix_fallback).c_str());
         }
@@ -595,21 +664,172 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {axis, tensor_axis_0, il, rotation};
     };
 
+    // Design A: replicate the attention, split only the experts/FFN. See
+    // llm_arch_sm_tensor_replicates_attention.
+    // The TP group width. A tensor is sharded across this many lanes, see the lane_base
+    // computation further down. Needed here because the DFlash routing below has to know
+    // whether a head split would divide evenly before it commits to one.
+    const size_t tp_width_eff = ud->n_stages > 0 ? ud->n_devices / ud->n_stages : ud->n_devices;
+
+    // A DFlash sidecar can carry a full DeepSeek-V4 backbone instead of the small dense
+    // stack the replication default further down was tuned for: the DSpark drafter for
+    // DeepSeek-V4-Flash is 3 DSV4 blocks and 7-11 GB, against 6 dense layers and 0.39 GB
+    // for the Qwen3.6-35B one. Replicating that is expensive twice over - it needs its
+    // full size on every lane, which puts the 10.9 GB MXFP4 build out of reach at 8 GPUs,
+    // and every lane redundantly computes the whole drafter. Measured on
+    // DeepSeek-V4-Flash over a 200 token generation, draft encode / draft generate:
+    // 6713 / 1287 ms replicated under -sm tensor against 2017 / 877 ms for the same
+    // drafter layer-split under -sm layer, a 3.3x difference that shows up directly as
+    // tg 18.3 vs 20.1 t/s. So route a DSV4-backbone drafter like the target instead.
+    //
+    // The head split needs the group width to divide the output groups and the heads. A
+    // drafter inherits the device count but not necessarily a compatible -tpsd, so fall
+    // back to replication when it does not divide rather than aborting the load.
+    const bool dflash_dsv4 = ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0;
+    const bool dflash_dsv4_split = dflash_dsv4 && tp_width_eff > 0 &&
+                                   hparams.dsv4_o_group_count % tp_width_eff == 0 &&
+                                   hparams.n_head() % tp_width_eff == 0;
+    if (dflash_dsv4 && !dflash_dsv4_split) {
+        LLAMA_LOG_WARN("%s: DSV4 draft backbone cannot be split %zu ways, replicating it\n",
+                       __func__, tp_width_eff);
+    }
+
+    const bool replicate_attention = llm_arch_sm_tensor_replicates_attention(ud->model->arch) ||
+                                     dflash_dsv4_split;
+
+    // Head-split the MLA attention instead of replicating it, so each device computes
+    // n_head/n_devices heads rather than all of them. The KV latent is a single head (head_count_kv == 1) and stays MIRRORED
+    // either way, so this distributes attention COMPUTE, not the KV cache.
+    //
+    // Routing follows vLLM DeepseekV2MLAAttention:
+    //   q_a / q_a_norm / kv / kv_a_norm -> ReplicatedLinear -> MIRRORED (fall through)
+    //   q_b                             -> ColumnParallel   -> AXIS_1, head-splits Q
+    //   attn_sinks                      -> per head         -> AXIS_0
+    // DeepSeek-V4's output projection is a GROUPED LoRA: wo_a is applied per output
+    // group and wo_b reduces the concatenated groups. With n_head/n_devices heads per
+    // device the head split lands exactly on group boundaries, so a device owns whole
+    // groups. That makes wo_a a group-axis split (AXIS_2, a concatenation, no reduce)
+    // and wo_b the row-parallel step that produces PARTIAL and owes the all-reduce.
+    // On by default. LLAMA_MLA_TP=0 falls back to mirroring the whole attention stack
+    // and splitting only the experts, which is correct but leaves the attention mass
+    // replicated on every device.
+    static const bool mla_tp_env = [] {
+        const char * s = getenv("LLAMA_MLA_TP");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    // DEEPSEEK4 only for now. The routing below keys off V4's GROUPED LoRA output
+    // (attn_output_a/attn_output_b). DEEPSEEK2/32 have a plain attn_output.weight that
+    // matches none of those rules, so they would fall through to the design-A mirror and
+    // silently compute a wrong result instead of failing. They also have a kv_b
+    // up-projection that needs its own head-split rule. Add both before widening this.
+    // A DSV4-backbone DFlash drafter carries the same grouped-LoRA output and the same
+    // single-head KV latent, so it takes the identical routing.
+    // V4.1 carries the same attention shape this path was written for: a grouped-LoRA output projection over o_groups and a single-head KV latent.
+    // Its compressor and indexer are separate tensors with their own rules, and the compressed latent stays mirrored, so each device scores its own heads against the whole of it.
+    // Left out of the gate, V4.1 fell through to the design-A mirror and kept a full copy of attn_q_b, attn_output_a and attn_output_b on every device, 4.65 GiB per card of the 5.70 GiB that overflowed them.
+    const bool head_split_attention = mla_tp_env && replicate_attention &&
+                                      (ud->model->arch == LLM_ARCH_DEEPSEEK4 ||
+                                       ud->model->arch == LLM_ARCH_DEEPSEEK41 || dflash_dsv4_split);
+    if (mla_tp_env && replicate_attention && !head_split_attention) {
+        LLAMA_LOG_WARN("%s: LLAMA_MLA_TP is only implemented for deepseek4, using design A\n", __func__);
+    }
+    if (head_split_attention) {
+        // A device must own whole output groups for the wo_a group split to be valid, and
+        // whole heads for the Q split. Both constraints are on the TP GROUP WIDTH, not on
+        // the total device count - n_devices is every device under the Meta device, and
+        // the group is n_devices/n_stages (see the tps computation further down). Checking
+        // the total instead would wrongly reject e.g. 6 or 10 GPUs at -tps 2, which are
+        // perfectly valid (3 or 5 pipeline stages of a 2-wide group).
+        // A drafter that fails these has already fallen back to replication above.
+        GGML_ASSERT(tp_width_eff > 0 && hparams.dsv4_o_group_count % tp_width_eff == 0 &&
+                    "LLAMA_MLA_TP needs the TP group width to divide the output group count");
+        GGML_ASSERT(hparams.n_head() % tp_width_eff == 0 &&
+                    "LLAMA_MLA_TP needs the TP group width to divide the head count");
+    }
+
     auto get_tensor_config = [&]() -> tensor_config {
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
-        if (is_dsv4) {
-            if (std::regex_match(tensor_name, pattern_kv_cache) ||
-                    std::regex_match(tensor_name, pattern_dsv4_state)) {
+        // A tied output head is loaded as a duplicate of token_embd.weight and keeps that name.
+        // By name it would fall to the mirrored default with the embedding table, and every lane would then run the whole head each token.
+        // The duplicate is only ever read by MUL_MAT, so it takes the output.weight rules below.
+        const bool tied_output = tensor != nullptr && tensor == ud->model->output && ud->model->output != ud->model->tok_embd &&
+            !std::regex_match(tensor_name, pattern_output_weight);
+
+        // The MTP draft block sits one block past the trunk and is loaded as its own
+        // model on a single device, yet it inherits the target's split mode and so
+        // still passes through here. Mirror it whole. Two reasons: its tensor set is
+        // not a trunk layer's, so the sibling lookups the rules below rely on would
+        // miss and abort on an empty fallback, and splitting a head that folds a
+        // 4-branch residual would allreduce a 10240-wide vector per drafted token.
+        if (ud->model->hparams.n_layer_nextn > 0) {
+            // A block index reaches here in two spellings: weights as blk.<il>.<name>
+            // and cache entries as cache_{k,v}_l<il>. Both must be mirrored for the MTP
+            // block, or a KV write ends up with src0 and src2 carrying different splits.
+            long il_blk = -1;
+            if (tensor_name.compare(0, 4, "blk.") == 0) {
+                const size_t dot = tensor_name.find('.', 4);
+                if (dot != std::string::npos) {
+                    il_blk = std::stol(tensor_name.substr(4, dot - 4));
+                }
+            } else if (tensor_name.compare(0, 6, "cache_") == 0) {
+                const size_t lpos = tensor_name.find("_l", 6);
+                if (lpos != std::string::npos) {
+                    il_blk = std::stol(tensor_name.substr(lpos + 2));
+                }
+            }
+            if (il_blk >= (long) ud->model->hparams.n_layer()) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+        }
+
+        // Vocabulary-parallel logits are incompatible with any vocabulary-global op run
+        // inside the graph. The DSpark draft head is exactly that: it chains
+        // argmax(logits) -> get_rows(markov_w1) -> mul_mat(markov_w2) once per drafted
+        // position, so a device holding 1/tps of the vocabulary would argmax its own
+        // shard and pick the wrong token. The meta backend catches it (ARGMAX asserts on
+        // an AXIS_0 input) rather than computing something wrong, which is why DSpark
+        // aborts under -sm tensor instead of drafting badly.
+        //
+        // Splitting the head differently cannot fix this - the argmax needs every logit
+        // on one device. Replicate the projection instead. That costs one copy of the
+        // output matrix per device and makes the head's logits MIRRORED, which is what
+        // the rest of the drafter already is. The projection itself is one GEMM over
+        // n_tokens (the drafted block, single digits) so the lost parallelism is noise.
+        if (ud->model->tensor_mirror_output() &&
+                (std::regex_match(tensor_name, pattern_output_weight) ||
+                 std::regex_match(tensor_name, pattern_output_bias))) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+        // A small dense drafter is best replicated: splitting it is a bad trade because
+        // the per-layer AllReduce costs far more than the compute it saves. The
+        // Qwen3.6-35B-A3B DFlash drafter is 6 layers and 0.39 GB against a 40-layer 34 GB
+        // target, and a split draft forward costs a large fraction of a target decode
+        // step while the redundant compute of a replica is negligible.
+        //
+        // That stops being true once the drafter is a DSV4 backbone, which is why
+        // dflash_dsv4_split above sends those down the target's routing instead. See the
+        // measurement there.
+        //
+        // LLAMA_DRAFT_SPLIT forces the choice either way and overrides both defaults.
+        if (ud->model->arch == LLM_ARCH_DFLASH) {
+            static const int draft_split_env = [] {
+                const char * s = getenv("LLAMA_DRAFT_SPLIT");
+                return s == nullptr ? -1 : atoi(s);
+            }();
+            const bool split_draft = draft_split_env < 0 ? dflash_dsv4_split : draft_split_env != 0;
+            if (!split_draft) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+        }
+        if (head_split_attention) {
+            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight");
             }
             if (std::regex_match(tensor_name, pattern_attn_sinks)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight");
-            }
-            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight");
             }
             if (std::regex_match(tensor_name, pattern_attn_out_a_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
@@ -617,6 +837,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_b_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
             }
+            // Two further splits were tried on V4's attention side and neither ships.
+            //
+            // The sparse indexer head-split: its per-head scores combine with sum_rows,
+            // so a split leaves a PARTIAL whose all-reduce carries the whole score
+            // matrix, and that cost grows with context. Measured -37% at pp8192.
+            //
+            // The hyper-connection mix projections on their contraction axis: hc_fn is
+            // [4*n_embd, 24], and sharding AXIS_0 gives each device [4*n_embd/tps, 24]
+            // while the activation stays full width, so rocBLAS is handed k=4*n_embd
+            // against lda=4*n_embd/tps and rejects it with INVALID_VALUE. Prefill aborts
+            // outright. Splitting the contraction axis needs a matching split of the
+            // input, which is not modelled here.
+            //
+            // Both keep the design-A mirror below.
+            // everything else attention-side (indexer, hyper-connection, compressor,
+            // KV cache) keeps the design-A mirror below
         }
         if (is_glm5_next) {
             // split the KDA and MLA heads, the MLA latent cache and the indexer stay mirrored
@@ -637,14 +873,45 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next) {
-            if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
-                    std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+        // Split the shared expert like a dense FFN (up/gate column-parallel, down
+        // row-parallel) instead of mirroring it. Its PARTIAL output merges into the
+        // ggml_add with the routed experts' PARTIAL, so the reduction rides the
+        // existing per-layer AllReduce - no extra communication. At decode the
+        // mirrored shexp read equals the whole routed-expert read (both ~27 MB per
+        // layer on DSV4-Flash), so the mirror is the bulk of the non-scaling lane
+        // traffic. On by default, LLAMA_SHEXP_SPLIT=0 opts out.
+        static const bool shexp_split_env = [] {
+            const char * s = getenv("LLAMA_SHEXP_SPLIT");
+            const bool on = s == nullptr || atoi(s) != 0;
+            if (on) {
+                fprintf(stderr, "[shexp-split] splitting shared experts across the TP group (LLAMA_SHEXP_SPLIT=0 to disable)\n");
+            } else {
+                fprintf(stderr, "[shexp-split] LLAMA_SHEXP_SPLIT=0: shared experts stay mirrored\n");
+            }
+            return on;
+        }();
+        if (shexp_split_env) {
+            if (std::regex_match(tensor_name, pattern_ffn_up_shexp)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
             }
-            if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+            if (std::regex_match(tensor_name, pattern_ffn_down_shexp)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
             }
+        }
+        if (replicate_attention) {
+            // split only the FFN/experts and the output projection, mirror all the rest
+            const bool is_ffn =
+                std::regex_match(tensor_name, pattern_ffn_up_weight)      || std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_up_bias)       || std::regex_match(tensor_name, pattern_ffn_gate_bias)   ||
+                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_down_weight)   || std::regex_match(tensor_name, pattern_ffn_down_bias)   ||
+                std::regex_match(tensor_name, pattern_ffn_down_exps_bias);
+            const bool is_output = tied_output ||
+                std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias);
+            if (!is_ffn && !is_output) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            // else fall through to the FFN / output patterns below
         }
 
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
@@ -675,7 +942,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_qk_norm)) {
-            return get_tensor_config_impl(tensor->ne[1] == 1 ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            // Per-head 1D norms are reused for every head. MiniMax-M2 full-
+            // projection 1D norms cover the sharded Q/K output, so split them
+            // with the projection. Existing 2D norms stay split by head.
+            tensor_config tc = get_tensor_config_impl(
+                    tensor->ne[1] != 1 ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_MIRRORED,
+                    "attn_output.weight");
+            if (ud->model->arch == LLM_ARCH_MINIMAX_M2 &&
+                    tensor->ne[1] == 1 &&
+                    tensor->ne[0] > hparams.n_embd_head_k(tc.il)) {
+                tc.axis = GGML_BACKEND_SPLIT_AXIS_0;
+            }
+            return tc;
         }
         if (std::regex_match(tensor_name, pattern_kv_cache) || std::regex_match(tensor_name, pattern_attn_sinks) ||
                 std::regex_match(tensor_name, pattern_attn_gate_bias)) {
@@ -735,16 +1013,26 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
-        if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            }
+        if (tied_output || std::regex_match(tensor_name, pattern_output_weight)) {
+            // deepseek4 keeps the vocabulary-parallel head: mirroring it, as upstream does,
+            // measured 3.8 percent slower at -tps 4 on 8 MI50 and reads the whole head on
+            // every device each token.
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+        }
+
+        if (llama_ple_shard_enabled()) {
+            // Split the PLE table along its ROW axis so each device owns a contiguous
+            // range of the gather rows. The key/value projections that consume the
+            // gathered vector need no rule of their own - the partial gathers are
+            // reduced back to a full mirrored vector before those projections read it.
+            if (tensor_name == "per_layer_token_embd.weight") {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            }
         }
 
         // everything else
@@ -1038,6 +1326,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
+            if (std::regex_match(tensor_name, pattern_qk_norm) &&
+                    ud->model->arch == LLM_ARCH_MINIMAX_M2 &&
+                    tensor->ne[1] == 1 &&
+                    tensor->ne[0] > hparams.n_embd_head_k(il)) {
+                // Match MiniMax-M2 full-projection q/k norm slices to the
+                // projection slices consumed by the following MUL.
+                GGML_ASSERT(segments.size() == 1);
+                const bool is_q = tensor_name.find(".attn_q_norm.") != std::string::npos;
+                return {is_q ? granularity_q : granularity_kv};
+            }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
                 // fused full attention layers need Q gate tensors handled like above:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
@@ -1054,14 +1352,32 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
 
+        // Shared expert. It splits on the same axes as the routed FFN, so it needs a
+        // granularity too - without one it fell through to 1 below and a row-parallel
+        // down slice that is not a multiple of the quant block size aborts the meta
+        // backend, which is why a TP width that does not divide it evenly, such as
+        // three devices on a 512-wide shared expert, could not load at all.
+        // It cannot simply borrow the routed FFN's 128: the shared expert is small,
+        // 512 wide is only four granules, so three lanes get 128/128/256 and five or
+        // more lanes get a ZERO slice. Grow only while every lane still holds at
+        // least four granules. That keeps 128 on the wide routed tensors, keeps the
+        // even 2/4/8 splits byte-identical to what they already produce, and falls
+        // back toward the block size where the tensor is too narrow to divide.
+        if (std::regex_match(tensor_name, pattern_ffn_up_shexp) || std::regex_match(tensor_name, pattern_ffn_down_shexp)) {
+            GGML_ASSERT(segments.size() == 1);
+            const int64_t n_lanes_g = (int64_t) std::max<size_t>(tp_width_eff, 1);
+            int64_t g = blck_size;
+            while (g < 128 && segments[0].first / (g * 2) >= 4 * n_lanes_g) {
+                g *= 2;
+            }
+            return {g};
+        }
+
         // FFN
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                std::regex_match(tensor_name, pattern_ffn_down_weight)) {
             const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
@@ -1079,19 +1395,101 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {1};
     };
 
+    // Determine which TP stage owns this tensor. Layers map to stages contiguously
+    // (block-wise). For non-blk tensors that don't carry a layer index, the convention is:
+    //   - tok_embd / pos_embd / type_embd / conv1d / altup_proj / per_layer_* / etc.
+    //     -> stage 0 (consumed at the start)
+    //   - output* / cls* / *unembd_proj / dense_N_out_layers
+    //     -> stage n_stages-1 (consumed at the end)
+    //   - everything else -> stage 0 default (harmless in single-stage; flagged as a
+    //     warning below in multi-stage so new architectures with end-of-model tensors
+    //     surface instead of being silently misplaced)
+    // Returns the stage in [0, n_stages); for non-blk tensors with no clear owner, returns 0.
+    auto starts_with = [](const std::string & s, const char * p) {
+        const size_t n = strlen(p);
+        return s.size() >= n && s.compare(0, n, p) == 0;
+    };
+    auto owning_stage = [&](uint32_t il, bool is_blk) -> size_t {
+        if (ud->n_stages <= 1) {
+            return 0;
+        }
+        if (is_blk) {
+            const uint32_t n_layer = hparams.n_layer();
+            GGML_ASSERT(n_layer > 0);
+            // contiguous block-wise mapping: stage = il * n_stages / n_layer
+            return std::min<size_t>((size_t) il * ud->n_stages / n_layer, ud->n_stages - 1);
+        }
+        // End-of-model tensors. Prefix matching covers existing variants (output.weight,
+        // output.bias, output_norm.weight/bias, output_norm_enc.weight, cls.weight,
+        // cls_norm.weight, cls_out.weight/bias) plus future ones (output_b, output_scale,
+        // etc.) without code changes.
+        if (starts_with(tensor_name, "output") ||
+                starts_with(tensor_name, "cls") ||
+                starts_with(tensor_name, "dense_2_out_layers") ||
+                starts_with(tensor_name, "dense_3_out_layers") ||
+                starts_with(tensor_name, "altup_unembd_proj")) {
+            return ud->n_stages - 1;
+        }
+        return 0;
+    };
+
+    tensor_config tc = get_tensor_config();
+
+    // Determine the owning stage's lane range for this tensor. In single-stage TP all
+    // n_devices are owning (lo=0, hi=n_devices). In multi-stage we shard only across
+    // [lo, hi) and zero out everything else.
+    const bool   is_blk    = tensor_name.substr(0, 4) == "blk." || tensor_name.substr(0, 6) == "cache_";
+    const size_t stage     = owning_stage(tc.il, is_blk);
+    const size_t tps       = ud->n_stages > 0 ? ud->n_devices / ud->n_stages : ud->n_devices;
+    const size_t n_lanes   = ud->n_stages > 1 ? tps : ud->n_devices;
+    const size_t lane_base = ud->n_stages > 1 ? stage * tps : 0;
+
     ggml_backend_meta_split_state split_state;
     memset(&split_state, 0, sizeof(split_state));
-    tensor_config tc = get_tensor_config();
     split_state.axis = tc.axis;
+
+    // Shard the gather table by WHOLE HEADS - one segment per head, each owned
+    // outright by one device - rather than letting the generic path slice every head
+    // across every device. That keeps the routing static: which device serves a
+    // lookup is fixed by the head index, a property of the graph and not of the
+    // token. Head groups are contiguous and unrotated so each device's slice is ONE
+    // contiguous global row range, which is what lets the masked gather test a single
+    // bound. A token still needs every head, so each device gathers the heads it owns,
+    // zeros the rows it does not, and one allreduce sums the partials into the vector.
+    if (llama_ple_shard_enabled() && tensor_name == "per_layer_token_embd.weight" &&
+            tc.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+        const size_t n_head_ple = hparams.ple_n_heads;
+        GGML_ASSERT(n_head_ple > 0 && n_head_ple <= 16);
+        GGML_ASSERT(n_lanes <= n_head_ple &&
+                "the PLE gather table needs at least one hash head per device");
+        int64_t assigned = 0;
+        size_t  j_last   = lane_base;
+        for (size_t s = 0; s < n_head_ple; s++) {
+            const size_t j = lane_base + s*n_lanes/n_head_ple;
+            split_state.ne[s*ud->n_devices + j] = (int64_t) hparams.ple_head_vocab_sizes[s];
+            split_state.nr[s] = 1;
+            assigned += (int64_t) hparams.ple_head_vocab_sizes[s];
+            j_last = j;
+        }
+        // the table is padded past the last head, that tail goes to its owner
+        split_state.ne[(n_head_ple - 1)*ud->n_devices + j_last] += tensor->ne[1] - assigned;
+        split_state.n_segments = n_head_ple;
+        return split_state;
+    }
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
         const float * tensor_split = ud->model->tensor_split();
         std::vector<float> tensor_split_scan;
-        tensor_split_scan.reserve(ud->n_devices);
-        for (size_t j = 0; j < ud->n_devices; j++) {
-            tensor_split_scan.push_back(tensor_split == nullptr ? 0.0f : tensor_split[(j + tc.rotation) % ud->n_devices]);
-            if (j > 0) {
-                tensor_split_scan[j] += tensor_split_scan[j - 1];
+        tensor_split_scan.reserve(n_lanes);
+        // In multi-stage TP we shard only across this stage's lanes [lane_base, lane_base+tps).
+        // tensor_split is indexed by global device id, so look up tensor_split[lane_base + ...]
+        // rather than tensor_split[...] - otherwise every stage would use the same first-tps
+        // fractions and the user's per-device weights for the other stages would be ignored.
+        for (size_t k = 0; k < n_lanes; k++) {
+            const size_t ts_idx = (lane_base + (k + tc.rotation) % n_lanes) % ud->n_devices;
+            tensor_split_scan.push_back(tensor_split == nullptr ? 0.0f : tensor_split[ts_idx]);
+            if (k > 0) {
+                tensor_split_scan[k] += tensor_split_scan[k - 1];
             }
         }
         const std::vector<std::pair<int64_t, uint32_t>> segments = get_split_segments(split_state.axis, tc.il);
@@ -1101,17 +1499,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
             int64_t low = 0;
-            size_t j = 0;
-            for (; j < ud->n_devices - 1; j++) {
+            size_t k = 0;
+            for (; k < n_lanes - 1; k++) {
                 int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                    ne_s * (k+1)/(int64_t)n_lanes : (int64_t)(ne_s * tensor_split_scan[k]/tensor_split_scan.back());
                 if (high % g_s != 0) {
                     high -= high % g_s;
                 }
-                split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
+                const size_t j = lane_base + (k + tc.rotation) % n_lanes;
+                split_state.ne[is*ud->n_devices + j] = high - low;
                 low = high;
             }
-            split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = ne_s - low;
+            const size_t j = lane_base + (k + tc.rotation) % n_lanes;
+            split_state.ne[is*ud->n_devices + j] = ne_s - low;
             split_state.nr[is] = nr_s;
         }
         split_state.n_segments = segments.size();
@@ -1119,6 +1519,37 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         memset(split_state.ne, 0, sizeof(split_state.ne));
         split_state.nr[0] = 1;
         split_state.n_segments = 1;
+        // MIRRORED tensors carry no per-device sizes today. In multi-stage that means they
+        // are replicated to every dev, which is correct (just wasteful for small constants).
+        // The meta backend's compute partitioning derives stage ownership from non-mirrored
+        // sources, so this doesn't break correctness.
+        // A mirrored layer weight is only read by its own stage and, at a stage seam, by the neighbouring stage.
+        // The meta backend places the seam between the last AllReduce of the previous layer and the first split weight of the next one, so the ops in that window can run on either stage.
+        // The first layer of a stage therefore also keeps a copy on the previous stage, and the last layer of a stage on the next one.
+        // Naming those lanes in nr[1] lets the meta backend skip the copy on every other lane.
+        // The meta backend aborts at partition time if a node ever reads such a weight on a lane without a copy, and LLAMA_STAGE_LOCAL_MIRROR=0 restores a copy on every lane.
+        static const bool stage_local_mirror = [] {
+            const char * s = getenv("LLAMA_STAGE_LOCAL_MIRROR");
+            return s == nullptr || atoi(s) != 0;
+        }();
+        if (stage_local_mirror && split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ud->n_stages > 1 &&
+                tensor_name.compare(0, 4, "blk.") == 0 && tc.il < hparams.n_layer() && ud->n_devices <= 32) {
+            uint32_t lanes = 0;
+            for (size_t k = 0; k < tps; k++) {
+                lanes |= 1u << (lane_base + k);
+            }
+            if (stage > 0 && (tc.il == 0 || owning_stage(tc.il - 1, true) != stage)) {
+                for (size_t k = 0; k < tps; k++) {
+                    lanes |= 1u << (lane_base - tps + k);
+                }
+            }
+            if (stage + 1 < ud->n_stages && (tc.il + 1 >= hparams.n_layer() || owning_stage(tc.il + 1, true) != stage)) {
+                for (size_t k = 0; k < tps; k++) {
+                    lanes |= 1u << (lane_base + tps + k);
+                }
+            }
+            split_state.nr[1] = lanes;
+        }
         if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
             GGML_ASSERT(tc.tensor_axis_0 != tensor);
             const ggml_backend_meta_split_state source_split_state = llama_meta_device_get_split_state(tc.tensor_axis_0, userdata);
@@ -1425,7 +1856,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
 }
 
 // GPU: split if LLAMA_SPLIT_MODE_ROW -> GPU
-static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode split_mode, const float * tensor_split) {
+static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode split_mode, const float * tensor_split, bool use_extra_bufts) {
     buft_list_t buft_list;
 
     // add the device split buffer type if requested and available
@@ -1452,11 +1883,11 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
         }
     }
 
-    // add the device default buffer type
-    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
-
-    // add the device extra buffer type (if any)
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    // add the device extra buffer types (e.g. GCN weight-repacking) BEFORE
+    // the default so select_weight_buft prefers them for tensors they
+    // support. ggml_backend_dev_supports_op rejects the repack buffer for
+    // any tensor it cannot repack, so non-repackable weights fall through.
+    ggml_backend_reg_t reg = use_extra_bufts ? ggml_backend_dev_backend_reg(dev) : nullptr;
     if (reg) {
         auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
@@ -1469,6 +1900,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
             }
         }
     }
+
+    // add the device default buffer type
+    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
 
     return buft_list;
 }
@@ -1498,9 +1932,13 @@ struct llama_model::impl {
 
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
+    // buffers over a file mapping for TENSOR_READ_LAZY tensors. Held separately from
+    // ctxs_bufs: they are not allocations, so they must not appear in the memory
+    // breakdown, and ctxs_bufs carries a one-buffer-per-context invariant.
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
+    std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list_plain;
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -1512,6 +1950,7 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
+    bool tensor_mirror_output = false;
 
     std::vector<float> tensor_split_owned;
 };
@@ -1601,6 +2040,8 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
     const gguf_context * ctx = ml.metadata;
+
+    ml.get_key("mxxm.tensor_mirror_output", pimpl->tensor_mirror_output, false);
 
     // get metadata as string
     for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
@@ -1924,10 +2365,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
-        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split, params.use_extra_bufts);
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
+
+        // NextN/MTP head blocks keep canonical weights: they only ever run at
+        // draft width, where the repacked path is slower, and they are a
+        // couple of layers so the prefill layout buys nothing there.
+        buft_list_t plain = make_gpu_buft_list(dev.dev, split_mode, tensor_split, /*use_extra_bufts =*/ false);
+        plain.insert(plain.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
+        pimpl->gpu_buft_list_plain.emplace(dev.dev, std::move(plain));
     }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -1979,6 +2427,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
+        if (il >= (int) hparams.n_layer()) {
+            return {dev, &pimpl->gpu_buft_list_plain.at(dev)};
+        }
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
@@ -2078,6 +2529,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         if (ctx_key.lazy) {
             pimpl->lazy_size += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+        }
+
+        // A context whose tensors are all bound to a file mapping has nothing left to
+        // allocate, and the allocator reports that with a null buffer - which the code
+        // below would otherwise treat as an allocation failure. The lazily read gather
+        // table is alone in its CPU context, so it hits this every time.
+        {
+            bool needs_alloc = false;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->data == nullptr && t->view_src == nullptr) {
+                    needs_alloc = true;
+                    break;
+                }
+            }
+            if (!needs_alloc) {
+                // the context still owns the tensor structs, so the model has to keep it
+                // alive even though there is nothing to allocate for it
+                pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
+                continue;
+            }
         }
 
         // check if it is possible to use buffer_from_host_ptr with this buffer type
@@ -2217,6 +2688,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    llama_ple_prefault(per_layer_tok_embd);
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
@@ -2567,13 +3039,58 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    const buft_list_t * buft_list_layer = nullptr;
-    if (tn.bid != -1) {
-        // blocks that are not model layers (e.g. the blocks of a head) go with the output
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+    // blocks that are not model layers (e.g. the blocks of a head) go with the output
+    const auto * layer_dev = (tn.bid == -1 || (size_t) tn.bid >= pimpl->dev_layer.size()) ? nullptr : &pimpl->dev_layer.at(tn.bid);
+    const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr :
+        layer_dev != nullptr ? layer_dev->buft_list : pimpl->dev_output.buft_list;
+
+    // DSV4 splits shared-expert up/gate rows across the TP group. Below 512
+    // rows per lane the gfx906 repacked MMV loses to the canonical kernel;
+    // TPS4 lands exactly at 512 while TPS8 lands at 256 for this model.
+    const size_t tp_width = params.split_mode == LLAMA_SPLIT_MODE_TENSOR && get_split_state_ud.n_stages > 0
+        ? get_split_state_ud.n_devices / get_split_state_ud.n_stages : 0;
+    const bool narrow_shexp = arch == LLM_ARCH_DEEPSEEK4 && layer_dev != nullptr && tp_width > 0 && ne.size() > 1 &&
+        (tn.tensor == LLM_TENSOR_FFN_GATE_SHEXP || tn.tensor == LLM_TENSOR_FFN_UP_SHEXP) &&
+        (size_t) ne.begin()[1] / tp_width < 512;
+    if (narrow_shexp) {
+        buft_list_layer = &pimpl->gpu_buft_list_plain.at(layer_dev->dev);
     }
+    // The gather table is an input-class tensor, so it normally lands on the CPU and
+    // is read lazily. Sharding it means putting it back in VRAM across the TP group,
+    // which also means dropping the lazy flag - there is no file mapping to page from
+    // once it lives on the devices.
+    const buft_list_t * buft_list_input = pimpl->dev_input.buft_list;
+
+    // Same reasoning as the PLE table below, and the stakes are higher: the two DeepSeek-V4.1 engram tables are 48.6 GiB each, the default meta rule for an unrecognised tensor is MIRRORED, and a GET_ROWS support check that accepts them into VRAM would put a copy of each on every device.
+    // Pin them to plain CPU and let the rows page in as they are gathered.
+    if (tn.tensor == LLM_TENSOR_ENGRAM_EMBED) {
+        static const buft_list_t engram_cpu_only = {
+            { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+              ggml_backend_cpu_buffer_type() }
+        };
+        buft_list_input = &engram_cpu_only;
+    }
+
+    if (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) {
+        if (llama_ple_shard_enabled() && params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+                !pimpl->dev_layer.empty()) {
+            buft_list_input = pimpl->dev_layer[0].buft_list;
+            flags &= ~llama_model_loader::TENSOR_READ_LAZY;
+        } else {
+            // Pin it to plain CPU. The host placement must not depend on the CUDA
+            // GET_ROWS support check refusing a 160 wide IQ4_NL row: the shard's
+            // kernel fix relaxes exactly that check, and the table would then be
+            // accepted into VRAM and mirrored at 27 GB per device.
+            static const buft_list_t cpu_only = {
+                { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+                  ggml_backend_cpu_buffer_type() }
+            };
+            buft_list_input = &cpu_only;
+        }
+    }
+
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2656,6 +3173,10 @@ const float * llama_model::tensor_split() const {
     return params.tensor_split;
 }
 
+bool llama_model::tensor_mirror_output() const {
+    return pimpl->tensor_mirror_output;
+}
+
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
@@ -2688,6 +3209,10 @@ bool llama_model::no_host() const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        if (bufs.empty()) {
+            // context kept alive only to own tensors that live in a file mapping
+            continue;
+        }
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();
@@ -3288,7 +3813,6 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     return llm->res->get_gf();
 }
 
-
 //
 // interface implementation
 //
@@ -3300,6 +3824,7 @@ llama_model_params llama_model_default_params() {
         /*.n_gpu_layers                =*/ -1,
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
+        /*.tensor_parallel_size        =*/ 0,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,

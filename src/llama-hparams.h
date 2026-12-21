@@ -381,6 +381,49 @@ struct llama_hparams {
     uint32_t dsv4_o_lora_rank          = 0;
     uint32_t dsv4_hc_mult              = 0;
     bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
+
+    // V4.1 keeps the KV compressor and the indexer on source layers that other layers reuse.
+    // The compressed tiers, by ratio.
+    // V4 runs 4 (with an indexer) and 128; V4.1 runs 2 and 1.
+    // Ratio 1 pools a single token, where the pooling softmax is the identity, so that tier needs no gate and its source layer ships no attn_comp_wgate.
+    uint32_t dsv4_ratio_idx            = 4;
+    uint32_t dsv4_ratio_plain          = 128;
+
+    uint32_t dsv41_n_kv_source         = 0;
+    uint32_t dsv41_n_index_source      = 0;
+    uint32_t dsv41_candidate_src_layer = 0;
+    uint32_t dsv41_candidate_block     = 0;
+    uint32_t dsv41_candidate_topk      = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv41_kv_source_layers    = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv41_index_source_layers = {};
+
+    bool dsv41_is_kv_source(uint32_t il) const {
+        for (uint32_t i = 0; i < dsv41_n_kv_source; ++i) {
+            if (dsv41_kv_source_layers[i] == il) { return true; }
+        }
+        return false;
+    }
+
+    // The nearest KV source at or before il, whose compressed cache this layer reads.
+    // V4 compresses on every ratio layer and has no source list, so it gets -1 and is its own.
+    int dsv41_kv_source_for(uint32_t il) const {
+        int best = -1;
+        for (uint32_t i = 0; i < dsv41_n_kv_source; ++i) {
+            const int s = (int) dsv41_kv_source_layers[i];
+            if (s <= (int) il && s > best) {
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    bool dsv41_is_index_source(uint32_t il) const {
+        for (uint32_t i = 0; i < dsv41_n_index_source; ++i) {
+            if (dsv41_index_source_layers[i] == il) { return true; }
+        }
+        return false;
+    }
+
     uint32_t dsv4_hc_sinkhorn_iters    = 0;
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
