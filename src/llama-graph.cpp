@@ -3484,6 +3484,8 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     k = kg;
     v = vg;
     kv_rows = nullptr;
+}
+
 template <typename mctx_t>
 void llm_graph_context::build_cpy_k(const mctx_t * mctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int il) const {
     ggml_build_forward_expand(gf, mctx->cpy_k(ctx0, k_cur, k_idxs, il));
@@ -4281,18 +4283,18 @@ static ggml_tensor * build_attn_iswa_impl(
     if (store_kv && k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        build_cpy_k(mctx_cur, k_cur, k_idxs, il);
+        gctx.build_cpy_k(mctx_cur, k_cur, k_idxs, il);
     }
 
     if (store_kv && v_cur) {
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-        build_cpy_v(mctx_cur, v_cur, v_idxs, il);
+        gctx.build_cpy_v(mctx_cur, v_cur, v_idxs, il);
     }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : build_get_k(mctx_cur, il);
-    ggml_tensor * v = use_kv_cur ? v_cur : build_get_v(mctx_cur, il);
+    ggml_tensor * k = use_kv_cur ? k_cur : gctx.build_get_k(mctx_cur, il);
+    ggml_tensor * v = use_kv_cur ? v_cur : gctx.build_get_v(mctx_cur, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

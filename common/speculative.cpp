@@ -1500,14 +1500,15 @@ public:
 
             int32_t start_offset = 0;
             if (swa_bound > 0) {
-                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                const llama_pos pos_max = batch_in.tokens[rows.back()].pos[0];
                 start_offset = n_rows;
                 while (start_offset > 0 &&
-                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[rows[start_offset - 1]].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                // a full-sequence window leaves nothing to test for a contiguity break
+                if (start_offset > 0 && start_offset < n_rows) {
+                    const llama_pos p_first = batch_in.tokens[rows[start_offset]].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);

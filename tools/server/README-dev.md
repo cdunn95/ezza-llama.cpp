@@ -318,9 +318,9 @@ The service is the router with a second `server_http_context` bound to a UNIX so
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
-- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED` and is evicted like any other model. A reload keeps it while it runs, and after an eviction too: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow
+- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED`, a reload keeps it while it runs. The keep-entry hook reads `replica_t.evicted` (via `instance_evicted()`) in `on_child_exit()`, but nothing in this tree sets the flag, so an exited spawned model restores the shadow entry below
 - if an entry of that name exists (for ex. the cached model), it is kept in `instance_t::shadow` and restored by `on_child_exit()`
-- the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and applied by `load()`, so a later autoload of the same entry runs it the same way
+- the cwd and the whitelisted env of the request are stored on the replicas (`spawn_cwd`, `spawn_env` on `replicas[0]`) and applied by `load()`, so a later autoload of the same entry runs it the same way
 
 Each child's stderr lines go through `server_models::on_child_log()` into a `server_log_ring` (one per instance, 2000 lines), which `GET /service/logs` drains.
 

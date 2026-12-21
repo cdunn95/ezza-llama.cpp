@@ -982,6 +982,11 @@ void server_models::add_model(server_model_meta && meta) {
     inst.replicas.resize(std::max(1, inst.meta.dupe_max));
     for (int i = 0; i < (int) inst.replicas.size(); i++) {
         inst.replicas[i].id = i;
+        // a spawned instance shares the request's cwd/env across its replicas
+        if (i > 0 && inst.meta.is_spawned()) {
+            inst.replicas[i].spawn_cwd = inst.replicas[0].spawn_cwd;
+            inst.replicas[i].spawn_env  = inst.replicas[0].spawn_env;
+        }
     }
     if (!inst.replicas.empty() && !inst.meta.own_device.empty()) {
         inst.replicas[0].device = inst.meta.own_device; // the original instance keeps the model device
@@ -1102,7 +1107,7 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
 }
 
 // any replica of the model is up
-static bool instance_running(const server_models::instance_t & inst) {
+bool server_models::instance_running(const server_models::instance_t & inst) {
     for (const auto & rep : inst.replicas) {
         if (rep.is_running()) {
             return true;
@@ -1111,13 +1116,22 @@ static bool instance_running(const server_models::instance_t & inst) {
     return false;
 }
 
+static bool instance_evicted(const server_models::instance_t & inst) {
+    for (const auto & rep : inst.replicas) {
+        if (rep.evicted) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // status of replica 0, the download child slot
-static server_model_status instance_download_status(const std::vector<replica_t> & replicas) {
+static server_model_status replicas_download_status(const std::vector<replica_t> & replicas) {
     return replicas.empty() ? SERVER_MODEL_STATUS_UNLOADED : replicas[0].status;
 }
 
-static server_model_status instance_download_status(const server_models::instance_t & inst) {
-    return instance_download_status(inst.replicas);
+server_model_status server_models::instance_download_status(const server_models::instance_t & inst) {
+    return replicas_download_status(inst.replicas);
 }
 
 // where the unfinished downloads are remembered, inside the model cache
@@ -1601,7 +1615,7 @@ void server_models::load_models() {
                 // download finished, safe to erase
                 erased[it->first] = it->second.meta;
                 it = mapping.erase(it);
-            } else if (it->second.meta.is_spawned() && (instance_running(it->second) || it->second.meta.evicted)) {
+            } else if (it->second.meta.is_spawned() && (instance_running(it->second) || instance_evicted(it->second))) {
                 ++it; // started by a spawn request, not from a source
             } else if (final_presets.find(it->first) == final_presets.end()) {
                 SRV_INF("(reload) removing model name=%s (no longer in source)\n", it->first.c_str());
@@ -1638,8 +1652,10 @@ void server_models::load_models() {
             if (inst.meta.is_spawned()) {
                 // a spawned model that exited and is in a source now, for ex. the -hf it downloaded
                 inst.meta.source = get_source(name);
-                inst.meta.spawn_cwd.clear();
-                inst.meta.spawn_env.clear();
+                for (auto & rep : inst.replicas) {
+                    rep.spawn_cwd.clear();
+                    rep.spawn_env.clear();
+                }
                 inst.shadow.reset();
             }
 
@@ -2193,7 +2209,7 @@ void server_models::load_replica(const std::string & name, int replica_id, const
 
         std::vector<std::string> child_args = rep.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
-        for (const auto & kv : meta.spawn_env) {
+        for (const auto & kv : rep.spawn_env) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
         }
@@ -2266,7 +2282,7 @@ void server_models::load_replica(const std::string & name, int replica_id, const
 
         // the child writes its commands to stdout and its logs to stderr
         int options = subprocess_option_no_window;
-        const char * cwd = meta.spawn_cwd.empty() ? nullptr : meta.spawn_cwd.c_str();
+        const char * cwd = rep.spawn_cwd.empty() ? nullptr : rep.spawn_cwd.c_str();
         if (!rep.subproc->sproc.create(child_args, options, child_env, cwd)) {
             // do not wedge the replica in LOADING, waiters must be able to retry
             rep.status = SERVER_MODEL_STATUS_UNLOADED;
@@ -2367,7 +2383,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             inst.log->close();
         }
         // the name goes back to the entry the spawned model shadowed, before the status is broadcast
-        if (inst.meta.evicted) {
+        if (instance_evicted(inst)) {
             SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
         } else if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
             SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
@@ -2417,16 +2433,6 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         }
     }
 
-    if (inst.meta.evicted) {
-        SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
-    } else if (inst.shadow.has_value()) {
-        // the name goes back to the entry the spawned model shadowed, before the status is broadcast
-        SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
-            name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
-        inst.meta = std::move(*inst.shadow);
-        inst.shadow.reset();
-    }
-    update_status(lk, name, { SERVER_MODEL_STATUS_UNLOADED, exit_code });
 }
 
 //
@@ -2591,10 +2597,7 @@ std::string server_models::spawn(const spawn_options & opts) {
     meta.source       = SERVER_MODEL_SOURCE_SPAWNED;
     meta.preset       = full;
     meta.name         = name;
-    meta.status       = SERVER_MODEL_STATUS_UNLOADED;
     meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
-    meta.spawn_cwd    = opts.cwd;
-    meta.spawn_env    = env;
     parse_aliases_tags(meta);
     for (const auto & alias : meta.aliases) {
         for (const auto & [key, inst] : mapping) {
@@ -2609,6 +2612,8 @@ std::string server_models::spawn(const spawn_options & opts) {
     instance_t inst;
     inst.replicas.resize(1);
     inst.replicas[0].id = 0;
+    inst.replicas[0].spawn_cwd = opts.cwd;
+    inst.replicas[0].spawn_env  = env;
     inst.meta    = std::move(meta);
     inst.shadow  = std::move(shadow);
     mapping[name] = std::move(inst);
@@ -2761,10 +2766,6 @@ static void warn_deviating_device_refs(const std::string & name, int replica_id,
 
 void server_models::update_status(const std::string & name, int replica_id, const update_status_args & args) {
     std::unique_lock<std::mutex> lk(mutex);
-    update_status(lk, name, args);
-}
-
-void server_models::update_status(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args) {
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         auto & rep = it->second.replicas[replica_id];
@@ -2917,7 +2918,10 @@ void server_models::finish_instance_download(const std::string & name, bool ok) 
         if (it == mapping.end()) {
             return;
         }
-        json & info = it->second.meta.loaded_info;
+        if (it->second.replicas.empty()) {
+            return;
+        }
+        json & info = it->second.replicas[0].loaded_info;
         if (info.contains("progress")) {
             info.erase("progress");
         }
@@ -3079,6 +3083,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     bool ready_handoff = false; // a ready replica is handed to the caller
     int  reserved_id = in_reserved_id; // replica this request holds a req_count reservation on
     {
+        std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
         if (it != mapping.end()) {
             const auto * rep = pick_target_replica(it->second, rid);
@@ -4440,7 +4445,11 @@ void server_models_routes::init_routes() {
                 status["exit_code"] = view.exit_code;
                 status["failed"]    = true;
             }
-            if (meta.evicted) {
+            bool evicted = false;
+            for (const auto & rep : view.replicas) {
+                evicted = evicted || rep.evicted;
+            }
+            if (evicted) {
                 status["evicted"] = true; // unloaded to make room, the next request starts it again
             }
 
@@ -4461,9 +4470,9 @@ void server_models_routes::init_routes() {
 
             // context_length is the per-request usable context window, i.e. the value clients size their requests with
             uint32_t context_length = 0;
-            if (meta.is_running() && meta.loaded_info.is_object()) {
+            if (view.running && view.loaded_info.is_object()) {
                 // a running instance reports its slot context: the allocated ctx size split by --parallel
-                const json child_meta = json_value(meta.loaded_info, "meta", json::object());
+                const json child_meta = json_value(view.loaded_info, "meta", json::object());
                 context_length = json_value(child_meta, "n_ctx", uint32_t(0));
             }
             if (context_length == 0) {
@@ -4485,7 +4494,7 @@ void server_models_routes::init_routes() {
                 [&](const server_unfinished_download & d) { return d.model == meta.name; });
             const std::string hf_repo = model_hf_repo(meta);
 
-            if (it_unfinished != unfinished.end() && instance_download_status(view.replicas) == SERVER_MODEL_STATUS_DOWNLOADING) {
+            if (it_unfinished != unfinished.end() && replicas_download_status(view.replicas) == SERVER_MODEL_STATUS_DOWNLOADING) {
                 model_info["sidecars"] = it_unfinished->sidecars;
             } else if (!hf_repo.empty()) {
                 const json cached = cached_sidecars(hf_repo);
@@ -4560,7 +4569,7 @@ void server_models_routes::init_routes() {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!view->running && instance_download_status(view->replicas) != SERVER_MODEL_STATUS_DOWNLOADING) {
+        if (!view->running && replicas_download_status(view->replicas) != SERVER_MODEL_STATUS_DOWNLOADING) {
             res_err(res, format_error_response("model is not running", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
@@ -4570,7 +4579,7 @@ void server_models_routes::init_routes() {
             // a new port means another request already started the model again
             const int port = view->replicas.empty() ? 0 : view->replicas[0].port;
             models.wait(view->meta.name, [port](const server_models::instance_t & inst) {
-                return !instance_running(inst) || inst.replicas[0].port != port;
+                return !server_models::instance_running(inst) || inst.replicas[0].port != port;
             });
         }
         res_ok(res, {{"success", true}});

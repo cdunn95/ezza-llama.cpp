@@ -31,7 +31,6 @@ Recommended environment (each variable enables one of the features above):
 ```bash
 export HSA_FORCE_FINE_GRAIN_PCIE=1  # peer-write AllReduce fast path (AMD over PCIe, validated gfx906)
 export GPU_MAX_HW_QUEUES=8          # MoE throughput on -tps
-export LLAMA_ENABLE_MTP_OPT=1       # MTP optimizations (with --spec-type draft-mtp)
 ```
 
 On a trimmed ROCm runtime (such as the slim Docker image) also set
@@ -93,11 +92,12 @@ and `GGML_TP_AR_TWOSHOT_MIN_NE` sets the crossover in elements. Validated on gfx
 
 ## MTP speculative-decode optimizations
 
-Opt-in optimizations on top of upstream's `--spec-type draft-mtp` (MTP and the
-Qwen3.6 head are upstream), enabled with `LLAMA_ENABLE_MTP_OPT=1`: deferred-prefill
-KV staging, a KV-only prefill replay, disabling the draft context's pipeline ring,
-and a non-finite-draft fail-safe. Default off uses the standard `draft-mtp` path
-with these disabled. Backend-generic.
+Optimizations on top of upstream's `--spec-type draft-mtp` (MTP and the Qwen3.6
+head are upstream). They are on by default, with gates to restore the old paths:
+`LLAMA_DFLASH_DEFER=0` restores the eager per-chunk prefill path,
+`LLAMA_MTP_NO_KV_ONLY` disables the KV-only prefill replay, `LLAMA_TAP_STATIC=0`
+restores in-arena taps for the compute ring, and `LLAMA_REUSE_NO_DRAIN=1` skips
+the pipeline-parallel drain before `set_inputs` (experimental). A non-finite draft probability disables the sequence instead of propagating. Backend-generic.
 
 ## Recurrent state rollback (snapshot ring)
 

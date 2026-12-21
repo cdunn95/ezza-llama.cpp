@@ -5721,6 +5721,8 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 
 bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
+}
+
 bool llama_memory_rs_ring_active(const llama_context * ctx) {
     llama_memory_t mem = ctx->get_memory();
     if (!mem) {

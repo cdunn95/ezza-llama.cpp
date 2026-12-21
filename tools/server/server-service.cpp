@@ -197,15 +197,19 @@ static void server_service_lease_end(const std::shared_ptr<server_service_leases
     }
     // unloading waits for the child, so it runs off the HTTP thread
     std::thread([&models, name]() {
-        auto active = [](const server_model_meta & m) {
-            return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
+        auto active = [](const server_model_view & v) {
+            return v.running || v.status == SERVER_MODEL_STATUS_DOWNLOADING;
         };
-        auto meta = models.get_meta(name);
-        if (meta.has_value() && active(*meta)) {
+        auto view = models.get_view(name);
+        if (view.has_value() && active(*view)) {
             SRV_INF("no terminal holds model name=%s anymore, unloading it\n", name.c_str());
-            const int port = meta->port;
+            const int port = view->replicas.empty() ? -1 : view->replicas[0].port;
             models.unload(name);
-            models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
+            models.wait(name, [&](const server_models::instance_t & m) {
+                const bool act = server_models::instance_running(m) || server_models::instance_download_status(m) == SERVER_MODEL_STATUS_DOWNLOADING;
+                const int port_now = m.replicas.empty() ? -1 : m.replicas[0].port;
+                return !act || port_now != port;
+            });
         }
     }).detach();
 }
@@ -260,9 +264,9 @@ bool server_service::init(const common_params & params,
     this->get_status = [&models, &models_routes](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
         json running = json::array();
-        for (const auto & meta : models.get_all_meta()) {
-            if (meta.is_running()) {
-                running.push_back(meta.name);
+        for (const auto & view : models.get_all_views()) {
+            if (view.running) {
+                running.push_back(view.meta.name);
             }
         }
         res_ok(res, {
@@ -320,12 +324,12 @@ bool server_service::init(const common_params & params,
             res_err(res, format_error_response("model is missing from the request", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        auto meta = models.get_meta(name);
-        if (!meta.has_value()) {
+        auto view = models.get_view(name);
+        if (!view.has_value()) {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_NOT_FOUND));
             return res;
         }
-        auto ring = models.get_log_ring(meta->name);
+        auto ring = models.get_log_ring(name);
         if (ring == nullptr) {
             res_err(res, format_error_response("model has not been started", ERROR_TYPE_NOT_FOUND));
             return res;
@@ -335,7 +339,7 @@ bool server_service::init(const common_params & params,
 
         std::shared_ptr<server_service_lease> held;
         if (lease) {
-            const std::string model_name = meta->name;
+            const std::string model_name = view->meta.name;
             {
                 std::lock_guard<std::mutex> lk(leases->mutex);
                 leases->per_model[model_name]++;

@@ -96,6 +96,10 @@ struct server_model_meta {
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
 
+    bool is_spawned() const {
+        return source == SERVER_MODEL_SOURCE_SPAWNED;
+    }
+
     // effective dupe settings, resolved from the model's INI keys, the router-global ones are ignored
     int   dupe_max = 1; // >= 1
     std::vector<std::string> dupe_devices; // ordered pool of eligible devices for additional replicas
@@ -155,10 +159,6 @@ struct replica_t {
 
     // a spawned model stopped to make room keeps its entry, so an autoload runs it with the same args
     bool evicted = false;
-
-    bool is_spawned() const {
-        return source == SERVER_MODEL_SOURCE_SPAWNED;
-    }
 
     bool is_ready() const {
         return status == SERVER_MODEL_STATUS_LOADED;
@@ -794,6 +794,10 @@ public:
     // remove the sidecar `kind` of a model that is not in use, its files and partials (thread-safe)
     bool remove_sidecar(const std::string & name, const std::string & kind);
 
+    // activity checks on one instance snapshot, for the service-mode lease
+    static bool instance_running(const instance_t & inst);
+    static server_model_status instance_download_status(const instance_t & inst);
+
     // replica-aggregated view of one model, aliases resolved (thread-safe)
     std::optional<server_model_view> get_view(const std::string & name);
 
@@ -873,8 +877,6 @@ public:
     };
     // update the status of one replica (thread-safe)
     // also send SSE notification to /models/sse endpoint
-    void update_status(const std::string & name, const update_status_args & args);
-    void update_status(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args);
     void update_status(const std::string & name, int replica_id, const update_status_args & args);
     void update_download_progress(const std::string & name, const common_download_progress & progress, bool done, bool ok = true);
 

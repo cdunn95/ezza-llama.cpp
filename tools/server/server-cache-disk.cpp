@@ -504,6 +504,13 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     return it_best;
 }
 
+bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
+    // the read path takes no directory lock, the index lock is enough
+    std::lock_guard<std::mutex> lk(mutex);
+
+    return find(tokens, n_prefix_min, n_tokens_max) != entries.end();
+}
+
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state) {
     // the read path takes no directory lock, the index lock is enough: the files are immutable
     std::lock_guard<std::mutex> lk(mutex);

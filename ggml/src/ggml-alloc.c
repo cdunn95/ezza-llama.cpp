@@ -500,6 +500,8 @@ struct ggml_gallocr_buf_pool {
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
+};
+
 // Cached allocation layout for one graph topology. Keyed by a checksum over
 // the node/leaf op and type sequence - deliberately EXCLUDING shapes, so a
 // prefill chunk graph whose tensors shrink or grow within the reserved slots

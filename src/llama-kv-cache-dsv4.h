@@ -155,9 +155,6 @@ public:
 
     uint32_t get_n_seq_max() const;
 
-    // copy the sources into their mirrors after a state read
-    void refill_comp_mirrors();
-
     // layer whose compressed-KV storage il reads, -1 = no compressed KV
     int32_t get_comp_read_layer(int32_t il) const;
 

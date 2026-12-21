@@ -131,7 +131,7 @@ void llama_model_qwen3next::load_arch_tensors(llama_model_loader & ml) {
 // Key the filters on the tensors the file actually has: a head-only export carries
 // just the MTP block, so an arithmetic filter would admit trunk layers that were
 // never loaded and the split-state resolver would abort on their missing siblings.
-llama_model::memory_layers llama_model_llama_model_qwen3next::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+llama_model::memory_layers llama_model_qwen3next::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
     memory_layers res;
     res.attn = [this](uint32_t il) {
         return il < layers.size() && layers[il].wo != nullptr && il < hparams.n_layer() && !hparams.is_recr(il);
@@ -146,7 +146,7 @@ llama_memory_i * llama_model_qwen3next::create_memory(const llama_memory_params 
     // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         memory_layers layers;
-        layers.attn = [this](uint32_t il) { return il < layers.size() && layers[il].wo != nullptr && il >= hparams.n_layer(); };
+        layers.attn = [this](uint32_t il) { return il < this->layers.size() && this->layers[il].wo != nullptr && il >= hparams.n_layer(); };
 
         return create_memory_attn(params, cparams, layers);
     }

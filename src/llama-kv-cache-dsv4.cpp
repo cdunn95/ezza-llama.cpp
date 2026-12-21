@@ -1850,14 +1850,6 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
     }
 }
 
-uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
-    return n_seq_max;
-}
-
-int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
-    return comp_read[il];
-}
-
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     if (seq_id < 0) {
         kv_csa->clear(data);
@@ -2078,17 +2070,6 @@ void llama_kv_cache_dsv4_raw_context::set_input_attn_mask(const llm_attn_mask & 
     kv_swa->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }
 
-void llama_kv_cache_dsv4_raw_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
-    GGML_ASSERT(kv_swa != nullptr);
-    kv_swa->get_prev_tokens(ubatch, n, res);
-}
-
-void llama_kv_cache_dsv4_raw_context::get_cells_in_pos_range(
-        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
-    GGML_ASSERT(kv_swa != nullptr);
-    kv_swa->get_cells_in_pos_range(seq_id, p0, p1, n_kv, res);
-}
-
 //
 // llama_kv_cache_dsv4_comp_context
 //
@@ -2281,18 +2262,6 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;
-
-const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_output_pos() const {
-    return this->output_pos;
-}
-
-const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_p_min() const {
-    return this->p_min;
-}
-
-uint32_t llama_kv_cache_dsv4_context::get_n_rs_seq() const {
-    return kv->get_n_rs_seq();
-}
 
 int32_t llama_kv_cache_dsv4_context::get_comp_read_layer(int32_t il) const {
     return kv->get_comp_read_layer(il);

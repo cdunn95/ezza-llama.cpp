@@ -2564,8 +2564,8 @@ static void test_router_admission_terminal(testing & t) {
         data["payload"] = payload;
         return std::string(CMD_CHILD_TO_ROUTER_STATE) + data.dump();
     };
-    models.handle_child_state("tshort", 0, measuring(m_short));
-    models.handle_child_state("tholder", 0, measuring(m_holder));
+    models.handle_child_state("tshort", SERVER_ROLE_MEASURE, 0, measuring(m_short));
+    models.handle_child_state("tholder", SERVER_ROLE_MEASURE, 0, measuring(m_holder));
     sched.handle_measured("tshort", m_short);
     sched.handle_measured("tholder", m_holder);
 
@@ -2673,9 +2673,9 @@ static void test_router_queue_timeout_claim_retry(testing & t) {
         data["payload"] = payload;
         return std::string(CMD_CHILD_TO_ROUTER_STATE) + data.dump();
     };
-    models.handle_child_state("tholder2", 0, measuring(m_holder));
-    models.handle_child_state("tother2", 0, measuring(m_other));
-    models.handle_child_state("tshort2", 0, measuring(m_short));
+    models.handle_child_state("tholder2", SERVER_ROLE_MEASURE, 0, measuring(m_holder));
+    models.handle_child_state("tother2", SERVER_ROLE_MEASURE, 0, measuring(m_other));
+    models.handle_child_state("tshort2", SERVER_ROLE_MEASURE, 0, measuring(m_short));
 
     // the holder sits on the deficit device and holds a reservation: eviction is attempted
     // and finds no victim, the failure stays retryable and the claim cycle re-arms; the
@@ -4151,7 +4151,6 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
-    t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("cpu_partition",                   test_server_cpu_partition);

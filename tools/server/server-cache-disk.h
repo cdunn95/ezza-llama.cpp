@@ -115,6 +115,9 @@ struct server_prompt_cache_disk {
     // n_tokens_max: longer saved prompts are skipped
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state);
 
+    // true when a file has a better match than the RAM cache has, for the slot selection
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+
     // waits until the queued writes are done, the cache stays usable
     void flush();
 

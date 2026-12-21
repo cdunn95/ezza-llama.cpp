@@ -165,19 +165,14 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::pop_oldest() {
-    save_to_disk(states.front());
-    states.pop_front();
-}
-
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
-    f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
-    float f_sim_best = float(lcp) / tokens_new.size();
+    f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
+    float f_sim_best  = float(lcp) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -197,7 +192,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        // don't trash large prompts
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -216,11 +216,13 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
     int lcp = 0;
     float f_keep = -1.0f;
+
     if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
         return true;
     }
 
-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+    // the better prompt may live only on disk, the caller's load() pulls it into the RAM cache
+    return disk && !lora_should_clear_cache(lora_disk, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot);
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
@@ -230,31 +232,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     int lcp_best = 0;
     float f_keep_best = -1.0f;
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
-    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
-        server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
-            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-            state.prompt.lora = disk->lora;
-            lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
-            states.push_back(std::move(state));
-            it_found = std::prev(states.cend());
-        }
-    }
+    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
-
-        const bool has_draft_state = !it_best->data.drft.empty();
-        if (has_draft_state != (ctx_dft != nullptr)) {
-            SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
-            states.erase(it_best);
-            return true;
-        }
 
         {
             const auto & data = it_best->data.main;

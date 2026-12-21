@@ -148,7 +148,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
 // Key the filters on the tensors the file actually has: a head-only export carries
 // just the MTP block, so an arithmetic filter would admit trunk layers that were
 // never loaded and the split-state resolver would abort on their missing siblings.
-llama_model::memory_layers llama_model_llama_model_qwen35::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+llama_model::memory_layers llama_model_qwen35::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
     memory_layers res;
     res.attn = [this](uint32_t il) {
         return il < layers.size() && layers[il].wo != nullptr && il < hparams.n_layer() && !hparams.is_recr(il);
@@ -163,7 +163,7 @@ llama_memory_i * llama_model_qwen35::create_memory(const llama_memory_params & p
     // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         memory_layers layers;
-        layers.attn = [this](uint32_t il) { return il < layers.size() && layers[il].wo != nullptr && il >= hparams.n_layer(); };
+        layers.attn = [this](uint32_t il) { return il < this->layers.size() && this->layers[il].wo != nullptr && il >= hparams.n_layer(); };
 
         return create_memory_attn(params, cparams, layers);
     }
@@ -644,11 +644,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // output - removing the O(n^2) attention and the FFN that dominate the replay cost.
     // A fused QKV weight has no separate K and V projections to run alone, so it takes the full path.
     if (cparams.mtp_prefill_kv_only && layer.wqkv == nullptr) {
-        ggml_tensor * Kc = build_lora_mm(layer.wk, cur, layer.wk_s);
+        ggml_tensor * Kc = build_lora_mm(layer.wk, cur);
         Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
         Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
 
-        ggml_tensor * Vc = build_lora_mm(layer.wv, cur, layer.wv_s);
+        ggml_tensor * Vc = build_lora_mm(layer.wv, cur);
         Vc = ggml_reshape_3d(ctx0, Vc, n_embd_head, n_head_kv, n_tokens);
 
         Kc = build_rope(Kc, inp_pos, il);

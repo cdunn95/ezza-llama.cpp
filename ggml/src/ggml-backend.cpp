@@ -2593,6 +2593,8 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
         size += ggml_gallocr_get_buffer_size(sched->galloc, i);
     }
     return size;
+}
+
 static bool ggml_sched_rebind_event_trace_on(void) {
     static int v = -1;
     if (v < 0) {

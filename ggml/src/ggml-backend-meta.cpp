@@ -5661,6 +5661,8 @@ static void ggml_backend_meta_graph_optimize(
     }
 
     graph_optimize_0(simple_0, cgraph, params);
+}
+
 static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
