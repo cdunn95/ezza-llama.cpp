@@ -13,52 +13,6 @@
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
 
-static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc) {
-    switch (type_x) {
-        case GGML_TYPE_Q1_0:
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-            return MMQ_Q8_1_DS_LAYOUT_DS4;
-        case GGML_TYPE_Q5_0:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_Q5_1:
-            return MMQ_Q8_1_DS_LAYOUT_DS4;
-        case GGML_TYPE_Q8_0:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_MXFP4:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_NVFP4:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_Q2_K:
-            return (amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc))
-                ? MMQ_Q8_1_DS_LAYOUT_D4
-                : MMQ_Q8_1_DS_LAYOUT_D2S6;
-        case GGML_TYPE_Q3_K:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-            return MMQ_Q8_1_DS_LAYOUT_DS4;
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        case GGML_TYPE_IQ1_S:
-            return MMQ_Q8_1_DS_LAYOUT_DS4;
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ4_NL:
-            return MMQ_Q8_1_DS_LAYOUT_D4;
-        default:
-            GGML_ABORT("fatal error");
-    }
-}
-
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
 template <typename src_t>
 static __device__ __forceinline__ float4 quantize_load4(const src_t * x, const int64_t i) {
@@ -158,8 +112,8 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-template <typename src_t>
-__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
+template <typename src_t, int block_size>
+__launch_bounds__(block_size, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -713,11 +667,22 @@ static void quantize_row_q8_1_cuda(
 
     const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
 
-    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (cc == GGML_CUDA_CC_VEGA20) {
+        constexpr int block_size = CUDA_QUANTIZE_BLOCK_SIZE_GFX906;
+        const int64_t block_num_x = (ne0 + block_size - 1) / block_size;
+        const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
+        quantize_q8_1<src_t, block_size><<<num_blocks, dim3(block_size, 1, 1), 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+
+    constexpr int block_size = CUDA_QUANTIZE_BLOCK_SIZE;
+    const int64_t block_num_x = (ne0 + block_size - 1) / block_size;
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
-    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, dim3(block_size, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(quantize_q8_1<src_t, block_size>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
 }
 
 void quantize_row_q8_1_cuda(

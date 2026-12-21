@@ -311,8 +311,12 @@ static __global__ void flash_attn_ext_vec(
 
                 if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                        // the row stride must come from the mask strides, not ne11: under the
+                        // sequence-split fattn path ne11 is the KV SLICE length while the mask
+                        // keeps its full-width rows
+                        sum += slope*__half2float(maskh[j*s31 + i_KQ]);
                     }
+                }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                 }

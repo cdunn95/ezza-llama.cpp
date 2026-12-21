@@ -66,6 +66,10 @@ static bool fp16_mma_hardware_available(const int cc) {
 }
 
 // To be used for feature selection of external libraries, e.g. cuBLAS.
+// AMD GPUs without native bfloat16 (pre-CDNA, pre-RDNA3) have no tuned rocBLAS
+// bf16 GEMM and fall back to a stub kernel, so computing in F32 is much faster
+// there. Measured on gfx906/Vega20: a bf16 GEMM picks a 64x32x8 macro-tile and
+// runs 3.5x slower than the F32 path on the same weights.
 static bool fast_bf16_hardware_available(const int cc) {
         return (GGML_CUDA_CC_IS_AMD(cc) && (cc >= GGML_CUDA_CC_RDNA3 || GGML_CUDA_CC_IS_CDNA(cc)))
             || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE);

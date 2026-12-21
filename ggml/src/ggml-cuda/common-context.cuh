@@ -95,6 +95,10 @@ struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+    // Pools without recovery keep the regular fail-fast behavior.
+    virtual void * try_alloc(size_t size, size_t * actual_size) {
+        return alloc(size, actual_size);
+    }
     virtual void free(void * ptr, size_t size) = 0;
 };
 
@@ -114,9 +118,7 @@ struct ggml_cuda_pool_alloc {
     }
 
     ~ggml_cuda_pool_alloc() {
-        if (ptr != nullptr) {
-            pool->free(ptr, actual_size);
-        }
+        reset();
     }
 
     // size is in number of elements
@@ -130,6 +132,21 @@ struct ggml_cuda_pool_alloc {
     T * alloc(ggml_cuda_pool & pool, size_t size) {
         this->pool = &pool;
         return alloc(size);
+    }
+
+    T * try_alloc(size_t size) {
+        GGML_ASSERT(pool != nullptr);
+        GGML_ASSERT(ptr == nullptr);
+        ptr = (T *) pool->try_alloc(size * sizeof(T), &this->actual_size);
+        return ptr;
+    }
+
+    void reset() {
+        if (ptr != nullptr) {
+            pool->free(ptr, actual_size);
+            ptr = nullptr;
+            actual_size = 0;
+        }
     }
 
     T * get() {
@@ -184,7 +201,35 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
+    // Upload-only backends use the per-thread stream so temporary model-load copies do not
+    // create/destroy normal HIP streams before the compute backend is initialized.
+    bool copy_only = false;
     cudaEvent_t copy_event = nullptr;
+
+    // Dedicated stream + events for the meta-backend stage-transfer copies. Using a side
+    // stream avoids serializing the cross-stage memcpy behind compute on the main stream,
+    // so the next ubatch's stage-A compute can start on the source GPU while the prior
+    // ubatch's stage-A->stage-B copy is still in flight on the dedicated stream.
+    cudaStream_t pp_copy_stream  = nullptr;
+    cudaEvent_t  pp_copy_event_a = nullptr; // src main -> pp_copy_stream
+    cudaEvent_t  pp_copy_event_b = nullptr; // pp_copy_stream -> dst main
+
+    // Remember a smaller split flash-attention workspace after an allocation failure.
+    int fattn_parallel_blocks_cap = 0;
+    bool fattn_parallel_blocks_override_logged = false;
+    // Preserve a working row chunk after TOP_K encounters memory pressure. Retrying
+    // the known-too-large allocation in every layer would force a device-wide pool
+    // flush and make deep prefill needlessly expensive.
+    int64_t top_k_workspace_rows_cap = 0;
+    bool top_k_workspace_rows_cap_logged = false;
+    // Maximum MMQ output columns known to fit its quantized-activation workspace.
+    // Zero keeps the original full-width path until actual memory pressure occurs.
+    int64_t mmq_workspace_cols_cap = 0;
+    bool mmq_workspace_cols_cap_logged = false;
+    int64_t mmq_id_workspace_tokens_cap = 0;
+    bool mmq_id_workspace_tokens_cap_logged = false;
+    int64_t repack_workspace_cols_cap = 0;
+    bool repack_workspace_cols_cap_logged = false;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -192,6 +237,13 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
+#endif
+
+#if defined(GGML_USE_HIP)
+    // Pinned-host scratch for set_tensor_2d_async's misaligned-row workaround. See the
+    // comment at ggml_backend_cuda_set_tensor_2d_async for the why.
+    void * hip_set2d_scratch_ptr = nullptr;
+    size_t hip_set2d_scratch_cap = 0;
 #endif
 
     int curr_stream_no = 0;
@@ -220,6 +272,9 @@ struct ggml_backend_cuda_context {
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
+    // set once by an owner that captures and replays whole tokens itself
+    bool graphs_owner_disabled = false;
+
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
@@ -234,14 +289,45 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
-    explicit ggml_backend_cuda_context(int device);
+    explicit ggml_backend_cuda_context(int device, bool copy_only = false);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    // Quantized copies of activations already produced during this graph
+    // evaluation, so repeated matmuls off one activation quantize it once.
+    struct q8_1_cache_entry {
+        const ggml_tensor * src1 = nullptr;
+        const void *        data = nullptr;
+        int64_t             ne[4]      = { 0, 0, 0, 0 };
+        int64_t             stride[3]  = { 0, 0, 0 };
+        int64_t             ne_padded  = 0;
+        size_t              nbytes     = 0;
+        int                 variant    = -1;
+        char *              buf        = nullptr;
+        // ggml_cuda_pool_alloc deletes both copy and move, so it cannot be held by
+        // value in a vector - the indirection is required, not stylistic.
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
+    };
+    std::vector<q8_1_cache_entry> q8_1_cache;
+    size_t q8_1_cache_hits   = 0;
+    size_t q8_1_cache_misses = 0;
+    size_t q8_1_cache_peak   = 0; // most entries alive at once, over the run
+    bool q8_1_cache_pressure_logged = false;
+    bool cublas_chunk_logged = false;
+    void q8_1_cache_reset() {
+        q8_1_cache.clear();
+    }
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
+        if (copy_only) {
+            GGML_ASSERT(device == this->device);
+            GGML_ASSERT(stream == 0);
+            ggml_cuda_set_device(device);
+            return cudaStreamPerThread;
+        }
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
@@ -301,3 +387,12 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+// Defined in ggml-cuda.cu. Hands back the quantized copy of src1 made earlier in
+// this graph evaluation, or returns nullptr so the caller allocates and quantizes
+// itself. `variant` separates layouts that are not interchangeable, since only an
+// identical layout may be shared.
+char * ggml_cuda_q8_1_cache_acquire(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int variant,
+        int64_t ne_padded, int64_t s11, int64_t s12, int64_t s13,
+        size_t nbytes, bool & hit, bool * pressure = nullptr);

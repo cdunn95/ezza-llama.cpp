@@ -7,7 +7,7 @@
 #include "convert.cuh"
 #include <cstdint>
 
-template <int block_size, bool do_multiply = false, bool do_add = false>
+template <int block_size, bool do_multiply = false, bool do_add = false, bool clamped = false>
 static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x,
                                 float *       dst,
                                 const int     ncols,
@@ -28,8 +28,8 @@ static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x
     ggml_cuda_pdl_sync();
 
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int sample = blockIdx.z;; sample += gridDim.z) {
+        for (int channel = blockIdx.y;; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
@@ -59,8 +59,26 @@ static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x
                 dstc[col] = v;
             }
 
+            // unclamped grid: exactly one channel/sample per block, the loops fold away
+            if constexpr (!clamped) {
+                break;
+            } else {
+                if (channel + (int) gridDim.y >= nchannels) {
+                    break;
+                }
+                if constexpr (block_size > WARP_SIZE) {
+                    // sync is needed as we reuse s_sum2 across block_reduce invocations, see #26385
+                    __syncthreads();
+                }
+            }
+        }
+        if constexpr (!clamped) {
+            break;
+        } else {
+            if (sample + (int) gridDim.z >= nsamples) {
+                break;
+            }
             if constexpr (block_size > WARP_SIZE) {
-                // sync is needed as we reuse s_sum2 across block_reduce invocations, see #26385
                 __syncthreads();
             }
         }
@@ -138,7 +156,7 @@ struct rms_norm_convert_dst {
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool clamped = false>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -182,8 +200,8 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     ggml_cuda_pdl_sync();
 
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int sample = blockIdx.z;; sample += gridDim.z) {
+        for (int channel = blockIdx.y;; channel += gridDim.y) {
             const T * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             T       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
@@ -332,8 +350,26 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 }
             }
 
+            // unclamped grid: exactly one channel/sample per block, the loops fold away
+            if constexpr (!clamped) {
+                break;
+            } else {
+                if (channel + (int) gridDim.y >= nchannels) {
+                    break;
+                }
+                if constexpr (block_size > WARP_SIZE) {
+                    // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
+                    __syncthreads();
+                }
+            }
+        }
+        if constexpr (!clamped) {
+            break;
+        } else {
+            if (sample + (int) gridDim.z >= nsamples) {
+                break;
+            }
             if constexpr (block_size > WARP_SIZE) {
-                // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
                 __syncthreads();
             }
         }
@@ -427,7 +463,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
 //     }
 // }
 
-template <int block_size>
+template <int block_size, bool clamped = false>
 static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
         const float * x, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps) {
@@ -440,8 +476,8 @@ static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
     ggml_cuda_pdl_sync();
 
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int sample = blockIdx.z;; sample += gridDim.z) {
+        for (int channel = blockIdx.y;; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
@@ -462,8 +498,26 @@ static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
                 dstc[col] = scale * xc[col];
             }
 
+            // unclamped grid: exactly one channel/sample per block, the loops fold away
+            if constexpr (!clamped) {
+                break;
+            } else {
+                if (channel + (int) gridDim.y >= nchannels) {
+                    break;
+                }
+                if constexpr (block_size > WARP_SIZE) {
+                    // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
+                    __syncthreads();
+                }
+            }
+        }
+        if constexpr (!clamped) {
+            break;
+        } else {
+            if (sample + (int) gridDim.z >= nsamples) {
+                break;
+            }
             if constexpr (block_size > WARP_SIZE) {
-                // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
                 __syncthreads();
             }
         }
@@ -533,18 +587,28 @@ static void norm_f32_cuda(const float * x,
                           const float * mul = nullptr,
                           const float * add = nullptr) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+    // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
+    const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
+    auto launch = [&](auto clamped_tag) {
+    constexpr bool clamped = decltype(clamped_tag)::value;
     if (do_multiply && ncols <= 2048) {
         const dim3 block_dims(256, 1, 1);
-        norm_f32<256, do_multiply, do_add><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
+        norm_f32<256, do_multiply, do_add, clamped><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
     } else if (!do_multiply && ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        norm_f32<WARP_SIZE, do_multiply, do_add><<<blocks_num, block_dims, 0, stream>>>(
+        norm_f32<WARP_SIZE, do_multiply, do_add, clamped><<<blocks_num, block_dims, 0, stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        norm_f32<1024, do_multiply, do_add><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
+        norm_f32<1024, do_multiply, do_add, clamped><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
+    }
+    };
+    if (clamped_grid) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
     }
 }
 
@@ -563,7 +627,7 @@ static void group_norm_f32_cuda(
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert, clamped>, launch_params, \
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
@@ -572,7 +636,7 @@ static void group_norm_f32_cuda(
     } while (0)
 
 // returns false (and launches nothing) only with T_convert when the row does not take the vec path
-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
+template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, bool clamped = false, typename T>
 static bool rms_norm_f32_dispatch(
         const dim3     blocks_num,
         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
@@ -656,11 +720,21 @@ static void rms_norm_f32_cuda(
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream,
         const float scale_out = 1.0f) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
-    rms_norm_f32_dispatch</*do_multiply*/false, /*do_add*/false, do_scale>(
-        blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
-        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-        stream, scale_out);
+    // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
+    const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
+    auto launch = [&](auto clamped_tag) {
+        constexpr bool clamped = decltype(clamped_tag)::value;
+        rms_norm_f32_dispatch</*do_multiply*/false, /*do_add*/false, do_scale, float, clamped>(
+            blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
+            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
+            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
+            stream, scale_out);
+    };
+    if (clamped_grid) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
 }
 
 // with convert.data set: launches only if the q8_1 rows can be written too, returns whether it launched
@@ -694,6 +768,8 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   cudaStream_t   stream,
                                   const rms_norm_convert_dst<block_q8_1> & convert = {}) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+    // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
+    const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
     if (mul_t == nullptr) {
         GGML_ASSERT(convert.data == nullptr);
         rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
@@ -714,33 +790,41 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
             nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream, 1.0f, convert);
     }
 
-    if (add_t == nullptr) {
-        rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false>(
-            blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
-            mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
-            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream);
-    } else {
-        const uint3 add_ncols_packed     = init_fastdiv_values(add_ncols);
-        const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
-        const uint3 add_nchannels_packed = init_fastdiv_values(add_nchannels);
-        const uint3 add_nsamples_packed  = init_fastdiv_values(add_nsamples);
-        // the add operand is F32 or has the type of x (e.g. a BF16 residual)
-        if (add_t->type == GGML_TYPE_F32) {
-            rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, float>(
+    auto launch = [&](auto clamped_tag) {
+        constexpr bool clamped = decltype(clamped_tag)::value;
+        if (add_t == nullptr) {
+            rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, void, clamped>(
                 blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
                 mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                add_t, add_stride_row, add_stride_channel, add_stride_sample,
-                add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, stream);
+                nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream);
         } else {
-            rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, T>(
-                blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
-                mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
-                mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                add_t, add_stride_row, add_stride_channel, add_stride_sample,
-                add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, stream);
+            const uint3 add_ncols_packed     = init_fastdiv_values(add_ncols);
+            const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
+            const uint3 add_nchannels_packed = init_fastdiv_values(add_nchannels);
+            const uint3 add_nsamples_packed  = init_fastdiv_values(add_nsamples);
+            // the add operand is F32 or has the type of x (e.g. a BF16 residual)
+            if (add_t->type == GGML_TYPE_F32) {
+                rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, float, clamped>(
+                    blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
+                    mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
+                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    add_t, add_stride_row, add_stride_channel, add_stride_sample,
+                    add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, stream);
+            } else {
+                rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, T, void, clamped>(
+                    blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
+                    mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
+                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    add_t, add_stride_row, add_stride_channel, add_stride_sample,
+                    add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, stream);
+            }
         }
+    };
+    if (clamped_grid) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
     }
     return true;
 }
@@ -769,14 +853,24 @@ static void l2_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+    // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
+    const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
+    auto launch = [&](auto clamped_tag) {
+    constexpr bool clamped = decltype(clamped_tag)::value;
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 0, stream};
-        ggml_cuda_kernel_launch(l2_norm_f32<WARP_SIZE>, launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps);
+        ggml_cuda_kernel_launch(l2_norm_f32<WARP_SIZE, clamped>, launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
-        ggml_cuda_kernel_launch(l2_norm_f32<1024>, launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps);
+        ggml_cuda_kernel_launch(l2_norm_f32<1024, clamped>, launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps);
+    }
+    };
+    if (clamped_grid) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
     }
 }
 
