@@ -292,6 +292,7 @@ For the direction from child to router:
 
 For the direction from router to child:
 - When server sends `cmd_router_to_child:exit`, the child should exit gracefully --> if after `DEFAULT_STOP_TIMEOUT` and the child is still running, force-kill it
+- `cmd_router_to_child:sleep` and `cmd_router_to_child:slot-reset` are the router-forced commands, see the sleep and ownership swap notes below
 
 ### Model management API (router mode)
 
@@ -362,6 +363,24 @@ Call stack on waking up:
 Endpoints created with `create_response(true)` (`/health`, `/props`, `/models`, `/metrics`) skip `wait_until_no_sleep`, so they answer from the cached responses instead of waking the server.
 
 IMPORTANT: any handler that touches the model or contexts (`ctx_server.mctx`, `ctx_server.vocab`, etc.) must call `create_response()` before that access, and keep the returned object alive until it is done with them. While sleeping, these pointers are freed, so using them before waking up leads to a crash. The returned object also holds an inflight count (released in its destructor) that prevents the server from going back to sleep. This applies to every route type, not only HTTP routes: for example, the `/v1/realtime` websocket handler calls `create_response()` first and holds it for the whole session.
+
+Router-forced replica sleep: the router commands a child to sleep with `CMD_ROUTER_TO_CHILD_SLEEP` (server-common.h) over stdin. The child's stdin reader routes it through `server_run_sleep_command_handler()` to the handler registered by `server_queue::start_loop()`, which sets `req_stop_sleeping` and wakes the queue loop; the sleep transitions still run `handle_sleeping_state`, so the state save, the sleeping SSE event and the memory release behave identically to the child's own idle timer.
+
+Router-forced ownership swap: when nothing placeable is free, `server_models::place_replica` hands an idle loaded replica to the incoming session through `CMD_ROUTER_TO_CHILD_SLOT_RESET` instead of evicting it. The router persists the outgoing session's record, clears the owner binding and commands the child; the child handles it via `server_queue::request_slot_reset()` on the `start_loop()` thread, publishing the idle slots' prompt state and clearing them (only with a unified KV cache). The process and the weights stay; a physical eviction still kills the child and re-spawns on demand.
+
+The session store (`server_session_store_record` in server-session-state.h) keeps persist metadata only, keyed by `model#owner_hash`, capped at 256 records; the reusable state stays in the child's prompt cache tiers, so `restore()` only reports that a record exists. A rejoining session on a slept replica surfaces it (`session restore record` log line, `router_session_restore_total`).
+
+Victim eligibility: a replica dormant over 45 s (`SERVER_VICTIM_DORMANT_MS`, `req_count == 0` and idle `last_active`) is evictable even below the `--model-dupe-min` warm floor; eligibility only, the router never evicts proactively and the busy, queued and stopping shields are unchanged.
+
+Per-replica CPU partitioning: for a duplicated model the router splits the runtime affinity set minus the persistent-KV CPUs into SMT-aware disjoint slices, one per replica. Thread counts scale by slice share and are sized worst-case at `--model-dupe-max`, so a solo replica runs on one slice and later dispatches never see resized slices. Load cap: `--max-concurrent-loads` (`LLAMA_ARG_MAX_CONCURRENT_LOADS`, default 3, 0 = unlimited) bounds router-wide in-flight loads; a LOADING replica older than a 30 minute staleness window (`SERVER_LOAD_STALE_MS`) does not count against the cap, so a wedged load ages out of the accounting instead of denying loads router-wide forever, with no child killing. While that many replicas are LOADING `try_claim` denies further claims, a denied request keeps its queue entry and the 200 ms retry cycle pops it when a load completes, and `--model-dupe-queue-timeout` stays in force for the wait; set it finite so a cap-blocked request cannot wait forever.
+
+Admission note: `server_memory_deficit` checks a multi-member device list per member against that member's own measured row (a single-device target keeps the summed projection), but `reserve()` still charges the projected total to every member of a device list; the inconsistency is deferred to a future wave.
+
+Test seams for the persistent disk cache and router model duplication:
+- `tools/server/tests/unit/test_cache_disk.py` detects disk loads via the `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` log marker; `ServerProcess` accepts `cache_disk` / `cache_disk_max_size` / `extra_env` fields.
+- `tools/server/tests/unit/test_router_dupe.py` is the router-dupe acceptance suite, configured through the `LLAMA_ARG_MODEL_DUPE_*` envs and the per-model dupe preset keys; it covers the ownership swap and the restore record; determinism comes from `LLAMA_SERVER_DEBUG_FAKE_TIMING=1`, already set by `ServerProcess.start()`.
+- Router placement and victim-selection unit coverage lives in `tests/test-server-component.cpp`.
+- Config reload does not re-resolve the per-model dupe fields (`--model-dupe-max`, `--model-dupe-device`): a reloaded model keeps the values from startup, a server restart is required to change them.
 
 ### Notable Related PRs
 

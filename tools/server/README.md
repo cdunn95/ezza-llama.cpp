@@ -168,9 +168,23 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
-| `-cdisk, --cache-disk PATH` | experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_DISK) |
-| `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
-| `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
+| `-cdisk, --cache-disk PATH` | experimental: directory of the disk prompt cache; prompts dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_DISK) |
+| `--cache-disk-max-size N` | maximum size of the disk prompt cache directory in MiB, oldest files removed first (default: -1, -1 = no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
+| env only: `LLAMA_PERSISTENT_KV_DIR` | directory of the disk prompt cache, same as --cache-disk; must be an existing directory |
+| env only: `LLAMA_PERSISTENT_KV_ENABLED` | enables the disk prompt cache when LLAMA_PERSISTENT_KV_DIR is set, 0 disables it; fails to start if no directory is set |
+| env only: `LLAMA_PERSISTENT_KV_MB` | maximum size of the disk prompt cache directory in MiB, same as --cache-disk-max-size (default: -1, -1 = no limit) |
+| env only: `LLAMA_PERSISTENT_KV_RAM_MB` | staging budget of the disk write queue in MiB, per process (default: 512, must be positive) |
+| env only: `LLAMA_PERSISTENT_KV_MIN_TOKENS` | prompts with fewer tokens than this are not saved to disk (default: 64) |
+| env only: `LLAMA_PERSISTENT_KV_IDLE_SECONDS` | the disk writer waits this long after the last cache activity before writing (default: 30, 0 = write immediately) |
+| env only: `LLAMA_PERSISTENT_KV_IO_THREADS` | number of disk writer threads sharing one write queue (default: 1, range 1..8) |
+| env only: `LLAMA_PERSISTENT_KV_SAVE_ON_UNLOAD` | save prompts to disk on unload (default: enabled); unload and sleep share the same save path in this version, so this is an alias of the sleep gate |
+| env only: `LLAMA_PERSISTENT_KV_SAVE_ON_SLEEP` | save prompts to disk when the server goes to sleep (default: enabled) |
+| env only: `LLAMA_PERSISTENT_KV_SAVE_ON_EXIT` | save prompts to disk on graceful exit (default: enabled) |
+| env only: `LLAMA_PERSISTENT_KV_MIN_FREE_MB` | skip the disk write when free disk space is below this (default: 0, 0 = off) |
+| env only: `LLAMA_PERSISTENT_KV_TTL_SECONDS` | delete disk cache files older than this (default: 0, 0 = off) |
+| env only: `KV_CPU_RANGE` | CPU pool for persistence workers, e.g. 19-23; validated at startup, an unavailable CPU or an overlap with the configured inference CPU affinity fails startup |
+| env only: `KV_CPU_STRICT` | 1 pins each persistence worker to its permit CPU, requires KV_CPU_RANGE (default: unset) |
+| env only: `KV_THREADS` | global cap of active persistence workers across all children, must be positive, at most the CPU count of KV_CPU_RANGE when that is set (default: unset, cap = the range CPU count) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
@@ -243,6 +257,18 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--models-memory-margin N` | for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_MODELS_MEMORY_MARGIN) |
 | `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
+| `--max-concurrent-loads N` | for router server, max model loads running at once router-wide, startup children included (default: 3, 0 = unlimited); a load stuck longer than a 30 minute staleness window ages out of the count; a request denied by the cap keeps its queue entry and retries<br/>(env: LLAMA_ARG_MAX_CONCURRENT_LOADS) |
+| `--model-dupe-max N` | for router server, max instances (replicas) per model via the model-dupe-max preset key in the model's section, N includes the original (default: 1, 1 = disabled); replicas count against --models-max; the router-global CLI flag and env are ignored<br/>(env: LLAMA_ARG_MODEL_DUPE_MAX) |
+| `--model-dupe-device D0,D1,...` | for router server, comma-separated ordered eligibility pool of devices for additional replicas via the model-dupe-device preset key in the model's section, e.g. ROCm0,ROCm1; empty or duplicate entries are rejected, device names are validated against this host at registration; a replica picks a free pool device at load time, first fit in order; not tensor parallelism; the router-global CLI flag and env are ignored<br/>(env: LLAMA_ARG_MODEL_DUPE_DEVICE) |
+| `--model-dupe-min N` | for router server, keep at least N replicas loaded; they are never sleep-slept and are protected from eviction unless dormant for over 45 s (no in-flight requests and idle), which only makes them eligible victims, never a proactive eviction (default: 0, 0 = on demand); clamped per model to its dupe-max<br/>(env: LLAMA_ARG_MODEL_DUPE_MIN) |
+| `--model-dupe-affinity 0\|1` | for router server, session affinity placement (default: enabled)<br/>(env: LLAMA_ARG_MODEL_DUPE_AFFINITY) |
+| `--model-dupe-eviction POLICY` | for router server, replica eviction policy (default: lru, the only policy implemented in this version)<br/>(env: LLAMA_ARG_MODEL_DUPE_EVICTION) |
+| `--model-dupe-queue-timeout SECONDS` | for router server, seconds a queued request waits before it fails with 503 (default: 0, 0 = no timeout); the model-dupe-queue-timeout preset key overrides this per model when set (>= 0): 0 disables the timeout for that model, unset (-1) inherits the router-global value<br/>(env: LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT) |
+| `--model-dupe-session-header NAME` | for router server, request header carrying the session id (default: x-conversation-id); the value is length-limited and hashed server-side, the raw value is never stored or logged<br/>(env: LLAMA_ARG_MODEL_DUPE_SESSION_HEADER) |
+| `--model-dupe-affinity-ttl SECONDS` | for router server, seconds before a session affinity entry expires and releases its owner binding (default: -1, -1 = disabled)<br/>(env: LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL) |
+| `--model-dupe-sleep-idle-seconds SECONDS` | for router server, seconds of per-replica idleness after which the router puts the replica to sleep, keeping its session ownership (default: -1, -1 = disabled); the model-dupe-sleep-idle-seconds preset key overrides this per model<br/>(env: LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS) |
+| `--model-dupe-cpu-range lo-hi` | for router server, strict CPU affinity range applied to each replica child, e.g. 0-5; validated against this host's topology at parse time; propagated to that child only<br/>(env: LLAMA_ARG_MODEL_DUPE_CPU_RANGE) |
+| `--model-dupe-cpu-range-batch lo-hi` | for router server, same as --model-dupe-cpu-range, applied to each replica's batch role<br/>(env: LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
@@ -1282,7 +1308,7 @@ If query param `?fail_on_no_slot=1` is set, this endpoint will respond with stat
 
 This endpoint is only accessible if `--metrics` is set.
 
-In *router mode* the query param `?model={model_id}` has to be set. This endpoint will respond with status code 400 `model name is missing from the request` if not set.
+In *router mode* this endpoint is served by the router itself and reports the router-level model and session metrics (replica gauges are labeled `model`, `replica` and `device`); the `?model={model_id}` query param is not used.
 
 #### Available metrics
 
@@ -1313,6 +1339,27 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
+| `llamacpp:prompt_cache_disk_saves_total` | Counter | Disk prompt cache: number of prompts saved (0 when --cache-disk is off). |
+| `llamacpp:prompt_cache_disk_save_bytes_total` | Counter | Disk prompt cache: number of bytes written. |
+| `llamacpp:prompt_cache_disk_save_seconds_total` | Counter | Disk prompt cache: total time spent saving prompts. |
+| `llamacpp:prompt_cache_disk_loads_total` | Counter | Disk prompt cache: number of prompts loaded. |
+| `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Disk prompt cache: number of bytes read. |
+| `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Disk prompt cache: total time spent loading prompts. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Disk prompt cache: number of files removed to stay under the size limit. |
+| `llamacpp:prompt_cache_disk_drops_total` | Counter | Disk prompt cache: number of writes dropped by the bounded write queue. |
+| `llamacpp:prompt_cache_disk_crc_errors_total` | Counter | Disk prompt cache: number of file sections rejected by the CRC. |
+| `llamacpp:prompt_cache_disk_files` | Gauge | Disk prompt cache: number of files in the directory. |
+| `llamacpp:prompt_cache_disk_bytes` | Gauge | Disk prompt cache: size of the directory in bytes. |
+| `llamacpp:router_session_affinity_hits_total` | Counter | Router mode: requests routed to their owning replica. |
+| `llamacpp:router_session_affinity_misses_total` | Counter | Router mode: requests placed on a new replica. |
+| `llamacpp:router_replica_spawned_total` | Counter | Router mode: replica children spawned. |
+| `llamacpp:router_replica_evicted_total` | Counter | Router mode: replicas evicted for queued requests. |
+| `llamacpp:router_replica_ownership_swap_total` | Counter | Router mode: session ownership handed over on a loaded replica. |
+| `llamacpp:router_session_restore_total` | Counter | Router mode: rejoining sessions with a persisted state record. |
+| `llamacpp:router_replica_sleep_forced_total` | Counter | Router mode: replicas put to sleep by the router. |
+| `llamacpp:router_replica_req_count` | Gauge | Router mode: active proxied requests per replica (labeled `model`, `replica`, `device`). |
+| `llamacpp:router_replica_last_used_ms` | Gauge | Router mode: last activity timestamp per replica (labeled `model`, `replica`, `device`). |
+| `llamacpp:router_replica_state` | Gauge | Router mode: numeric status per replica (labeled `model`, `replica`, `device`). |
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 
@@ -2341,6 +2388,28 @@ Notes:
 }
 ```
 
+### Model duplication and session affinity
+
+A router model can run as several replicas behind one public model id. `--model-dupe-max N` allows up to N instances per model, N includes the original; replicas count as N against `--models-max`. `--model-dupe-device` is an ordered eligibility pool of devices for the additional replicas (each replica runs on one pool device; this is not tensor parallelism). Internal replica ids are never exposed in `/v1/models`, `/props` or any other client-visible identifier.
+
+Duplication is enabled per model only: `model-dupe-max`, `model-dupe-device` and `model-dupe-sleep-idle-seconds` in a model preset section (both the `--` and `LLAMA_ARG_` spellings work) activate it for that model; the router-global `--model-dupe-max` and `--model-dupe-device` flags and env are ignored with a warning, so models without preset config keep ordinary single-instance behavior. The pool length is independent of the model's dupe-max and need not include the model's own `--device`: the original instance keeps the model device, additional replicas pick a pool device at load time, preferring devices that fit without eviction, first fit in pool order. If the pool cannot supply the configured replicas, an over-sized `model-dupe-max` is rejected at startup when `--parallel` is 1 or less, the error names the effective device-set size; with `--parallel` above 1 the attainable total is only reported, nothing is clamped.
+
+With session affinity enabled (default), a request header (default `x-conversation-id`, name configurable via `--model-dupe-session-header`) identifies the session. The value is treated as untrusted: it is length-limited and hashed before use, and the raw value is never stored or logged. Requests from the same session are routed to the replica that owns it; if that replica is busy the request queues on it instead of being rebalanced. Ownership persists indefinitely by default: it survives idle time, replica sleep and client socket drops. It is released only by eviction, an ownership swap (the replica moves to another session, see below), replica crash, `DELETE /v1/stream`, or `--model-dupe-affinity-ttl` expiry.
+
+Placement order for a new session: an unassigned idle replica first (a replica holding a reservation, mid-load or mid-handoff, is skipped), then spawn up to the model's dupe-max (subject to `--models-max` via the queue), then an ownership swap on the least recently used idle loaded replica, and only as a last resort evict the least recently used idle replica, unowned ones preferred; replicas at `--model-dupe-min` are protected from eviction unless they are dormant for over 45 s (no in-flight requests and idle), which only makes them eligible victims, never a proactive eviction.
+
+An ownership swap hands an idle loaded replica to the incoming session without restarting anything: the child stays alive and keeps its weights, the router sends a slot-reset command, and the child publishes the outgoing session's idle slot state to the prompt cache and clears the slots. The outgoing session re-places on its next request. Eviction is different: it kills the child and re-spawns on demand.
+
+Each replica runs on its designated device, which is rendered into the child args rather than passed via the environment, so it wins over an inherited router-level device selection. The memory measurement child uses the equivalent effective config as replica 0. Memory admission is accounted per designated device: a replica with a designated device is checked against that device only, and a multi-member device list is checked member-wise against each member's own measured shard. When no running replica holds memory on a deficit device, the request fails with 503 instead of parking in the queue: eviction provably cannot free the deficit, so the verdict is permanent for that request.
+
+Duplicated models also get automatic CPU partitioning: each replica receives a disjoint SMT-aware slice of the runtime CPU affinity set minus the persistent-KV CPUs, sized worst-case at dupe-max, with thread counts scaled to the slice; models that are not duplicated are unaffected. Router-wide loads are throttled by `--max-concurrent-loads`; a denied request retries from its queue entry, so a finite `--model-dupe-queue-timeout` is recommended to bound the wait.
+
+Before an owned replica's context is released (eviction or sleep), its state is persisted through the session store so a re-placed session can be restored. The restore record is router metadata that only says a persist record exists; the reusable cache state lives in the child's own prompt cache tiers, so the record is not proof of GPU cache residency. A session rejoining a slept replica logs `session restore record for model=... replica=... owner=[...]` and increments `router_session_restore_total`.
+
+With `--model-dupe-sleep-idle-seconds`, the router puts an idle replica to sleep itself; the child wakes on the next request to it and ownership is kept. Per-replica child args (`--device`, `--model-dupe-cpu-range`) apply to that child only; a spawned replica's `--spec-draft-device` follows its assigned target device when present; router-level `--model-dupe-*` knobs are never forwarded to children. Without a session header, or with an effective dupe-max of 1, behavior is identical to the pre-existing router.
+
+Log lines cover these paths: `spawn_config` prints the rendered device config of each child, `admission_failed` (debug log) prints the accounting state behind a failed admission decision, and the `ownership swap model=... replica=... from_owner=[...] to_owner=[...] device=[...]` and `session restore record` lines use hashed session keys only.
+
 ### GET `/models`: List available models
 
 Listing all models in cache. The model metadata will also include a field to indicate the status of the model:
@@ -2794,6 +2863,18 @@ Note that the following endpoints are exempt from being considered as incoming t
 - `GET /props`
 - `GET /models`
 - `GET /metrics`
+
+## Persistent disk cache
+
+The prompt cache has three tiers: the in-context KV state on the device, the RAM prompt cache (`-cram, --cache-ram`), and an optional disk tier (`-cdisk, --cache-disk PATH`, experimental). The disk tier is a directory of one file per prompt; it needs the RAM cache to be enabled and is ignored otherwise.
+
+Prompts dropped from the RAM cache are staged into a bounded write queue and written by dedicated writer threads after a short idle gate. A new request loads the saved prompt sharing the longest prefix with its tokens back into the RAM cache before decoding. States are also flushed to disk when the server goes to sleep or exits gracefully, so a restart reuses the cache; unload and sleep share the same save path in this version.
+
+Each file records a compatibility fingerprint: state format version, model, mmproj, draft model, LoRA adapters and scales, control vectors, KV cache types and RoPE settings. If any of these change, old files are never loaded; they only count toward the size limit until removed. Sections are CRC-checked; a corrupt file is removed instead of loaded.
+
+Housekeeping: the directory size is capped by `--cache-disk-max-size` (oldest files removed first); `LLAMA_PERSISTENT_KV_TTL_SECONDS` can delete files by age; `LLAMA_PERSISTENT_KV_MIN_FREE_MB` skips writes on a nearly full disk; the write queue drops new states when over its `LLAMA_PERSISTENT_KV_RAM_MB` staging budget. Progress is exported in the `/metrics` counters and gauges (`llamacpp:prompt_cache_disk_*`).
+
+Worker placement: `KV_CPU_RANGE` reserves a CPU pool for the persistence workers (e.g. 19-23), `KV_CPU_STRICT=1` pins each worker to its permit CPU and requires the range, and `KV_THREADS` caps the active workers globally across all children (default: the range CPU count). Startup validation rejects a range with unavailable CPUs or an overlap with any configured inference CPU affinity; without any inference affinity configured it only warns that the workers compete with inference threads. With all three unset the disk cache runs on the legacy path, behavior unchanged.
 
 ## More examples
 

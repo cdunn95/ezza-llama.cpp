@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -1551,7 +1552,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid range");
             }
         }
-    ));
+    ).set_env("LLAMA_ARG_CPU_RANGE"));
     add_opt(common_arg(
         {"--cpu-strict"}, "<0|1>",
         string_format("use strict CPU placement (default: %u)\n", (unsigned) params.cpuparams.strict_cpu),
@@ -1595,7 +1596,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid range");
             }
         }
-    ));
+    ).set_env("LLAMA_ARG_CPU_RANGE_BATCH"));
     add_opt(common_arg(
         {"--cpu-strict-batch"}, "<0|1>",
         "use strict CPU placement (default: same as --cpu-strict)",
@@ -1742,16 +1743,145 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_disk_max_size_mib = value;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    // the LLAMA_PERSISTENT_KV_* knobs are env-only, the CLI surface stays small
     add_opt(common_arg(
-        {"--cache-disk-min-tokens"}, "N",
-        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        {}, "PATH",
+        "directory of the disk prompt cache, same as --cache-disk (env only)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, {},
+        "enables the disk prompt cache when LLAMA_PERSISTENT_KV_DIR is set, 0 disables it (env only)",
+        [](common_params & params, bool value) {
+            if (!value) {
+                params.cache_disk_path.clear();
+            } else if (params.cache_disk_path.empty()) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_ENABLED needs LLAMA_PERSISTENT_KV_DIR");
+            }
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_ENABLED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "maximum size of the disk prompt cache directory in MiB, same as --cache-disk-max-size (env only)",
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_MB must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "staging budget of the disk write queue in MiB (env only)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_RAM_MB must be positive");
+            }
+            params.cache_disk_ram_mib = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_RAM_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "prompts with fewer tokens than this are not saved to disk (env only)",
         [](common_params & params, int value) {
             if (value < 0) {
-                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_MIN_TOKENS must not be negative");
             }
             params.cache_disk_min_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_PERSISTENT_KV_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "the disk writer waits for this much inactivity before writing, 0 - write immediately (env only)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_IDLE_SECONDS must not be negative");
+            }
+            params.cache_disk_idle_seconds = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "number of disk writer threads, 1..8 (env only)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_IO_THREADS must be in 1..8");
+            }
+            params.cache_disk_io_threads = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_IO_THREADS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, {},
+        "save the prompts to disk on unload, alias of the sleep gate at this baseline (env only)",
+        [](common_params & params, bool value) {
+            params.cache_save_on_unload = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_SAVE_ON_UNLOAD").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, {},
+        "save the prompts to disk when the server goes to sleep (env only)",
+        [](common_params & params, bool value) {
+            params.cache_save_on_sleep = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_SAVE_ON_SLEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, {},
+        "save the prompts to disk on graceful exit (env only)",
+        [](common_params & params, bool value) {
+            params.cache_save_on_exit = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_SAVE_ON_EXIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "skip the disk write when the free disk space is below this in MiB, 0 - off (env only)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_MIN_FREE_MB must not be negative");
+            }
+            params.cache_disk_min_free_mib = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_MIN_FREE_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "delete disk cache files older than this in seconds, 0 - off (env only)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("LLAMA_PERSISTENT_KV_TTL_SECONDS must not be negative");
+            }
+            params.cache_disk_ttl_seconds = value;
+        }
+    ).set_env("LLAMA_PERSISTENT_KV_TTL_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "RANGE",
+        "CPU pool for persistence workers, e.g. 19-23 (env only)",
+        [](common_params & params, const std::string & value) {
+            params.kv_cpu_range = value;
+        }
+    ).set_env("KV_CPU_RANGE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "0|1",
+        "1 pins persistence workers to their permit CPU (env only)",
+        [](common_params & params, const std::string & value) {
+            params.kv_cpu_strict = value;
+        }
+    ).set_env("KV_CPU_STRICT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {}, "N",
+        "global active persistence-worker cap across all children (env only)",
+        [](common_params & params, const std::string & value) {
+            char * end = nullptr;
+            const long v = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end != '\0' || v <= 0 || v > 512) {
+                throw std::invalid_argument("KV_THREADS must be a positive integer up to 512");
+            }
+            params.kv_threads = value;
+        }
+    ).set_env("KV_THREADS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -2900,6 +3030,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SPLIT_MODE"));
     add_opt(common_arg(
+        {"-tps", "--tensor-parallel-size"}, "T",
+        "with -sm tensor: GPUs per TP group; remaining GPUs form pipeline stages. "
+        "Must divide the number of GPUs. T=0 (default) puts all GPUs in one TP group.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--tensor-parallel-size must be >= 0");
+            }
+            params.tensor_parallel_size = value;
+        }
+    ).set_env("LLAMA_ARG_TENSOR_PARALLEL_SIZE"));
+    add_opt(common_arg(
+        {"-tpsd", "--spec-draft-tensor-parallel-size"}, "T",
+        "with -sm tensor: GPUs per TP group for the draft model. The draft does not inherit "
+        "-tps, because a pipeline stage costs it a cross-device transfer on every drafted "
+        "token. T=0 (default) puts the draft in a single TP group.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--spec-draft-tensor-parallel-size must be >= 0");
+            }
+            params.speculative.draft.tensor_parallel_size = value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_TENSOR_PARALLEL_SIZE"));
+    add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
         [](common_params & params, const std::string & value) {
@@ -3838,6 +3991,118 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.models_autoload = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_AUTOLOAD"));
+    add_opt(common_arg(
+        {"--model-dupe-max"}, "N",
+        string_format("for router server, max instances per model (default: %d, 1 = disabled)", params.model_dupe_max),
+        [](common_params & params, int value) {
+            if (value < 1) { throw std::invalid_argument("invalid value: must be >= 1"); }
+            params.model_dupe_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_MAX"));
+    add_opt(common_arg(
+        {"--model-dupe-device"}, "D0,D1,...",
+        "for router server, comma-separated ordered per-replica device list, e.g. ROCm0,ROCm1\n"
+        "use --list-devices to see a list of available devices",
+        [](common_params & params, const std::string & value) {
+            std::vector<std::string> seen;
+            for (const auto & dev : string_split<std::string>(value, ',')) {
+                if (dev.empty()) { throw std::invalid_argument("invalid value: empty device name"); }
+                if (std::find(seen.begin(), seen.end(), dev) != seen.end()) {
+                    throw std::invalid_argument("invalid value: duplicate device name");
+                }
+                seen.push_back(dev);
+            }
+            params.model_dupe_device = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_DEVICE"));
+    add_opt(common_arg(
+        {"--model-dupe-min"}, "N",
+        string_format("for router server, keep at least N replicas loaded (default: %d, 0 = on demand)", params.model_dupe_min),
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value: must be >= 0"); }
+            params.model_dupe_min = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_MIN"));
+    add_opt(common_arg(
+        {"--model-dupe-affinity"}, "<0|1>",
+        string_format("for router server, session affinity placement (default: %d)", (int) params.model_dupe_affinity),
+        [](common_params & params, int value) {
+            if (value != 0 && value != 1) { throw std::invalid_argument("invalid value: must be 0 or 1"); }
+            params.model_dupe_affinity = value != 0;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_AFFINITY"));
+    add_opt(common_arg(
+        {"--model-dupe-eviction"}, "POLICY",
+        string_format("for router server, replica eviction policy (default: %s)", params.model_dupe_eviction.c_str()),
+        [](common_params & params, const std::string & value) {
+            params.model_dupe_eviction = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_EVICTION"));
+    add_opt(common_arg(
+        {"--model-dupe-queue-timeout"}, "SECONDS",
+        string_format("for router server, seconds a queued request waits before it fails with 503 (default: %d, 0 = no timeout)", params.model_dupe_queue_timeout),
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value: must be >= 0"); }
+            params.model_dupe_queue_timeout = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_QUEUE_TIMEOUT"));
+    add_opt(common_arg(
+        {"--max-concurrent-loads"}, "N",
+        string_format("for router server, max model loads running at once (default: %d, 0 = unlimited)", params.max_concurrent_loads),
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value: must be >= 0"); }
+            params.max_concurrent_loads = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MAX_CONCURRENT_LOADS"));
+    add_opt(common_arg(
+        {"--model-dupe-session-header"}, "NAME",
+        string_format("for router server, request header carrying the session id (default: %s)", params.model_dupe_session_header.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) { throw std::invalid_argument("invalid value: header name cannot be empty"); }
+            params.model_dupe_session_header = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_SESSION_HEADER"));
+    add_opt(common_arg(
+        {"--model-dupe-affinity-ttl"}, "SECONDS",
+        string_format("for router server, seconds before a session affinity entry expires (default: %d, -1 = disabled)", params.model_dupe_affinity_ttl),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) { throw std::invalid_argument("invalid value: cannot be 0 or less than -1"); }
+            params.model_dupe_affinity_ttl = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_AFFINITY_TTL"));
+    add_opt(common_arg(
+        {"--model-dupe-sleep-idle-seconds"}, "SECONDS",
+        string_format("for router server, seconds of per-replica idleness after which the replica is put to sleep (default: %d, -1 = disabled)", params.model_dupe_sleep_idle_seconds),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) { throw std::invalid_argument("invalid value: cannot be 0 or less than -1"); }
+            params.model_dupe_sleep_idle_seconds = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_SLEEP_IDLE_SECONDS"));
+    add_opt(common_arg(
+        {"--model-dupe-cpu-range"}, "lo-hi",
+        "for router server, strict CPU affinity range applied to each replica, e.g. 0-5\n"
+        "validated against this host's topology at parse time",
+        [](common_params & params, const std::string & range) {
+            auto scratch = params.cpuparams;
+            scratch.mask_valid = false;
+            if (!parse_cpu_range(range, scratch.cpumask)) {
+                throw std::invalid_argument("invalid range");
+            }
+            params.model_dupe_cpu_range = range;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_CPU_RANGE"));
+    add_opt(common_arg(
+        {"--model-dupe-cpu-range-batch"}, "lo-hi",
+        "for router server, strict CPU affinity range applied to each replica's batch role",
+        [](common_params & params, const std::string & range) {
+            auto scratch = params.cpuparams_batch;
+            scratch.mask_valid = false;
+            if (!parse_cpu_range(range, scratch.cpumask)) {
+                throw std::invalid_argument("invalid range");
+            }
+            params.model_dupe_cpu_range_batch = range;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH"));
     add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},

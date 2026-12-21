@@ -18,6 +18,8 @@ private:
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool req_slot_reset = false; // router ownership handoff, see request_slot_reset()
+    int64_t t_slot_reset_req_us = 0; // when the reset was requested, guards against late tasks
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -45,6 +47,9 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(int64_t)>              callback_slot_reset; // arg: t_slot_reset_req_us
+    std::function<void(void)>                 callback_idle;
+    std::function<void(void)>                 callback_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -71,6 +76,15 @@ public:
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
+
+    // the router hands this replica's session ownership to another session:
+    // publish the idle slots' state and clear them, on the start_loop() thread
+    void request_slot_reset() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        req_slot_reset      = true;
+        t_slot_reset_req_us = ggml_time_us();
+        condition_tasks.notify_all();
+    }
 
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
@@ -140,6 +154,25 @@ public:
     // note: caller will hold mutex_tasks while calling the callbacks
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
+    }
+
+    // Register the function run for a router-forced slot reset; the caller holds mutex_tasks
+    // the arg is the time the reset was requested, in ggml_time_us()
+    void on_slot_reset(std::function<void(int64_t)> callback) {
+        callback_slot_reset = std::move(callback);
+    }
+
+    // Register the function run on the loop thread while it waits with no work, about once
+    // per second, not holding mutex_tasks; e.g. the periodic prompt cache durability sweep
+    void on_idle(std::function<void()> callback) {
+        callback_idle = std::move(callback);
+    }
+
+    // Register the function run on the loop thread once per loop iteration, after
+    // update_slots, not holding mutex_tasks; unlike on_idle it also runs while tasks keep
+    // arriving; e.g. the sweep trigger that must not starve under continuous task traffic
+    void on_tick(std::function<void()> callback) {
+        callback_tick = std::move(callback);
     }
 
 private:

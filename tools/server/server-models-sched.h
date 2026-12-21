@@ -3,10 +3,13 @@
 #include "server-common.h"
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -14,6 +17,73 @@
 // see "Memory-based unloading" in the README
 
 struct server_models;
+
+// thrown when admission cannot be granted and the verdict is permanent for this request:
+// eviction provably cannot free the deficit, retrying would park the request forever
+struct server_admission_denied : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// a replica dormant for more than this is an eviction victim even below the warm floor
+static constexpr int64_t SERVER_VICTIM_DORMANT_MS = 45 * 1000;
+
+// a LOADING replica older than this does not count against the load cap: a wedged load
+// ages out of the cap accounting instead of denying loads router-wide forever
+static constexpr int64_t SERVER_LOAD_STALE_MS = 30 * 60 * 1000;
+
+// one evictable replica, as seen by server_pick_victim_order()
+struct victim_candidate_t {
+    std::string key;       // replica key, label only
+    int64_t     last_used;
+    bool        ready_or_sleep;
+    int         req_count;
+    bool        stopping;
+    bool        queued;    // a queue entry (name, rid) or (name, -1) wants it
+    bool        owned;     // owner_hash non-empty
+};
+
+// spec eviction order: skip busy/not-ready/stopping/queued; class A (unowned) before
+// class B (owned); LRU by last_used within each class. returns index, -1 when none
+int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates);
+
+// a replica with no active request and no activity for longer than dormant_ms is dormant:
+// it is an eviction victim even when the warm floor (effective dupe min) would shield it
+bool server_replica_dormant(int64_t last_active, int req_count, int64_t now_ms, int64_t dormant_ms);
+
+// true when the replica device holds memory on any of the deficit devices: a device list
+// holds on every member card, an empty device is excluded
+bool server_victim_device_holds(const std::string & rep_device, const std::vector<std::string> & devices);
+
+// one queue entry, as seen by the victim-protection check
+struct server_queue_entry_ref {
+    std::string model_id;
+    int         replica_id; // -1 = any replica
+};
+
+// true when a queue entry needs this replica: an exact (model, replica) entry, or a legacy
+// any-replica (-1) entry of the model. an entry for another replica does not protect this one
+bool server_queue_protected(const std::vector<server_queue_entry_ref> & queue, const std::string & model_id, int replica_id);
+
+// destination of an additional replica: the preferred device when free and in the pool, else
+// the first pool device that is free and accommodates the model, else the first free measurable
+// one. "" when no pool device is eligible
+std::string server_pool_device_select(
+        const std::vector<std::string> & pool,
+        const std::vector<std::string> & occupied,
+        const std::string & preferred,
+        const std::function<bool (const std::string &)> & accommodates,
+        const std::function<bool (const std::string &)> & measurable);
+
+// memory deficit of a load, bytes per device, empty when the footprint fits. rows are the
+// measured device rows of the model (name -> footprint); a designated target_device is checked
+// against the summed footprint projected on it, a device list member-wise, "" checks every row.
+// available() yields INT64_MAX for a device that never reported
+std::map<std::string, size_t> server_memory_deficit(
+        const std::vector<std::pair<std::string, size_t>> & rows,
+        const std::string & target_device,
+        const std::function<int64_t (const std::string &)> & available,
+        const std::function<int64_t (const std::string &)> & probe,
+        int64_t margin);
 
 // memory of a model instance per device, in bytes; from a measure child or from the running instance
 struct server_model_memory {
@@ -76,44 +146,95 @@ struct server_model_memory_info {
 struct server_models_sched {
     server_models_sched(server_models & models) : models(models) {}
 
+    // dormancy threshold for victim eligibility below the warm floor, tests may override
+    int64_t victim_dormant_ms = SERVER_VICTIM_DORMANT_MS;
+
+    // staleness window of the load cap, tests may override
+    int64_t load_stale_ms = SERVER_LOAD_STALE_MS;
+
     //
     // request queue (--models-max)
     //
 
     bool has_capacity(std::unique_lock<std::mutex> & lk);
 
-    // returns "" if no model can be given up
-    std::string pick_victim(std::unique_lock<std::mutex> & lk);
+    // one replica that can be given up; empty name when none
+    struct victim_t {
+        std::string name;
+        int         replica_id = -1;
+        std::string owner_hash;
+        bool empty() const { return name.empty(); }
+    };
+    victim_t pick_victim(std::unique_lock<std::mutex> & lk);
 
-    // requests wanting the same model share one entry, so they all need only one slot
-    // and all get unblocked by the single load that entry performs
-    void join(std::unique_lock<std::mutex> & lk, const std::string & model_id);
-    void leave(std::unique_lock<std::mutex> & lk, const std::string & model_id);
+    // pick_victim restricted to replicas holding one of devices, for device-specific exhaustion
+    victim_t pick_victim_devices(std::unique_lock<std::mutex> & lk, const std::vector<std::string> & devices);
+
+    // pick_victim restricted to one model, for the last-resort eviction of place_replica:
+    // an unrelated model's replica cannot resolve this requester's admission
+    victim_t pick_victim_model(std::unique_lock<std::mutex> & lk, const std::string & model_id);
+
+    // requests wanting the same (model, replica) share one entry, so they all need only one
+    // slot and all get unblocked by the single load that entry performs. replica_id -1 is the
+    // legacy any-replica entry, merged by model as before
+    void join(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
+    void leave(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
     bool queue_empty(std::unique_lock<std::mutex> & lk);
 
-    // true if it is this model's turn to load, and nobody is loading it yet
-    bool try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id);
+    // true if this (model, replica) entry is the model's earliest one not mid-attempt, and
+    // the shared capacity and pool gates pass; a loading entry ahead does not block the claim
+    bool try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id);
 
-    // on failure the entry is back in line; on success it stays until its waiters leave,
-    // so the model coming up is never picked as a victim before they use it
-    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, bool ok);
+    // the attempt ended: loading clears on both outcomes; on success the entry is marked
+    // landed so tick() stops counting its waiters as slot demand, the entry still protects
+    // the model from victim picks until its waiters leave
+    void claim_done(std::unique_lock<std::mutex> & lk, const std::string & model_id, int replica_id, bool ok);
 
     // evict idle models while queued requests outnumber the slots that are free or being freed
     // never blocks, so it is safe from any thread
     void tick(std::unique_lock<std::mutex> & lk);
 
+    // true when any queue entry exists for this model (any replica)
+    bool find_any(const std::string & model_id);
+
+    // true when a queued waiter or an in-flight load holds this replica
+    bool has_queue_entry(const std::string & model_id, int replica_id);
+
     //
     // loading a model
     //
 
-    // true if loading name now exceeds models_max or the memory margin
-    bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, bool verbose = true);
+    // true if loading (name, rid) now exceeds models_max or the memory margin
+    bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose = true);
 
-    // wait for the measure of name, then unload idle LRU models until it fits; call without models.mutex
-    void make_room(const std::string & name);
+    // one structured log line per failed admission decision, debug-gated: the queue calls this per tick
+    void log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason);
+
+    // wait for the measure of name, then evict idle LRU replicas until it fits; call without models.mutex,
+    // throws server_admission_denied when eviction provably cannot resolve the deficit
+    void make_room(const std::string & name, int replica_id);
+
+    // true when the projected footprint of name fits the device without eviction, for pool placement
+    bool device_accommodates(const std::string & name, const std::string & device) const;
+
+    // true when the device has a measured row or its free memory probes successfully
+    bool device_measurable(const std::string & device) const;
+
+    // commit/release the replica's memory estimate at the admission recheck: both are
+    // idempotent, need models.mutex held by the caller
+    void charge_admission(const std::string & name, int replica_id);
+    void release_admission(const std::string & name, int replica_id);
+
+    // true when held[] already counts this replica: need models.mutex held by the caller
+    bool admission_charged(const std::string & name, int replica_id);
+
+    // run fn under models.mutex: the claim gate commits admission state that needs the
+    // admission mutex, which server_models keeps private
+    void with_admission_lock(const std::function<void (std::unique_lock<std::mutex> &)> & fn);
 
     //
-    // memory accounting (--models-memory-margin), the router never touches a GPU
+    // memory accounting (--models-memory-margin), the router resolves the dupe device names and
+    // queries the memory of a pinned device that never reported
     // track what each instance holds, child reports only calibrate the rest: works for per-process (Metal) and system-wide (CUDA) free memory
     //
 
@@ -122,14 +243,14 @@ struct server_models_sched {
     // queue a measure child for every model not measured yet
     void measure_unmeasured(std::unique_lock<std::mutex> & lk);
 
-    // count a new instance at its min until it reports
-    void on_spawned(std::unique_lock<std::mutex> & lk, const std::string & name);
+    // count a new replica at its min until it reports
+    void on_spawned(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id);
 
-    // memory: what the instance allocated, nullopt on wake up from sleep
-    void on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::optional<server_model_memory> & memory);
-    // a sleeping instance frees its model and context
-    void on_sleeping(std::unique_lock<std::mutex> & lk, const std::string & name);
-    void on_unloaded(std::unique_lock<std::mutex> & lk, const std::string & name);
+    // memory: what the replica allocated, nullopt on wake up from sleep
+    void on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const std::optional<server_model_memory> & memory);
+    // a sleeping replica frees its model and context
+    void on_sleeping(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id);
+    void on_unloaded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id);
 
     // stop the measure child and drop the queue, for shutdown
     void cancel_measurements(std::unique_lock<std::mutex> & lk);
@@ -142,8 +263,10 @@ struct server_models_sched {
   private:
     struct entry_t {
         std::string model_id;
-        int  n_waiters; // requests waiting for this model
-        bool loading;   // one of the waiters is doing the load right now
+        int  replica_id; // -1 = any replica of model_id
+        int  n_waiters;  // requests waiting for this entry
+        bool loading;    // a load is claimed: the spawn is in flight, or the child is not ready yet
+        bool landed = false; // a load landed for this entry: no further slot demand
     };
 
     struct device_memory_t {
@@ -162,20 +285,36 @@ struct server_models_sched {
     std::shared_ptr<server_subproc> measure_proc;
 
     std::map<std::string, device_memory_t> device_memory; // by device name, empty until the first child reports
-    std::map<std::string, std::map<std::string, size_t>> held; // model -> device -> bytes counted for its instance
+    std::map<std::string, std::map<std::string, size_t>> held; // replica key -> device -> bytes counted for its replica
+    mutable std::set<std::string> projected_warned; // model#device pairs already warned about a projected estimate
+    mutable bool probe_logged = false; // the first router-side device memory probe is logged once
+    mutable std::set<std::string> probe_warned; // model#device pairs already warned about an unmeasurable device
 
-    entry_t * find(const std::string & model_id);
+    entry_t * find(const std::string & model_id, int replica_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
     size_t count_running();
+    size_t count_loading();
 
     // all below need models.mutex
     void enqueue_measure(const std::string & name, bool front = false);
     void measure_next();
-    // update device_memory from a child report; reporter: the instance that sent it, empty for a measure child
+    // update device_memory from a child report; reporter: the replica key that sent it, empty for a measure child
     void calibrate(const server_model_memory & mem, const std::string & reporter);
-    void reserve(const std::string & name); // count the instance's memory (effective, else min)
-    void release(const std::string & name);
-    int64_t available(const std::string & dev) const; // total - external - what the instances hold
-    // bytes missing per device to load name at its min, empty if it fits
-    std::map<std::string, size_t> deficit(const std::string & name) const;
+    void reserve(const std::string & name, int replica_id); // count the replica's memory (effective, else min)
+    void release(const std::string & name, int replica_id);
+    // total - external - what the instances hold; exclude_key skips one replica's own charge
+    int64_t available(const std::string & dev, const std::string & exclude_key = "") const;
+    // free memory of a device that never reported, probed from the router, -1 when unknown
+    int64_t probe_available(const std::string & dev) const;
+    // true when the replica's designated device has no measured row and the probe fails
+    bool probe_blocked(const std::string & name, int replica_id) const;
+    // bytes missing per device to load the replica at its min, empty if it fits;
+    // a replica with a designated device is checked against that device only
+    std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;
+    // false when no running replica holds memory on a deficit device, so no eviction can free it;
+    // exclude_key skips the subject replica's own claim-time charge
+    bool eviction_can_resolve(const std::map<std::string, size_t> & missing, const std::string & exclude_key = "") const;
+    // true when a pool replica has a free pool device that accommodates it: the admission
+    // decision for such a replica follows the destination, not the unplaced state
+    bool pool_destination_available(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id);
 };

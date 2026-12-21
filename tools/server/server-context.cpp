@@ -10,6 +10,8 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-cache-disk.h"
+#include "server-models.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -25,11 +27,15 @@
 #include "mtmd-helper.h"
 #include "base64.hpp"
 
+#include "../../src/llama-memory.h"
+#include "../../src/llama-ext.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <map>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -67,6 +73,11 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+static bool server_memory_can_checkpoint(llama_context * ctx) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    return mem && mem->get_can_checkpoint();
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -394,13 +405,19 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        const int64_t t_alloc0 = server_kv_trace() ? ggml_time_us() : 0;
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const int64_t t_ext0 = server_kv_trace() ? ggml_time_us() : 0;
+        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main->data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft->data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (server_kv_trace()) {
+            SRV_DBG("__KV_TRACE__ prompt_save id=%d alloc_us=%lld extract_us=%lld main=%zu drft=%zu\n",
+                    id, (long long) (t_ext0 - t_alloc0), (long long) (ggml_time_us() - t_ext0), cur_size_tgt, cur_size_dft);
+        }
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
@@ -439,7 +456,10 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
-    llama_token sampled; // in speculative mode, this is the last accepted token
+    // in speculative mode, this is the last accepted token. LLAMA_TOKEN_NULL until
+    // the first token of the task is sampled - drafting must not start before then
+    // (a null anchor reaches the draft graph as get_rows index -1)
+    llama_token sampled = LLAMA_TOKEN_NULL;
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
@@ -730,9 +750,12 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            // Discard deferred draft state and any target-only prompt cache.
+            const bool speculative_prompt_invalid = common_speculative_reset(spec, id);
+
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+            if (task->is_child() || speculative_prompt_invalid || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
                 prompt_clear();
             }
 
@@ -1201,6 +1224,11 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
 
+    // Keep checkpoint-driven prompt batch boundaries even when partial state
+    // cannot be stored losslessly. DSpark depends on the near-end boundaries,
+    // while create_checkpoint() can independently suppress unsafe snapshots.
+    bool prompt_checkpoint_storage_lossless = true;
+
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
 
@@ -1238,11 +1266,21 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    int64_t t_sweep_last_ms = 0;
+    std::map<int, std::pair<server_tokens::prompt_hash, size_t>> sweep_sigs; // slot id -> prompt content hash at the last sweep save
+
     // keeps the prompts for the next start, the idle slots included
-    void flush_prompt_cache() {
+    void flush_prompt_cache(bool on_sleep) {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
+
+        if (on_sleep ? !params_base.cache_save_on_sleep : !params_base.cache_save_on_exit) {
+            return;
+        }
+
+        // M7: the handoffs must be done, a worker extraction would race the sync saves
+        prompt_cache->disk->cancel_handoffs();
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
@@ -1251,10 +1289,92 @@ private:
         }
 
         prompt_cache->flush_to_disk();
+
+        // the write queue is drained before the model is freed
+        prompt_cache->disk->drain();
     }
 
-    void destroy() {
-        flush_prompt_cache();
+    // periodic durability sweep: the idle slots' states go to disk, they stay in the RAM,
+    // the states whose file is already committed are skipped
+    void sweep_prompt_cache_to_disk() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        // under new-KV configs the sweep defers while inference is running, deferring
+        // keeps no state, the next trigger retries it
+        if (server_kv_new_config(params_base)) {
+            for (const auto & slot : slots) {
+                if (slot.is_processing()) {
+                    return;
+                }
+            }
+        }
+
+        if (!prompt_cache->disk->is_idle(params_base.cache_disk_idle_seconds)) {
+            return;
+        }
+
+        // the trigger can run often, the sweep does not need to run that often
+        constexpr int64_t sweep_min_interval_ms = 5000;
+
+        const int64_t t_now_ms = ggml_time_ms();
+
+        if (t_now_ms - t_sweep_last_ms < sweep_min_interval_ms) {
+            return;
+        }
+
+        t_sweep_last_ms = t_now_ms;
+
+        // M7: under the new-KV configs the extraction is handed off to a writer thread,
+        // the serving thread only enqueues, the claim gate defers the dispatch meanwhile
+        const bool handoff = server_kv_new_config(params_base);
+
+        for (auto & slot : slots) {
+            if (slot.is_processing()) {
+                continue;
+            }
+
+            // skip the slots whose prompt is unchanged since the last sweep save, the
+            // token hash distinguishes same-shape prompts, it is the disk cache identity
+            const std::pair<server_tokens::prompt_hash, size_t> sig = { slot.prompt.tokens.get_hash(), slot.prompt.checkpoints.size() };
+
+            const auto it_sig = sweep_sigs.find(slot.id);
+
+            if (it_sig != sweep_sigs.end() && it_sig->second == sig) {
+                continue;
+            }
+
+            if (handoff) {
+                const int slot_id = slot.id;
+
+                if (prompt_cache->disk->queue_handoff([this, slot_id]() {
+                        server_slot & sl = *get_slot_by_id(slot_id);
+
+                        if (sl.prompt_save(*prompt_cache)) {
+                            prompt_cache->flush_new_to_disk();
+                        }
+                    })) {
+                    sweep_sigs[slot.id] = sig;
+                }
+
+                continue;
+            }
+
+            if (slot.prompt_save(*prompt_cache)) {
+                sweep_sigs[slot.id] = sig;
+            }
+        }
+
+        if (!handoff) {
+            prompt_cache->flush_new_to_disk();
+        }
+    }
+
+    void destroy(bool on_sleep = false) {
+        flush_prompt_cache(on_sleep);
+
+        sweep_sigs.clear();
 
         spec.reset();
         spec_init.reset();
@@ -1279,7 +1399,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
-            destroy();
+            destroy(true);
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
@@ -1557,6 +1677,13 @@ private:
             }
         }
 
+        const bool tgt_can_checkpoint = server_memory_can_checkpoint(ctx_tgt);
+        const bool dft_can_checkpoint = !ctx_dft || server_memory_can_checkpoint(ctx_dft);
+        prompt_checkpoint_storage_lossless = tgt_can_checkpoint && dft_can_checkpoint;
+        if (params_base.n_ctx_checkpoints > 0 && !prompt_checkpoint_storage_lossless) {
+            SRV_WRN("%s\n", "prompt checkpoint storage is not lossless for this context; snapshots will not be saved");
+        }
+
         if (llama_model_n_swa(model_tgt) == 0) {
             if (params_base.swa_full) {
                 params_base.swa_full = false;
@@ -1786,16 +1913,40 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
 
             if (!params_base.cache_disk_path.empty()) {
-                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+                prompt_cache->lora_disk = params_base.lora_adapters;
 
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
 
-                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
-                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
-                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
+                server_prompt_cache_disk_params disk_params;
+                disk_params.dir           = params_base.cache_disk_path;
+                disk_params.compat        = server_prompt_cache_disk_compat(params_base);
+                disk_params.limit_size    = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+                disk_params.ram_mib       = params_base.cache_disk_ram_mib;
+                disk_params.min_tokens    = params_base.cache_disk_min_tokens;
+                disk_params.idle_seconds  = params_base.cache_disk_idle_seconds;
+                disk_params.io_threads    = params_base.cache_disk_io_threads;
+                disk_params.min_free_mib  = params_base.cache_disk_min_free_mib;
+                disk_params.ttl_seconds   = params_base.cache_disk_ttl_seconds;
+                disk_params.has_mtmd      = mctx != nullptr;
+
+                // M7: parsed pool spec, all vars unset leaves it empty and the
+                // legacy no-permit path is preserved
+                if (!params_base.kv_cpu_range.empty()) {
+                    bool mask[GGML_MAX_N_THREADS] = {false};
+                    if (kv_parse_range_local(params_base.kv_cpu_range, mask)) {
+                        for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+                            if (mask[i]) {
+                                disk_params.kv_cpus.push_back(i);
+                            }
+                        }
+                    }
+                }
+                disk_params.kv_strict = params_base.kv_cpu_strict == "1";
+                if (!params_base.kv_threads.empty()) {
+                    disk_params.kv_threads = (int) strtol(params_base.kv_threads.c_str(), nullptr, 10);
+                }
+
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(disk_params);
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -1806,9 +1957,11 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
-        if (params_base.n_ctx_checkpoints > 0) {
+        if (params_base.n_ctx_checkpoints > 0 && prompt_checkpoint_storage_lossless) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+        } else if (params_base.n_ctx_checkpoints > 0) {
+            SRV_TRC("%s", "context checkpoint boundaries enabled, snapshot storage disabled\n");
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -1848,6 +2001,59 @@ private:
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
+        });
+        queue_tasks.on_idle([this]() {
+            sweep_prompt_cache_to_disk();
+        });
+        if (server_kv_new_config(params_base)) {
+            // the idle tick starves under continuous task traffic (e.g. /metrics scrapes):
+            // the tick trigger checks inference activity every iteration instead
+            queue_tasks.on_tick([this]() {
+                sweep_prompt_cache_to_disk();
+            });
+
+            // a handoff completion clears the claim gate, retry the tasks it deferred:
+            // no slot release event will come for an idle slot
+            if (prompt_cache && prompt_cache->disk) {
+                prompt_cache->disk->handoff_done = [this] {
+                    queue_tasks.pop_deferred_tasks(-1);
+                };
+            }
+        }
+        queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
+            // the router handed the session ownership to another session: publish the
+            // idle slots' state to the prompt cache, then clear the slots for the
+            // incoming one; the caller holds mutex_tasks
+            if (!ctx_tgt) {
+                return; // the context is gone (sleeping), nothing to reset
+            }
+            // M7: a handoff extraction is publishing these prompts, the loop-thread saves
+            // would race the worker on the prompt cache; the handoff and the next dispatch
+            // cover the state
+            const bool handoff_in_flight = prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0;
+
+            bool saved = false;
+            for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    continue;
+                }
+                // an incoming task may reach the slots before the reset command does: skip the
+                // slots a task already touched, their state belongs to the new session
+                if (slot.t_last_used >= t_reset_us) {
+                    continue;
+                }
+                if (!handoff_in_flight && prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    saved = true;
+                }
+                // without a unified KV cache clearing a slot frees no reusable room, [TAG_IDLE_SLOT_CLEAR]
+                if (params_base.kv_unified && !handoff_in_flight) {
+                    slot.prompt_clear();
+                }
+            }
+            // one publish for all saved slots
+            if (saved) {
+                prompt_cache->update();
+            }
         });
 
         metrics.init();
@@ -2981,6 +3187,10 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        if (!prompt_checkpoint_storage_lossless) {
+            return;
+        }
+
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -3304,6 +3514,13 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    // M7: a handoff extraction is in flight, defer the dispatch so the
+                    // context is not mutated while the worker reads it (rev E 3.8)
+                    if (prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
@@ -4179,7 +4396,10 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // with the deferred sampling of chunked prefill, a slot can reach
+                // pre_decode before its first token was sampled - no anchor to
+                // draft from yet, skip this iteration
+                if (n_draft_max > 0 && slot.sampled != LLAMA_TOKEN_NULL) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -4892,6 +5112,22 @@ private:
                         if (!is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
+
+                        // LLAMA_NO_MIDPROMPT_CKPT=1: skip ALL mid-prompt checkpoints.
+                        // llama_state_seq_get_data_ext drains the whole scheduler
+                        // pipeline, so every mid-prompt checkpoint serializes the
+                        // prefill rounds (measured 0.7-2.1 s per checkpoint on 8-GPU
+                        // -sm tensor, the drain tagged via LLAMA_SYNC_TRACE). The
+                        // near-prompt-end checkpoint is preserved - it is the one
+                        // that enables decode-time rollback. Mid-prompt checkpoints
+                        // only speed up partial prompt-cache reuse across requests.
+                        static const bool no_mid_ckpt = []() {
+                            const char * env = getenv("LLAMA_NO_MIDPROMPT_CKPT");
+                            return env && atoi(env) != 0;
+                        }();
+                        if (no_mid_ckpt && !near_prompt_end) {
+                            do_checkpoint = false;
+                        }
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -4916,7 +5152,11 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
+                        const int64_t t_ckpt0 = server_kv_trace() ? ggml_time_us() : 0;
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        if (server_kv_trace()) {
+                            SLT_DBG(slot, "__KV_TRACE__ create_checkpoint us=%lld\n", (long long) (ggml_time_us() - t_ckpt0));
+                        }
                     }
                 }
 
@@ -4925,6 +5165,41 @@ private:
                 }
             });
         }
+    }
+
+    // off is where the rendered sub-batch starts in the server batch
+    bool reserve_prompt_graph(int32_t off) {
+        static const bool enabled = []() {
+            const char * value = getenv("LLAMA_DSPARK_PROMPT_RESERVE");
+            return value == nullptr || atoi(value) != 0;
+        }();
+        if (!enabled || !spec || slots.size() != 1 || llama_n_seq_max(ctx_tgt) != 1 ||
+                params_base.split_mode != LLAMA_SPLIT_MODE_LAYER || llama_model_n_devices(model_tgt) < 2 ||
+                batch.has_embd() || batch.view.size() == 0 || batch.tokens[off].pos[0] != 0 ||
+                batch.view.size() <= (int32_t) llama_n_ubatch(ctx_tgt) || !batch.tokens.front().is_prompt) {
+            return true;
+        }
+        const auto & types = params_base.speculative.types;
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) == types.end() ||
+                std::any_of(types.begin(), types.end(), [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; })) {
+            return true;
+        }
+        const auto & slot = slots.front();
+        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.need_embd() ||
+                slot.task->tokens.has_mtmd || !slot.lora.empty() || !llama_get_memory(ctx_tgt)) {
+            return true;
+        }
+
+        const int64_t start_us = ggml_time_us();
+        const uint32_t n_tokens = std::min(llama_n_ctx(ctx_tgt), llama_n_ubatch(ctx_tgt));
+        const uint32_t n_outputs = std::min(n_tokens, (uint32_t) params_base.n_outputs_max);
+        SLT_INF(slot, "DSpark prompt reserve begin: tokens=%u, outputs=%u, explicit synchronize\n", n_tokens, n_outputs);
+        llama_synchronize(ctx_tgt);
+        llama_sched_reserve(ctx_tgt);
+        const bool ok = llama_graph_reserve(ctx_tgt, n_tokens, 1, n_outputs) != nullptr;
+        SLT_INF(slot, "DSpark prompt reserve end: ok=%d, %.3f ms including synchronization\n", ok,
+                (ggml_time_us() - start_us) / 1000.0);
+        return ok;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -5096,7 +5371,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = reserve_prompt_graph(off) ? llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get()) : -2;
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5456,11 +5731,16 @@ private:
 
                 result.tok          = ids[i];
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-                result.prob         = 1.0f; // set later
+                result.prob         = 1.0f;
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                if (slot.task->params.sampling.n_probs > 0 && i < spec_i_batch.size()) {
+                    // Each accepted token was sampled from its own logits row of the
+                    // verify batch, still resident until the next decode. The sampler
+                    // candidates only describe the LAST position, so post-sampling
+                    // probabilities are exact for the final token only and the earlier
+                    // ones fall back to the model distribution at their row.
+                    const bool post = slot.task->params.post_sampling_probs && i + 1 == ids.size();
+                    populate_token_probs(slot, result, post, params_base.special, spec_i_batch[i]);
                 }
 
                 slot.stats.n_gen += 1;
@@ -5527,6 +5807,8 @@ private:
     // has_output is computed by the caller, which also already synchronized the context if it is set
     void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
         metrics.n_decode++;
+        // n_reused is cumulative since the context was created, nothing resets it server-side
+        metrics.n_graph_reused = (uint64_t) std::max(0, llama_perf_context(ctx_tgt).n_reused);
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
                 metrics.n_busy_slots++;
@@ -5704,7 +5986,8 @@ struct server_res_generator : server_res_spipe {
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
-        if (!bypass_sleep) {
+        // wake the queue whenever it is actually sleeping, e.g. after a router-forced sleep
+        if (sleep_idle_seconds >= 0 || queue_tasks.is_sleeping()) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
         }

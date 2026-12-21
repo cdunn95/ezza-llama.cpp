@@ -10,6 +10,8 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-models.h"
+#include "server-router-cmd.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -19,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <random>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <limits>
@@ -2511,12 +2514,271 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                 shutdown_handler(0);
                 break;
             }
+            if (line.find(CMD_ROUTER_TO_CHILD_SLEEP) != std::string::npos) {
+                if (server_run_sleep_command_handler()) {
+                    SRV_INF("%s", "sleep command received from the router\n");
+                }
+            }
+            if (line.find(CMD_ROUTER_TO_CHILD_SLOT_RESET) != std::string::npos) {
+                if (server_run_slot_reset_command_handler()) {
+                    SRV_INF("%s", "slot-reset command received from the router\n");
+                }
+            }
         }
         if (eof) {
             SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
             exit(1);
         }
     });
+}
+
+// pure decision functions shared with the component test, defined here so the test
+// binary (which links server-context only) can use them
+std::string server_replica_key(const std::string & name, int replica_id) {
+    return name + "#" + std::to_string(replica_id);
+}
+
+std::string server_session_key_of(const std::string & raw) {
+    if (raw.empty()) {
+        return "";
+    }
+    // the value is untrusted: length-limit it, then hash; only the hash is stored or logged
+    const std::string limited = raw.substr(0, 256);
+    return hash_sha256_hex(limited.data(), limited.size()).substr(0, 16);
+}
+
+int server_place_replica(const std::vector<replica_t> & replicas,
+                         const std::vector<std::string> & occupied_devices,
+                         int dupe_max, size_t n_loaded,
+                         const std::vector<int> & excluded, const std::string & own_device) {
+    // 1. unassigned idle replica, id order, skip the ones holding a reservation
+    for (const auto & rep : replicas) {
+        if (rep.owner_hash.empty() && rep.req_count == 0 && rep.is_ready_or_sleep()) {
+            return rep.id;
+        }
+    }
+    // 2. spawn up to dupe_max on a replica whose device is free
+    if ((size_t) n_loaded < (size_t) std::max(dupe_max, 1)) {
+        for (const auto & rep : replicas) {
+            if (rep.status != SERVER_MODEL_STATUS_UNLOADED) {
+                continue;
+            }
+            if (std::find(excluded.begin(), excluded.end(), rep.id) != excluded.end()) {
+                continue; // an in-flight load or a queued waiter already holds it
+            }
+            // the device card anchors the first instance only: once an instance of this model
+            // exists, a new replica goes to an unoccupied pool device instead
+            if (n_loaded > 0 && !own_device.empty() && rep.device == own_device) {
+                continue;
+            }
+            if (rep.device.empty() || std::find(occupied_devices.begin(), occupied_devices.end(), rep.device) == occupied_devices.end()) {
+                return rep.id;
+            }
+        }
+    }
+    return -1;
+}
+
+// effective dupe candidate set: the model device as the implicit first entry, then the pool, deduped in order
+std::vector<std::string> server_effective_dupe_devices(const std::string & own_device,
+                                                       const std::vector<std::string> & dupe_devices) {
+    std::vector<std::string> effective;
+    std::set<std::string> seen;
+    if (!own_device.empty() && seen.insert(own_device).second) {
+        effective.push_back(own_device);
+    }
+    for (const auto & dev : dupe_devices) {
+        if (seen.insert(dev).second) {
+            effective.push_back(dev);
+        }
+    }
+    return effective;
+}
+
+// rule-(a): no explicit max -> one instance per effective device.
+// rule-(b): explicit max above the effective set with a pool and n_parallel<=1 -> throw.
+int server_resolve_dupe_max(bool max_specified, int max_value,
+                            const std::vector<std::string> & effective_devices,
+                            bool pool_present, int n_parallel, const std::string & model_name) {
+    if (!max_specified) {
+        return (int) std::max<size_t>(1, effective_devices.size());
+    }
+    if (pool_present && (size_t) max_value > effective_devices.size() && n_parallel <= 1) {
+        throw std::runtime_error("model '" + model_name + "': model-dupe-max " + std::to_string(max_value)
+                + " exceeds the effective device set of " + std::to_string(effective_devices.size())
+                + " (model device + model-dupe-device), lower the max, add devices, or raise --parallel above 1");
+    }
+    return max_value;
+}
+
+int server_pick_victim_order(const std::vector<victim_candidate_t> & candidates) {
+    int best = -1;
+    for (size_t i = 0; i < candidates.size(); i++) {
+        const auto & c = candidates[i];
+        if (c.req_count != 0 || !c.ready_or_sleep || c.stopping || c.queued) {
+            continue;
+        }
+        if (best < 0) {
+            best = (int) i;
+            continue;
+        }
+        const auto & b = candidates[best];
+        // class A (unowned) before class B (owned), LRU within each class
+        if (c.owned != b.owned) {
+            if (!c.owned) {
+                best = (int) i;
+            }
+        } else if (c.last_used < b.last_used) {
+            best = (int) i;
+        }
+    }
+    return best;
+}
+
+bool server_replica_dormant(int64_t last_active, int req_count, int64_t now_ms, int64_t dormant_ms) {
+    return req_count == 0 && now_ms - last_active > dormant_ms;
+}
+
+bool server_victim_device_holds(const std::string & rep_device, const std::vector<std::string> & devices) {
+    if (rep_device.empty()) {
+        return false;
+    }
+    // a device list holds memory on every member: any member in the deficit set qualifies
+    for (const auto & dev : string_split<std::string>(rep_device, ',')) {
+        if (std::find(devices.begin(), devices.end(), dev) != devices.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool server_queue_protected(const std::vector<server_queue_entry_ref> & queue, const std::string & model_id, int replica_id) {
+    for (const auto & e : queue) {
+        if (e.model_id != model_id) {
+            continue;
+        }
+        if (e.replica_id == replica_id || e.replica_id == -1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string server_pool_device_select(
+        const std::vector<std::string> & pool,
+        const std::vector<std::string> & occupied,
+        const std::string & preferred,
+        const std::function<bool (const std::string &)> & accommodates,
+        const std::function<bool (const std::string &)> & measurable) {
+    const auto is_free = [&occupied](const std::string & dev) {
+        return std::find(occupied.begin(), occupied.end(), dev) == occupied.end();
+    };
+    const auto in_pool = [&pool](const std::string & dev) {
+        return std::find(pool.begin(), pool.end(), dev) != pool.end();
+    };
+    if (!preferred.empty() && is_free(preferred) && in_pool(preferred)) {
+        return preferred;
+    }
+    for (const auto & dev : pool) {
+        if (is_free(dev) && accommodates(dev)) {
+            return dev;
+        }
+    }
+    // the fallback ignores memory, but a device whose memory cannot be probed would fail
+    // admission later: keep it out of the selection
+    for (const auto & dev : pool) {
+        if (is_free(dev) && measurable(dev)) {
+            return dev;
+        }
+    }
+    return "";
+}
+
+std::map<std::string, size_t> server_memory_deficit(
+        const std::vector<std::pair<std::string, size_t>> & rows,
+        const std::string & target_device,
+        const std::function<int64_t (const std::string &)> & available,
+        const std::function<int64_t (const std::string &)> & probe,
+        int64_t margin) {
+    std::map<std::string, size_t> res;
+    if (!target_device.empty()) {
+        // a designated replica loads entirely on it: check the summed footprint projected on it,
+        // a device that never reported is probed, an unprobeable one stays unchecked.
+        // a device list is checked member-wise: every member must fit, a member with a measured
+        // row uses its own value, a split model holds only a shard per member
+        int64_t estimate = 0;
+        for (const auto & [name, self] : rows) {
+            estimate += (int64_t) self;
+        }
+        const auto members = string_split<std::string>(target_device, ',');
+        for (const auto & dev : members) {
+            int64_t avail = available(dev);
+            if (avail == INT64_MAX) {
+                avail = probe(dev);
+            }
+            if (avail == INT64_MAX) {
+                continue;
+            }
+            int64_t need = estimate;
+            if (members.size() > 1) {
+                for (const auto & [name, self] : rows) {
+                    if (name == dev) {
+                        need = (int64_t) self;
+                        break;
+                    }
+                }
+            }
+            if (need > avail - margin) {
+                res[dev] = (size_t) (need - std::max<int64_t>(0, avail - margin));
+            }
+        }
+        return res;
+    }
+    // no designated device: evaluate every row that has an availability entry
+    for (const auto & [name, self] : rows) {
+        const int64_t avail = available(name);
+        if (avail == INT64_MAX) {
+            continue;
+        }
+        if ((int64_t) self > avail - margin) {
+            res[name] = (size_t) ((int64_t) self - std::max<int64_t>(0, avail - margin));
+        }
+    }
+    return res;
+}
+
+static std::mutex g_sleep_command_mtx;
+static std::function<void()> g_sleep_command_handler;
+
+void server_set_sleep_command_handler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lk(g_sleep_command_mtx);
+    g_sleep_command_handler = std::move(handler);
+}
+
+bool server_run_sleep_command_handler() {
+    std::lock_guard<std::mutex> lk(g_sleep_command_mtx);
+    if (!g_sleep_command_handler) {
+        return false;
+    }
+    g_sleep_command_handler();
+    return true;
+}
+
+static std::mutex g_slot_reset_command_mtx;
+static std::function<void()> g_slot_reset_command_handler;
+
+void server_set_slot_reset_command_handler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lk(g_slot_reset_command_mtx);
+    g_slot_reset_command_handler = std::move(handler);
+}
+
+bool server_run_slot_reset_command_handler() {
+    std::lock_guard<std::mutex> lk(g_slot_reset_command_mtx);
+    if (!g_slot_reset_command_handler) {
+        return false;
+    }
+    g_slot_reset_command_handler();
+    return true;
 }
 
 void server_role::notify_to_router(const std::string & state, const json & payload) {

@@ -1710,6 +1710,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Tokens whose KV cells were freed by preemption and must be recomputed",
             (double) metrics.n_kv_preempted_tokens
         }, {
+            "n_graph_reused_total",
+            "Total number of times a ggml compute graph was reused",
+            (double) metrics.n_graph_reused
+        }, {
             "spec_decode_num_draft_tokens_total",
             "Speculative: Total draft tokens generated",
             (double) metrics.n_draft_tokens
@@ -1749,6 +1753,22 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_evictions_total",
             "Disk prompt cache: Number of files removed to stay under the size limit",
             (double) cache_disk.n_evictions
+        }, {
+            "prompt_cache_disk_drops_total",
+            "Disk prompt cache: Number of writes dropped by the bounded write queue",
+            (double) cache_disk.n_writes_dropped
+        }, {
+            "prompt_cache_disk_deferrals_total",
+            "Disk prompt cache: Number of writes deferred by the permit capacity, re-queued not lost",
+            (double) cache_disk.n_writes_deferred
+        }, {
+            "prompt_cache_disk_crc_errors_total",
+            "Disk prompt cache: Number of file sections rejected by the CRC",
+            (double) cache_disk.n_crc_errors
+        }, {
+            "prompt_cache_disk_writes_dedup_total",
+            "Disk prompt cache: Number of writes skipped because an identical state is committed",
+            (double) cache_disk.n_writes_dedup
         },
     };
 

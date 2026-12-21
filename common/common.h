@@ -379,6 +379,12 @@ struct common_params_speculative_draft {
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
+    // -sm tensor: GPUs per TP group for the DRAFT model, independent of the target's.
+    // A draft is small and runs one forward per drafted token, so the target's topology
+    // is rarely the right one for it. 0 keeps the draft in a single TP group over its
+    // own devices, which is what a 0.4 GB drafter wants next to a 40 GB target.
+    int32_t tensor_parallel_size = 0;
+
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 };
 
@@ -520,6 +526,7 @@ struct common_params {
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
+    int32_t tensor_parallel_size = 0; // -sm tensor: GPUs per TP group. Rest form pipeline stages. 0 = single TP group
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
 
@@ -688,8 +695,21 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
-    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
-    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    int32_t   cache_disk_max_size_mib = -1;  // -1 = no limit
+    size_t    cache_disk_ram_mib      = 512; // staging budget of the disk write queue, per process
+    size_t    cache_disk_min_tokens   = 64;  // prompts with fewer tokens are not saved to disk
+    int       cache_disk_idle_seconds = 30;  // disk writer idle gate, 0 = write immediately
+    int       cache_disk_io_threads   = 1;   // disk writer threads, 1..8
+    bool      cache_save_on_unload    = true; // alias of the sleep gate at this baseline
+    bool      cache_save_on_sleep     = true;
+    bool      cache_save_on_exit      = true;
+    size_t    cache_disk_min_free_mib = 0;   // skip the disk write below this free space, 0 = off
+    int       cache_disk_ttl_seconds  = 0;   // delete disk cache files older than this, 0 = off
+
+    // KV persistence-worker coordination (bare env names are authoritative)
+    std::string kv_cpu_range;                // KV_CPU_RANGE: CPU pool for persistence workers, empty = unset
+    std::string kv_cpu_strict;               // KV_CPU_STRICT: "0"/"1", empty = unset
+    std::string kv_threads;                  // KV_THREADS: global active-worker cap, empty = unset
 
     // llama-connect params
     bool        server_connect      = false;
@@ -755,6 +775,20 @@ struct common_params {
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
     std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
+
+    // router model duplication (session-affine replicas)
+    std::string model_dupe_device      = "";       // comma-separated, ordered, per replica
+    int         model_dupe_max         = 1;        // max replicas of one model (1 = disabled)
+    int         model_dupe_min         = 0;        // min replicas kept loaded (0 = on demand)
+    bool        model_dupe_affinity    = true;
+    std::string model_dupe_eviction    = "lru";
+    int         model_dupe_queue_timeout = 0;      // seconds, 0 = no timeout
+    int         max_concurrent_loads    = 3;       // router-wide, in-flight model loads, 0 = unlimited
+    std::string model_dupe_session_header = "x-conversation-id";
+    int         model_dupe_affinity_ttl   = -1;    // seconds, -1 = disabled
+    int         model_dupe_sleep_idle_seconds = -1;// router-side, per replica
+    std::string model_dupe_cpu_range       = "";   // per-replica CPU affinity
+    std::string model_dupe_cpu_range_batch = "";
 
     bool log_json = false;
 

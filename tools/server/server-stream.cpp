@@ -1,4 +1,5 @@
 #include "server-stream.h"
+#include "hash/hash.h"
 #include "server-common.h"
 #include "server-http.h"
 #include "server-queue.h"
@@ -257,6 +258,12 @@ void stream_session_manager::evict(const std::string & conversation_id) {
     s->finalize();
 }
 
+// log fingerprint, same shape as the router session key: the raw id is never logged
+static std::string conv_id_log_key(const std::string & raw) {
+    const std::string limited = raw.substr(0, 256);
+    return hash_sha256_hex(limited.data(), limited.size()).substr(0, 16);
+}
+
 void stream_session_manager::evict_and_cancel(const std::string & conversation_id) {
     stream_session_ptr s;
     {
@@ -266,10 +273,10 @@ void stream_session_manager::evict_and_cancel(const std::string & conversation_i
             std::string live;
             for (const auto & kv : sessions) {
                 if (!live.empty()) live += ", ";
-                live += kv.first;
+                live += conv_id_log_key(kv.first);
             }
             SRV_WRN("stop on unknown stream session, conv_id=%s matched nothing, %zu live: [%s]\n",
-                    conversation_id.c_str(), sessions.size(), live.c_str());
+                    conv_id_log_key(conversation_id).c_str(), sessions.size(), live.c_str());
             return;
         }
         s = it->second;
@@ -535,7 +542,7 @@ server_http_context::handler_t server_stream_make_delete_handler() {
         if (conv_id.empty()) {
             return make_error_response(400, "Missing conversation id in path", ERROR_TYPE_INVALID_REQUEST);
         }
-        SRV_TRC("DELETE /v1/stream conv_id=%s -> evict_and_cancel\n", conv_id.c_str());
+        SRV_TRC("DELETE /v1/stream conv_id=%s len=%zu -> evict_and_cancel\n", conv_id_log_key(conv_id).c_str(), conv_id.size());
         g_stream_sessions.evict_and_cancel(conv_id);
         auto res = std::make_unique<server_http_res>();
         res->status = 204;
@@ -565,7 +572,7 @@ std::string server_stream_conv_id_from_headers(const std::map<std::string, std::
 
 static stream_pipe_producer * server_stream_create_spipe(const std::map<std::string, std::string> & headers) {
     std::string conversation_id = server_stream_conv_id_from_headers(headers);
-    SRV_TRC("conv_id=%s (empty=%d)\n", conversation_id.c_str(), conversation_id.empty() ? 1 : 0);
+    SRV_TRC("conv_id=%s len=%zu (empty=%d)\n", conv_id_log_key(conversation_id).c_str(), conversation_id.size(), conversation_id.empty() ? 1 : 0);
     if (conversation_id.empty()) {
         return nullptr;
     }

@@ -1,0 +1,240 @@
+#pragma once
+
+#include "server-slot-sched.h"
+
+#include "file-lock.h"
+#include "server-kv-permit.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+// persistent prompt cache tier on disk: the states dropped from the RAM cache are saved there
+// and loaded back when needed, also after a restart
+
+struct server_prompt_cache_disk_params {
+    std::string dir;
+    std::string compat; // 16 hex chars, changes when the saved states can no longer be used
+
+    size_t limit_size   = 0;   // in bytes, 0 = no limit
+    size_t ram_mib      = 512; // staging budget of the write queue, per process
+    size_t min_tokens   = 64;  // prompts with fewer tokens are not saved
+    int    idle_seconds = 30;  // the writer waits this long after queueing a job, 0 = write immediately
+    int    io_threads   = 1;   // writer threads sharing one queue, 1..8
+    size_t min_free_mib = 0;   // skip the write when the free disk space is below this, 0 = off
+    int    ttl_seconds  = 0;   // delete files older than this, 0 = off
+
+    bool has_mtmd = false;
+
+    // M7 permit coordination (rev E 3.5), parsed at the server-context setup
+    std::vector<int> kv_cpus; // sorted CPUs of KV_CPU_RANGE, empty when unset
+    bool kv_strict = false;
+    int  kv_threads = 0;      // P, 0 = unset
+};
+
+// one file per prompt in a flat directory: {compat}-{prompt hash}.cache
+// file: header | tokens | state | draft state | checkpoints
+
+struct server_cache_disk_header {
+    uint32_t magic   = 0x48434143; // "CACH"
+    uint32_t version = 3; // to be increased when the file format changes
+
+    uint64_t n_tokens      = 0;
+    uint64_t n_checkpoints = 0;
+
+    // in bytes
+    uint64_t size_tokens      = 0; // server_tokens::serialize()
+    uint64_t size_main        = 0;
+    uint64_t size_drft        = 0;
+    uint64_t size_checkpoints = 0; // headers included
+
+    // CRC32 of the sections in file order
+    uint32_t crc_tokens      = 0;
+    uint32_t crc_main        = 0;
+    uint32_t crc_drft        = 0;
+    uint32_t crc_checkpoints = 0;
+};
+static_assert(sizeof(server_cache_disk_header) == 72, "unexpected header size");
+
+struct server_cache_disk_checkpoint {
+    int64_t n_tokens = 0;
+    int32_t pos_min  = 0;
+    int32_t pos_max  = 0;
+
+    // in bytes
+    uint64_t size_tgt  = 0;
+    uint64_t size_dft  = 0;
+    uint64_t size_spec = 0;
+};
+static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
+
+struct server_prompt_cache_disk_entry {
+    std::string name;
+
+    size_t size = 0; // in bytes
+    std::filesystem::file_time_type t_used;
+
+    // empty for the files of another compat id, such files only count in the size limit
+    server_tokens tokens;
+
+    // content fingerprint of the committed file, for duplicate-write prevention.
+    // fp_valid is false for entries scanned from the directory, their state is not read
+    bool     fp_valid       = false;
+    uint32_t fp_tokens      = 0;
+    uint32_t fp_main        = 0;
+    uint32_t fp_drft        = 0;
+    uint32_t fp_checkpoints = 0;
+};
+
+struct server_prompt_cache_disk {
+    explicit server_prompt_cache_disk(const server_prompt_cache_disk_params & params);
+    ~server_prompt_cache_disk();
+
+    // the files as of the last scan, another server can change them at any time
+    const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
+
+    size_t size() const;
+
+    server_prompt_cache_disk_stats get_stats() const;
+
+    // stage the state for the writer thread, the state data is shared, never copied
+    // returns false when the state is skipped or the queue is over the staging budget
+    bool save(server_prompt_cache_state & state);
+    bool save(server_prompt_cache_state && state);
+
+    // loads the saved prompt that shares the longest prefix with the tokens
+    // n_prefix_min: the saved prompt must share more tokens than this
+    // n_tokens_max: longer saved prompts are skipped
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state);
+
+    // waits until the queued writes are done, the cache stays usable
+    void flush();
+
+    // true when the cache saw no activity for idle_seconds, <= 0 = always true
+    bool is_idle(int idle_seconds) const;
+
+    // true when a file of these exact tokens is already committed
+    bool is_committed(const server_tokens & tokens) const;
+
+    // waits for the writer threads to finish the queued writes, the cache is not usable after this
+    void drain();
+
+    // M7 handoff: the sweep hands the extraction + staging to a writer thread so the
+    // serving thread never runs it, the claim is taken synchronously at enqueue
+    // (rev E 3.8). Returns false when a sleep/exit cancel is in progress
+    bool queue_handoff(std::function<void()> fn);
+
+    // handoffs queued + running, the dispatch defers while it is > 0
+    int handoffs_in_flight() const { return n_handoffs_in_flight.load(); }
+
+    // fires when a handoff clears its claim, the queue retries the tasks the
+    // claim gate deferred, no slot release event comes for an idle slot
+    std::function<void()> handoff_done;
+
+    // sleep/exit: refuse new handoffs, the queued ones are dropped and the sync save
+    // loop covers them, waits for the running ones to finish
+    void cancel_handoffs();
+
+private:
+    struct write_job {
+        std::string name;
+        size_t size_file = 0;
+        server_cache_disk_header header;
+
+        std::vector<char> tokens_data;
+        // immutable shared ownership of the extracted snapshot, same pattern as the
+        // checkpoints: the writer keeps the buffers alive without a multi-GiB copy
+        std::shared_ptr<const common_state_data> main;
+        std::shared_ptr<const common_state_data> drft;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+
+        int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
+    };
+
+    using entry_list = std::list<server_prompt_cache_disk_entry>;
+
+    // reads the directory again, the caller must hold the mutex
+    void refresh();
+
+    // the prompts are compared by their tokens in RAM, no file is read
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+
+    // a file that cannot be read is removed
+    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+
+    entry_list::iterator remove(entry_list::iterator it);
+
+    // marks the entry as the most recently used one
+    void touch(entry_list::iterator it);
+
+    void writer_loop();
+
+    // runs one handoff on a permit, the claim is dropped after it, deferred when the
+    // permit capacity is unavailable at a sleep/exit
+    void run_handoff(std::function<void()> fn);
+
+    // round-robin over the permit slots, all are tried before parking on one so a
+    // contended slot does not head-of-line block the others (rev E 3.2)
+    bool acquire_permit(int & slot_out, bool blocking);
+
+    // budget eviction + ttl cleanup, one pass per drained batch, stale tmp files are handled by refresh()
+    void janitor();
+
+    // tmp write + fsync outside the lock, then prefix dedup + rename under the lock
+    void write_job_to_disk(write_job & job);
+
+    static bool check_min_free(const std::filesystem::path & dir, size_t min_free_mib);
+
+    server_prompt_cache_disk_params params;
+
+    std::filesystem::path dir;
+    std::string compat;
+    size_t limit_size;
+    size_t ram_budget;
+
+    entry_list entries; // oldest first
+
+    // files this process is reading, the janitor does not evict them
+    std::set<std::string> in_use;
+
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+
+    std::list<write_job> jobs_pending;
+    size_t jobs_pending_size = 0; // in bytes, bounded by ram_budget
+    size_t writing_size = 0; // in bytes, the jobs the writer threads are working on, their tmp files are on disk
+    std::atomic<int> n_writing = 0; // jobs a writer thread is working on
+    int64_t t_last_activity     = 0;
+    std::atomic<bool> stopping = false;
+
+    std::vector<std::thread> writers;
+
+    // M7 global persistence-worker cap, null when all KV placement vars are unset
+    std::unique_ptr<server_kv_permit_pool> permits;
+
+    std::list<std::function<void()>> handoffs; // M7 handoffs, one runs at a time
+    std::atomic<int> n_handoffs_in_flight = 0; // claim: queued + running handoffs
+    std::atomic<bool> handoff_cancel = false;  // sleep/exit, set before the drain
+    bool handoff_busy = false; // a handoff is running, guarded by the mutex
+    std::atomic<int> permit_slot_rr = 0;
+
+    // identities with a job in flight, save() refuses to queue a duplicate so only one
+    // job per identity is ever writing and renaming
+    std::set<std::string> names_writing;
+    std::atomic<uint64_t> next_tmp_serial { 0 };
+
+    common_file_lock lock;
+
+    server_prompt_cache_disk_stats stats;
+};
+
+// id of everything that makes a saved state unusable when it changes
+std::string server_prompt_cache_disk_compat(const common_params & params);

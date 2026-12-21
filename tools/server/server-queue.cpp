@@ -1,5 +1,6 @@
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-router-cmd.h"
 
 #include "log.h"
 
@@ -131,6 +132,8 @@ void server_queue::release_inflight() {
 }
 
 void server_queue::terminate() {
+    server_set_sleep_command_handler(nullptr);
+    server_set_slot_reset_command_handler(nullptr);
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
     condition_tasks.notify_all();
@@ -279,6 +282,19 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     time_last_task = ggml_time_ms();
 
+    // router-forced sleep: wake the loop if it is sleeping and reset the idle timer
+    server_set_sleep_command_handler([this]() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        time_last_task    = ggml_time_ms();
+        req_stop_sleeping = true;
+        condition_tasks.notify_all();
+    });
+
+    // router-forced slot reset: handled on the loop thread, below
+    server_set_slot_reset_command_handler([this]() {
+        request_slot_reset();
+    });
+
     // spawn the worker thread used by yield_to_queue()
     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");
     worker.stop     = false;
@@ -302,6 +318,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             break; // terminate
         }
 
+        {
+            // ownership handoff from the router: run on this thread, like the sleep callbacks
+            std::unique_lock<std::mutex> lock(mutex_tasks);
+            if (req_slot_reset) {
+                req_slot_reset = false;
+                if (callback_slot_reset) {
+                    callback_slot_reset(t_slot_reset_req_us);
+                }
+            }
+        }
+
         // all tasks in the current loop is processed, slots data is now ready
         QUE_DBG("%s", "update slots\n");
 
@@ -316,10 +343,16 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             time_last_task = std::min(now, time_last_task + (now - t_update_slots));
         }
 
+        // the tick runs every iteration, not only on the wait timeout: it must not starve
+        // under continuous task traffic
+        if (callback_tick) {
+            callback_tick();
+        }
+
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
+            if (!running || !queue_tasks.empty() || req_slot_reset) {
                 break; // go back to process new tasks or terminate
             }
 
@@ -352,10 +385,19 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || req_slot_reset);
                 });
                 if (res) {
                     break; // new task arrived or terminate
+                }
+                // idle tick on the loop thread, the lock is retaken at the top of the loop
+                lock.unlock();
+                if (callback_idle) {
+                    const int64_t t_idle0 = server_kv_trace() ? ggml_time_us() : 0;
+                    callback_idle();
+                    if (server_kv_trace()) {
+                        SRV_DBG("__KV_TRACE__ idle callback us=%lld\n", (long long) (ggml_time_us() - t_idle0));
+                    }
                 }
                 // otherwise, loop again to check sleeping condition
             }

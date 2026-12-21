@@ -20,6 +20,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -2163,11 +2164,53 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
+    mparams.tensor_parallel_size = params.tensor_parallel_size;
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+
+    // Carry the DSpark output-layout choice with this model load. A process-wide
+    // environment variable can be overwritten while another model is loading.
+    static constexpr const char * tensor_mirror_output_key = "mxxm.tensor_mirror_output";
+    const bool tensor_mirror_output =
+        std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+
+    // Target-side repacking changes the verification rounding enough to lower
+    // DSpark acceptance on gfx906. The draft already loads without extra buffer
+    // types, so keep the target unrepacked too unless explicitly requested.
+    const char * dspark_target_repack = std::getenv("LLAMA_DSPARK_TARGET_REPACK");
+    if (tensor_mirror_output && (dspark_target_repack == nullptr || std::atoi(dspark_target_repack) == 0)) {
+        mparams.use_extra_bufts = false;
+    }
+
+    auto mirror_override = std::find_if(params.kv_overrides.begin(), params.kv_overrides.end(), [](const auto & entry) {
+        return std::strcmp(entry.key, tensor_mirror_output_key) == 0;
+    });
+    if (tensor_mirror_output) {
+        if (mirror_override == params.kv_overrides.end()) {
+            if (!params.kv_overrides.empty()) {
+                GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");
+                params.kv_overrides.pop_back();
+            }
+            llama_model_kv_override entry = {};
+            std::strcpy(entry.key, tensor_mirror_output_key);
+            params.kv_overrides.push_back(entry);
+            params.kv_overrides.emplace_back();
+            params.kv_overrides.back().key[0] = 0;
+            mirror_override = params.kv_overrides.end() - 2;
+        }
+        mirror_override->tag      = LLAMA_KV_OVERRIDE_TYPE_BOOL;
+        mirror_override->val_bool = true;
+    } else if (mirror_override != params.kv_overrides.end()) {
+        GGML_ASSERT(params.kv_overrides.back().key[0] == 0 && "KV overrides not terminated with empty key");
+        params.kv_overrides.erase(mirror_override);
+        if (params.kv_overrides.size() == 1) {
+            params.kv_overrides.clear();
+        }
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;

@@ -122,6 +122,8 @@ common_file_lock::status common_file_lock::try_lock() {
 }
 
 bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
+    std::lock_guard<std::mutex> lk(mtx);
+
     // the lock file is opened by try_lock, its parent must exist by then
     if (!lock_path.empty()) {
         std::error_code ec;
@@ -154,6 +156,7 @@ bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
 // the lock file is never deleted: another process could then create a fresh
 // file at the same path and lock that
 void common_file_lock::close() {
+    std::lock_guard<std::mutex> lk(mtx);
 #if defined(_WIN32)
     if (fd >= 0) {
         if (locked) {

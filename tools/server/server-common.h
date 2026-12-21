@@ -40,6 +40,16 @@ using json = common_json;
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+// timing probes for the persistence path, off unless LLAMA_KV_TRACE is set, the gate is
+// read once so the default cost is one bool load per probe site
+static inline bool server_kv_trace() {
+    static const bool on = []() {
+        const char * v = std::getenv("LLAMA_KV_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
 using raw_buffer = std::vector<uint8_t>;
 
 template <typename T>
@@ -542,6 +552,11 @@ struct server_prompt_cache_disk_stats {
     uint64_t t_save       = 0; // in microseconds
     uint64_t t_load       = 0; // in microseconds
 
+    uint64_t n_writes_dropped = 0; // write queue overflow, the prompt was not saved
+    uint64_t n_writes_deferred = 0; // permit capacity unavailable, the job is re-queued, not lost
+    uint64_t n_crc_errors     = 0; // file sections rejected by the CRC
+    uint64_t n_writes_dedup   = 0; // writes skipped, an identical state is already committed
+
     // current state of the directory, the files of other models included
     uint64_t n_files = 0;
     uint64_t size    = 0; // in bytes
@@ -583,8 +598,9 @@ struct server_metrics {
 
     uint64_t n_tokens_max = 0;
 
-    uint64_t n_decode     = 0;
-    uint64_t n_busy_slots = 0;
+    uint64_t n_decode       = 0;
+    uint64_t n_busy_slots   = 0;
+    uint64_t n_graph_reused = 0;
 
     uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
     uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
@@ -843,6 +859,8 @@ static inline server_role_type server_role_type_from_str(const std::string & str
 // lines on the child's stdin (router -> child) and stdout (child -> router),
 // see server_role::setup() and server_role::notify_to_router()
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
+#define CMD_ROUTER_TO_CHILD_SLEEP "cmd_router_to_child:sleep"
+#define CMD_ROUTER_TO_CHILD_SLOT_RESET "cmd_router_to_child:slot-reset"
 #define CMD_CHILD_TO_ROUTER_STATE "cmd_child_to_router:state:" // followed by json string
 
 // address a child binds to: the router may listen on 0.0.0.0, but reaches its children locally

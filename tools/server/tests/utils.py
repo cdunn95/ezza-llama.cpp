@@ -146,7 +146,8 @@ class ServerProcess:
     cache_ram: int | None = None
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
-    cache_disk_min_tokens: int | None = None
+    extra_env: dict[str, str] | None = None
+    debug_proxy_allow_private: bool = False # test-only: lets the CORS proxy reach local servers
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     no_kv_unified_preempt: bool = False
@@ -189,6 +190,10 @@ class ServerProcess:
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
         }
+        if self.extra_env:
+            env.update(self.extra_env)
+        if self.debug_proxy_allow_private:
+            env["LLAMA_SERVER_DEBUG_PROXY_ALLOW_PRIVATE"] = "1"
         if self.llama_cache is not None:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
@@ -357,8 +362,6 @@ class ServerProcess:
             server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_max_size is not None:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
-        if self.cache_disk_min_tokens is not None:
-            server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
