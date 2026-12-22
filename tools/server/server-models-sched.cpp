@@ -39,8 +39,9 @@ static int64_t model_cache_mib(const std::vector<std::string> & args, int64_t gl
 }
 
 // the host footprint of one replica: its measured host row plus its share of the divided
-// cache budget, 0 when unmeasured. The spawn divisor counts the new replica itself, so a
-// candidate is charged against live slots + 1
+// cache budget, computed independently so a device-resident model still pays the cache.
+// The spawn divisor counts the new replica itself, so a candidate is charged against
+// live slots + 1
 static int64_t host_charge_of(const std::optional<server_model_memory> & min,
         const std::vector<std::string> & args, int64_t global_cache_mib, size_t live_slots) {
     if (!min) {
@@ -52,8 +53,8 @@ static int64_t host_charge_of(const std::optional<server_model_memory> & min,
             self = (int64_t) d.self();
         }
     }
-    if (self <= 0) {
-        return 0;
+    if (self < 0) {
+        self = 0;
     }
     const int64_t mib = model_cache_mib(args, global_cache_mib);
     if (mib > 0) {
@@ -992,16 +993,22 @@ void server_models_sched::calibrate(const server_model_memory & mem, const std::
 void server_models_sched::reserve(const std::string & name, int replica_id, bool track_host) {
     auto it = models.mapping.find(name);
     const std::string key = server_replica_key(name, replica_id);
-    if (it == models.mapping.end() || held.count(key)) {
+    if (it == models.mapping.end()) {
         return;
     }
     if (track_host) {
-        // the in-flight host charge: MemAvailable does not see it until the child allocates
+        // the in-flight host charge: MemAvailable does not see it until the child allocates;
+        // refresh it even when the device charge already exists, the live slot count moved
         const int64_t hcharge = host_charge_of(it->second.memory.min, it->second.meta.args,
                 models.base_params.cache_ram_mib, count_running());
         if (hcharge > 0) {
             host_inflight[key] = (size_t) hcharge;
+        } else {
+            host_inflight.erase(key);
         }
+    }
+    if (held.count(key)) {
+        return;
     }
     const auto & info = it->second.memory;
     // prefer real usage over the estimate
@@ -1130,8 +1137,8 @@ int64_t server_models_sched::probe_available(const std::string & dev) const {
 
 bool server_models_sched::device_accommodates(const std::string & name, const std::string & device) const {
     auto it = models.mapping.find(name);
-    if (it == models.mapping.end() || !it->second.memory.min) {
-        return true; // unmeasured: nothing to check against, same as deficit()
+    if (it == models.mapping.end() || !memory_enabled() || !it->second.memory.min) {
+        return true; // unmeasured or VRAM accounting off: nothing to check against, same as deficit()
     }
     size_t estimate = 0;
     for (const auto & d : it->second.memory.min->devices) {
