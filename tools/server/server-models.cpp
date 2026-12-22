@@ -2272,19 +2272,17 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             // sleeping child keeps its cache. LLAMA_PERSISTENT_KV_RAM_MB is deliberately
             // NOT divided: it is the cumulative KV staging cap, each child registers it
             // against the shared global budget table
-            if (base_params.models_max > 0) {
-                size_t live_slots = 0;
-                for (const auto & inst : mapping) {
-                    for (const auto & other : inst.second.replicas) {
-                        if (other.is_running()) {
-                            live_slots++;
-                        }
+            size_t live_slots = 0;
+            for (const auto & inst : mapping) {
+                for (const auto & other : inst.second.replicas) {
+                    if (other.is_running()) {
+                        live_slots++;
                     }
                 }
-                const int bound = (int) live_slots;
-                scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", bound);
-                scale_child_arg_mib(child_args, "--cache-ram", bound);
             }
+            const int bound = (int) live_slots;
+            scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", bound);
+            scale_child_arg_mib(child_args, "--cache-ram", bound);
         }
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
