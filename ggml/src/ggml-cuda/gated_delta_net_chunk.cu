@@ -1,5 +1,9 @@
 #include "gated_delta_net_chunk.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
 
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
 

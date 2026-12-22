@@ -2481,6 +2481,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
+            const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+
             // Repacked weights: fuse the up/gate dot products in the MMV kernel
             // (both lanes share the same quantized input, and for MoE the same
             // expert lookup). Every width the narrow mat-vec serves, dense and

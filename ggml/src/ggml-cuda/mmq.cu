@@ -319,7 +319,7 @@ void ggml_cuda_mul_mat_q(
             const int64_t qs12 = src1->nb[2] / ts_src1;
             const int64_t qs13 = src1->nb[3] / ts_src1;
             if (!use_native_fp4 && ctx.mmq_workspace_cols_cap == 0) {
-                const int variant = 1 + (int) mmq_get_q8_1_ds_layout(src0->type);
+                const int variant = 1 + (int) mmq_get_q8_1_ds_layout(src0->type, cc);
                 src1_q8_1_ptr = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne10_padded,
                                                              qs11, qs12, qs13, workspace_nbytes(ne11),
                                                              src1_q8_1_hit, &cache_pressure);

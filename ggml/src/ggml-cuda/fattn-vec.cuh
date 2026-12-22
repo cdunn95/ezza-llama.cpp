@@ -316,7 +316,6 @@ static __global__ void flash_attn_ext_vec(
                         // keeps its full-width rows
                         sum += slope*__half2float(maskh[j*s31 + i_KQ]);
                     }
-                }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                 }

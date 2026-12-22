@@ -1,5 +1,9 @@
 #include "gated_delta_net_colthread.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
 
 // Column-per-thread gated delta net kernels, ported from castagna-veloce.
 // lane/row mapping and the reduction reproduce the chunked kernel's summation order,

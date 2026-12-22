@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
 #include "quantize-types.cuh"
 
 #include <cstdint>
@@ -13,10 +14,12 @@ static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE        == 0, "Ris
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE_GFX906 == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ)   == 0, "Risk of out-of-bounds access.");
 
-static inline mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
+static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -32,7 +35,9 @@ static inline mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) 
         case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
-            return MMQ_Q8_1_DS_LAYOUT_D2S6;
+            return (amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc))
+                ? MMQ_Q8_1_DS_LAYOUT_D4
+                : MMQ_Q8_1_DS_LAYOUT_D2S6;
         case GGML_TYPE_Q3_K:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_K:

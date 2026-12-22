@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "../mm.cuh"
 
 #if defined(GGML_USE_MUSA)
 

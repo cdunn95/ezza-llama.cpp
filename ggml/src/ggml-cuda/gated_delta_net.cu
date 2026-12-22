@@ -331,7 +331,9 @@ static void launch_gated_delta_net(
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream, bool prologue = false) {
-    if constexpr (!replay && !prologue) {
+    // the fork's colthread/chunk path is float-only and does not know replay or the prologue
+    if constexpr (!replay && std::is_same_v<T, float>) {
+        if (!prologue) {
             const int CS = KDA ? 16 : 64;
 
             if (launch_gated_delta_net_colthread<KDA, keep_rs_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
@@ -366,6 +368,7 @@ static void launch_gated_delta_net(
                     neqk1, rq3, scale, K, stream);
                 return;
             }
+        }
     }
 
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
