@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
 
@@ -24,6 +25,41 @@ static int64_t host_free_bytes() {
     }
     std::fclose(f);
     return kb < 0 ? -1 : kb * 1024;
+}
+
+// the effective --cache-ram of a model: a rendered preset argument wins over the router
+// global, the order the child parse resolves in
+static int64_t model_cache_mib(const std::vector<std::string> & args, int64_t global_mib) {
+    for (size_t i = 0; i + 1 < args.size(); i++) {
+        if (args[i] == "--cache-ram") {
+            return std::strtoll(args[i + 1].c_str(), nullptr, 10);
+        }
+    }
+    return global_mib;
+}
+
+// the host footprint of one replica: its measured host row plus its share of the divided
+// cache budget, 0 when unmeasured. The spawn divisor counts the new replica itself, so a
+// candidate is charged against live slots + 1
+static int64_t host_charge_of(const std::optional<server_model_memory> & min,
+        const std::vector<std::string> & args, int64_t global_cache_mib, size_t live_slots) {
+    if (!min) {
+        return 0;
+    }
+    int64_t self = 0;
+    for (const auto & d : min->devices) {
+        if (d.kind == "host") {
+            self = (int64_t) d.self();
+        }
+    }
+    if (self <= 0) {
+        return 0;
+    }
+    const int64_t mib = model_cache_mib(args, global_cache_mib);
+    if (mib > 0) {
+        self += (int64_t) mib * 1024 * 1024 / ((int64_t) live_slots + 1);
+    }
+    return self;
 }
 
 //
@@ -357,7 +393,7 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
         }
     }
 
-    if (memory_enabled() && limits_exceeded(lk, model_id, replica_id, /* verbose */ false)) {
+    if (limits_exceeded(lk, model_id, replica_id, /* verbose */ false)) {
         // a pool replica may be admitted on a free eligible destination: its admissibility
         // follows the destination device, not the unplaced state
         if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
@@ -600,10 +636,7 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
         log_admission_failed(lk, name, replica_id, "capacity");
         return true;
     }
-    if (!memory_enabled()) {
-        return false;
-    }
-    if (probe_blocked(name, replica_id)) {
+    if (memory_enabled() && probe_blocked(name, replica_id)) {
         // a failed memory query must not assert capacity: refuse the admission
         const auto & rep = models.mapping[name].replicas[replica_id];
         if (probe_warned.insert(name + "#" + rep.device).second) {
@@ -649,8 +682,8 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
 }
 
 void server_models_sched::make_room(const std::string & name, int replica_id) {
-    if (memory_enabled()) {
-        // the measure result decides what to unload
+    // the measure result decides what to unload, the host check needs the host row too
+    {
         std::unique_lock<std::mutex> lk(models.mutex);
         enqueue_measure(name, /* front */ true);
         auto measured = [this, &name]() {
@@ -671,7 +704,7 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
                 return;
             }
             // an unmeasurable designated device cannot be resolved by eviction
-            if (probe_blocked(name, replica_id)) {
+            if (memory_enabled() && probe_blocked(name, replica_id)) {
                 return;
             }
             const auto missing = deficit(name, replica_id);
@@ -742,21 +775,24 @@ void server_models_sched::on_spawned(std::unique_lock<std::mutex> & lk, const st
 void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const std::optional<server_model_memory> & memory) {
     check_lock(lk);
     if (!memory_enabled()) {
+        // the in-flight host charge must still clear: MemAvailable now covers the child
+        release(name, replica_id);
         return;
     }
     auto it = models.mapping.find(name);
     if (it == models.mapping.end()) {
+        release(name, replica_id);
         return;
     }
     if (!memory.has_value()) {
-        reserve(name, replica_id); // woke up from sleep
+        reserve(name, replica_id, /* track_host */ false); // woke up from sleep, the cache is still held
         return;
     }
     // use the real usage, not the estimate
     auto & info = it->second.memory;
     info.effective = memory;
-    release(name, replica_id);
-    reserve(name, replica_id);
+    release(name, replica_id); // release clears the in-flight host charge
+    reserve(name, replica_id, /* track_host */ false);
     calibrate(*memory, server_replica_key(name, replica_id));
     if (info.status == SERVER_MODEL_MEMORY_FAILED && info.n_attempts < 2) {
         // the model was maybe not downloaded at measure time, retry
@@ -791,9 +827,6 @@ bool server_models_sched::is_measuring(std::unique_lock<std::mutex> & lk) {
 }
 
 void server_models_sched::enqueue_measure(const std::string & name, bool front) {
-    if (!memory_enabled()) {
-        return;
-    }
     auto it = models.mapping.find(name);
     if (it == models.mapping.end() || it->second.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
         return;
@@ -956,11 +989,19 @@ void server_models_sched::calibrate(const server_model_memory & mem, const std::
     }
 }
 
-void server_models_sched::reserve(const std::string & name, int replica_id) {
+void server_models_sched::reserve(const std::string & name, int replica_id, bool track_host) {
     auto it = models.mapping.find(name);
     const std::string key = server_replica_key(name, replica_id);
     if (it == models.mapping.end() || held.count(key)) {
         return;
+    }
+    if (track_host) {
+        // the in-flight host charge: MemAvailable does not see it until the child allocates
+        const int64_t hcharge = host_charge_of(it->second.memory.min, it->second.meta.args,
+                models.base_params.cache_ram_mib, count_running());
+        if (hcharge > 0) {
+            host_inflight[key] = (size_t) hcharge;
+        }
     }
     const auto & info = it->second.memory;
     // prefer real usage over the estimate
@@ -1012,7 +1053,9 @@ void server_models_sched::reserve(const std::string & name, int replica_id) {
 }
 
 void server_models_sched::release(const std::string & name, int replica_id) {
-    held.erase(server_replica_key(name, replica_id));
+    const std::string key = server_replica_key(name, replica_id);
+    held.erase(key);
+    host_inflight.erase(key);
 }
 
 void server_models_sched::charge_admission(const std::string & name, int replica_id) {
@@ -1032,20 +1075,22 @@ void server_models_sched::with_admission_lock(const std::function<void (std::uni
     fn(lk);
 }
 
-size_t server_models_sched::host_cache_share() const {
-    const int64_t mib = models.base_params.cache_ram_mib;
-    if (mib <= 0) {
-        return 0;
-    }
-    // the spawn divisor counts the new replica itself, so admission adds it here
-    return (size_t) mib * 1024 * 1024 / (count_running() + 1);
-}
-
 int64_t server_models_sched::available(const std::string & dev, const std::string & exclude_key) const {
     if (dev == "Host") {
-        // real free DRAM: running children are already outside MemAvailable, held is not subtracted
+        // real free DRAM: running children are already outside MemAvailable, so only the
+        // in-flight charges of admissions whose child has not allocated yet are subtracted
         const int64_t free = host_free_bytes();
-        return free < 0 ? INT64_MAX : free;
+        if (free < 0) {
+            return INT64_MAX;
+        }
+        int64_t n_inflight = 0;
+        for (const auto & [key, bytes] : host_inflight) {
+            if (key == exclude_key) {
+                continue; // the subject replica's own charge does not block its own admission
+            }
+            n_inflight += (int64_t) bytes;
+        }
+        return free - n_inflight;
     }
     auto dm = device_memory.find(dev);
     if (dm == device_memory.end()) {
@@ -1135,17 +1180,17 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
         return {};
     }
     std::vector<std::pair<std::string, size_t>> rows;
-    int64_t host_charge = 0;
     for (const auto & d : it->second.memory.min->devices) {
         if (d.kind == "host") {
-            host_charge = (int64_t) d.self() + (int64_t) host_cache_share();
-            continue;
+            continue; // the host footprint is charged below, not per device
         }
-        if (!d.is_device() || d.total == 0) {
-            continue; // buffer types are unmeasured, same as --fit
+        if (!memory_enabled() || !d.is_device() || d.total == 0) {
+            continue; // VRAM accounting is gated by --models-memory-margin, buffer types are unmeasured
         }
         rows.emplace_back(d.name, d.self());
     }
+    const int64_t host_charge = host_charge_of(it->second.memory.min, it->second.meta.args,
+            models.base_params.cache_ram_mib, count_running());
     std::string device;
     if (replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
         device = it->second.replicas[replica_id].device;
@@ -1178,7 +1223,7 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
             },
             margin);
     // the host footprint is checked on its own: a designated device must not absorb host bytes
-    const int64_t host_avail = available("Host");
+    const int64_t host_avail = available("Host", self_key);
     if (host_charge > 0 && host_avail != INT64_MAX && host_charge > host_avail - margin) {
         missing["Host"] = (size_t) (host_charge - std::max<int64_t>(0, host_avail - margin));
     }

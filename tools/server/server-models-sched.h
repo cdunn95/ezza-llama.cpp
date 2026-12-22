@@ -286,6 +286,7 @@ struct server_models_sched {
 
     std::map<std::string, device_memory_t> device_memory; // by device name, empty until the first child reports
     std::map<std::string, std::map<std::string, size_t>> held; // replica key -> device -> bytes counted for its replica
+    std::map<std::string, size_t> host_inflight; // replica key -> host charge of an admission whose child has not allocated yet
     mutable std::set<std::string> projected_warned; // model#device pairs already warned about a projected estimate
     mutable bool probe_logged = false; // the first router-side device memory probe is logged once
     mutable std::set<std::string> probe_warned; // model#device pairs already warned about an unmeasurable device
@@ -300,13 +301,12 @@ struct server_models_sched {
     void measure_next();
     // update device_memory from a child report; reporter: the replica key that sent it, empty for a measure child
     void calibrate(const server_model_memory & mem, const std::string & reporter);
-    void reserve(const std::string & name, int replica_id); // count the replica's memory (effective, else min)
+    // count the replica's memory (effective, else min); track_host adds the in-flight host charge
+    void reserve(const std::string & name, int replica_id, bool track_host = true);
     void release(const std::string & name, int replica_id);
     // total - external - what the instances hold; exclude_key skips one replica's own charge;
-    // "Host" returns the real free host DRAM, held is not subtracted from it
+    // "Host" returns real free DRAM minus the in-flight host charges
     int64_t available(const std::string & dev, const std::string & exclude_key = "") const;
-    // the candidate's share of the divided --cache-ram budget, 0 when the cache is off
-    size_t host_cache_share() const;
     // free memory of a device that never reported, probed from the router, -1 when unknown
     int64_t probe_available(const std::string & dev) const;
     // true when the replica's designated device has no measured row and the probe fails
