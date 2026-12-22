@@ -1464,7 +1464,7 @@ void server_prompt_cache::load_from_disk(const server_prompt & prompt, const ser
         for (const auto & cur : states) {
             if (are_lora_equal(cur.prompt.lora, lora_disk) &&
                     cur.prompt.tokens.size() == state.prompt.tokens.size() &&
-                    cur.prompt.tokens.get_common_prefix(state.prompt.tokens) == (int) state.prompt.tokens.size()) {
+                    cur.prompt.tokens.get_common_prefix(state.prompt.tokens) == state.prompt.tokens.size()) {
                 dup = true;
                 break;
             }

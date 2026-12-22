@@ -38,8 +38,6 @@ struct kv_budget_claim_rec {
     uint32_t pad0;
     uint64_t starttime; // pid-reuse check, mirrors the permit pool
     uint64_t mib;
-    uint32_t pad1;
-    uint32_t pad2;
 };
 
 static_assert(sizeof(kv_budget_table_header) == 24, "header size");
@@ -156,7 +154,7 @@ server_kv_budget::server_kv_budget(const std::string & dir, size_t total_mib)
         d->header->version   = KV_BUDGET_VERSION;
         d->header->total_mib = (uint64_t) total_mib;
         for (int i = 0; i < KV_BUDGET_MAX_CLAIMS; i++) {
-            d->recs[i] = kv_budget_claim_rec{0, 0, 0, 0, 0, 0, 0};
+            d->recs[i] = kv_budget_claim_rec{0, 0, 0, 0, 0};
         }
     } else if (d->header->total_mib != (uint64_t) total_mib) {
         // the cap of the first generation wins, a later one only logs
@@ -258,8 +256,6 @@ server_kv_budget::claim server_kv_budget::try_acquire(size_t mib) {
             d->recs[i].pid       = (uint32_t) d->self_pid;
             d->recs[i].starttime = d->self_start;
             d->recs[i].mib       = (uint64_t) mib;
-            d->recs[i].pad1      = 0;
-            d->recs[i].pad2      = 0;
             flock(d->lock_fd, LOCK_UN);
             n_acquired_++;
             return claim{d->recs[i].seq};
