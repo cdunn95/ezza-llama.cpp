@@ -442,6 +442,13 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
         return false;
     }
 
+    // the writing batch counts against the budget too, a job that does not fit beside it
+    // is dropped and the caller keeps the state
+    if (writing_size + job.size_file > ram_budget) {
+        stats.n_writes_dropped++;
+        return false;
+    }
+
     for (auto it = jobs_pending.begin(); it != jobs_pending.end();) {
         if (it->name == job.name) {
             jobs_pending_size -= it->size_file;
@@ -451,8 +458,9 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
         }
     }
 
-    // the queue is bounded, the oldest jobs are dropped to make room: they are re-derivable
-    while (!jobs_pending.empty() && jobs_pending_size + job.size_file > ram_budget) {
+    // the queue is bounded with the writing batch, the oldest jobs are dropped to make
+    // room: they are re-derivable
+    while (!jobs_pending.empty() && jobs_pending_size + writing_size + job.size_file > ram_budget) {
         SRV_TRC(" - write queue is full, dropping the oldest job '%s'\n", jobs_pending.front().name.c_str());
         jobs_pending_size -= jobs_pending.front().size_file;
         jobs_pending.pop_front();
@@ -1383,9 +1391,18 @@ void server_prompt_cache::flush_new_to_disk() {
         return;
     }
 
-    for (auto & state : states) {
-        if (!disk->is_committed(state.prompt.tokens)) {
-            save_to_disk(state);
+    for (auto it = states.begin(); it != states.end();) {
+        if (disk->is_committed(it->prompt.tokens)) {
+            ++it;
+            continue;
+        }
+
+        // a queued job owns the snapshot, the state leaves the RAM cache and a later hit
+        // restores it from the disk, a failed save keeps the buffers
+        if (are_lora_equal(it->prompt.lora, lora_disk) && disk->save(*it)) {
+            it = states.erase(it);
+        } else {
+            ++it;
         }
     }
 }

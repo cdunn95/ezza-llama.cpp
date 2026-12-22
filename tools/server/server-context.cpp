@@ -1294,8 +1294,8 @@ private:
         prompt_cache->disk->drain();
     }
 
-    // periodic durability sweep: the idle slots' states go to disk, they stay in the RAM,
-    // the states whose file is already committed are skipped
+    // periodic durability sweep: the idle slots' states go to disk, the saved ones leave
+    // the RAM cache, the states whose file is already committed are skipped
     void sweep_prompt_cache_to_disk() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
