@@ -770,7 +770,9 @@ void server_models_sched::measure_unmeasured(std::unique_lock<std::mutex> & lk) 
 
 void server_models_sched::on_spawned(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id) {
     check_lock(lk);
-    reserve(name, replica_id);
+    // do not refresh the host charge: the subject now counts as LOADING, a refresh would
+    // divide by live slots + 1 with it already inside and shrink the spawn-recheck reservation
+    reserve(name, replica_id, /* track_host */ false);
 }
 
 void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const std::optional<server_model_memory> & memory) {
