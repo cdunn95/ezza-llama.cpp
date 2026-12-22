@@ -107,6 +107,12 @@ struct server_prompt_cache_disk {
 
     server_prompt_cache_disk_stats get_stats() const;
 
+    // counts a state the caller refused to save because of its lora config
+    void note_skip_lora() {
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_skips_lora++;
+    }
+
     // stage the state for the writer thread, the state data is shared, never copied
     // returns false when the state is skipped or the queue is over the staging budget
     bool save(server_prompt_cache_state & state);
@@ -144,6 +150,10 @@ struct server_prompt_cache_disk {
     // claim gate deferred, no slot release event comes for an idle slot
     std::function<void()> handoff_done;
 
+    // fires on a writer thread when a job is dropped for good, the argument is the prompt
+    // hash of the lost state, the sweep signature of its slot must be invalidated
+    std::function<void(const server_tokens::prompt_hash &)> write_dropped;
+
     // sleep/exit: refuse new handoffs, the queued ones are dropped and the sync save
     // loop covers them, waits for the running ones to finish
     void cancel_handoffs();
@@ -163,6 +173,12 @@ private:
 
         int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
 
+        // the prompt hash, for the sweep-signature invalidation of a final drop
+        server_tokens::prompt_hash prompt_hash{};
+
+        // write attempts made so far, a transient failure gets one retry
+        int n_attempts = 0;
+
         // claim against the global staging budget, seq 0 when the budget is off
         server_kv_budget::claim budget_claim;
     };
@@ -171,6 +187,9 @@ private:
 
     // reads the directory again, the caller must hold the mutex
     void refresh();
+
+    // re-scans when the directory mtime changed since the last scan, the caller must hold the mutex
+    bool refresh_if_dir_changed();
 
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
@@ -193,11 +212,15 @@ private:
     // contended slot does not head-of-line block the others (rev E 3.2)
     bool acquire_permit(int & slot_out, bool blocking);
 
-    // budget eviction + ttl cleanup, one pass per drained batch, stale tmp files are handled by refresh()
-    void janitor();
+    // the result of a write attempt: committed or deduped, transient failure worth one
+    // retry, final failure
+    enum class write_outcome { done, retry, drop };
+
+    // budget eviction + ttl cleanup, evict = false runs the ttl pass only, stale tmp files are handled by refresh()
+    void janitor(bool evict = true);
 
     // tmp write + fsync outside the lock, then prefix dedup + rename under the lock
-    void write_job_to_disk(write_job & job);
+    write_outcome write_job_to_disk(write_job & job);
 
     static bool check_min_free(const std::filesystem::path & dir, size_t min_free_mib);
 
@@ -209,6 +232,9 @@ private:
     size_t ram_budget;
 
     entry_list entries; // oldest first
+
+    // the directory mtime at the last scan, a change means another process wrote files
+    std::filesystem::file_time_type dir_mtime{};
 
     // files this process is reading, the janitor does not evict them
     std::set<std::string> in_use;
@@ -248,4 +274,5 @@ private:
 };
 
 // id of everything that makes a saved state unusable when it changes
-std::string server_prompt_cache_disk_compat(const common_params & params);
+// ctx_tgt/ctx_dft: the live contexts when available, their state layout fingerprint joins the id
+std::string server_prompt_cache_disk_compat(const common_params & params, const llama_context * ctx_tgt, const llama_context * ctx_dft = nullptr);

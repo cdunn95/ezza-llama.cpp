@@ -6,6 +6,8 @@
 #include "log.h"
 #include "mtmd.h"
 
+#include "../../src/llama-ext.h" // llama_state_seq_compat_id
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -336,6 +338,22 @@ void server_prompt_cache_disk::refresh() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
+
+    dir_mtime = fs::last_write_time(dir, ec);
+}
+
+// the directory changed since the last scan, another process committed or removed files
+bool server_prompt_cache_disk::refresh_if_dir_changed() {
+    std::error_code ec;
+    const auto t_dir = fs::last_write_time(dir, ec);
+
+    if (!ec && t_dir == dir_mtime) {
+        return false;
+    }
+
+    refresh();
+
+    return true;
 }
 
 size_t server_prompt_cache_disk::size() const {
@@ -375,16 +393,56 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
+// tool calls can put the last user message several tasks back
+static std::list<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> res;
+    if (prompt.checkpoints.empty()) {
+        return res;
+    }
+
+    // not created by a task, e.g. loaded from a file: nothing is known about them
+    const int id_task = prompt.checkpoints.back()->id_task;
+    if (id_task == -1) {
+        return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
+    }
+
+    const common_prompt_checkpoint * ckpt_system = nullptr;
+    const common_prompt_checkpoint * ckpt_user   = nullptr;
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->n_tokens <= prompt.n_system) {
+            ckpt_system = ckpt.get();
+        }
+        if (ckpt->n_tokens <= prompt.last_user_pos) {
+            ckpt_user = ckpt.get();
+        }
+    }
+
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
+            res.push_back(ckpt);
+        }
+    }
+
+    return res;
+}
+
 bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
     const int64_t t_save0 = server_kv_trace() ? ggml_time_us() : 0;
     const auto & tokens = state.prompt.tokens;
 
-    if (tokens.empty() || !state.data.main || state.data.main->empty() || tokens.size() < params.min_tokens) {
+    if (tokens.empty() || !state.data.main || state.data.main->empty()) {
+        return false;
+    }
+
+    if (tokens.size() < params.min_tokens) {
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_skips_min_tokens++;
         return false;
     }
 
     write_job job;
-    job.name = make_name(compat, tokens.get_hash());
+    job.prompt_hash = tokens.get_hash();
+    job.name        = make_name(compat, job.prompt_hash);
 
     try {
         job.tokens_data = tokens.serialize();
@@ -393,18 +451,20 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
         return false;
     }
 
-    job.header.n_tokens      = tokens.size();
-    job.header.n_checkpoints = state.prompt.checkpoints.size();
-    job.header.size_tokens   = job.tokens_data.size();
-    job.header.size_main     = state.data.main->size();
-    job.header.size_drft     = state.data.drft ? state.data.drft->size() : 0;
+    job.header.n_tokens    = tokens.size();
+    job.header.size_tokens = job.tokens_data.size();
+    job.header.size_main   = state.data.main->size();
+    job.header.size_drft   = state.data.drft ? state.data.drft->size() : 0;
 
+    // only the checkpoints a later prompt can reuse are saved, the rest would bloat the file
     // the checkpoint data is shared with the slot, the writer thread serializes it
-    for (const auto & ckpt : state.prompt.checkpoints) {
+    for (const auto & ckpt : select_checkpoints(state.prompt)) {
         job.header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
 
         job.checkpoints.push_back(ckpt);
     }
+
+    job.header.n_checkpoints = job.checkpoints.size();
 
     // the state and checkpoint CRCs are computed by the writer thread
     job.header.crc_tokens = crc32_update(0, job.tokens_data.data(), job.tokens_data.size());
@@ -412,6 +472,9 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
     job.size_file = sizeof(job.header) + job.header.size_tokens + job.header.size_main + job.header.size_drft + job.header.size_checkpoints;
 
     if (limit_size > 0 && job.size_file > limit_size) {
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.n_skips_quota++;
+
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
                 job.size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return false;
@@ -486,6 +549,8 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
         if (budget) {
             budget->release(jobs_pending.front().budget_claim);
         }
+        // a deferred job can sit here with its name in names_writing, free the identity with it
+        names_writing.erase(jobs_pending.front().name);
         jobs_pending.pop_front();
         stats.n_writes_dropped++;
     }
@@ -510,8 +575,10 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state && state) {
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
-    auto   it_best       = entries.end();
-    size_t n_prefix_best = n_prefix_min;
+    auto it_best = entries.end();
+
+    // a disk read must gain more than min_tokens over the best the RAM cache has
+    size_t n_prefix_best = n_prefix_min + params.min_tokens;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         const size_t n_cur = it->tokens.size();
@@ -539,6 +606,13 @@ bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n
     // the read path takes no directory lock, the index lock is enough
     std::lock_guard<std::mutex> lk(mutex);
 
+    if (find(tokens, n_prefix_min, n_tokens_max) != entries.end()) {
+        return true;
+    }
+
+    // a write-idle replica must see the files the other replicas committed
+    refresh_if_dir_changed();
+
     return find(tokens, n_prefix_min, n_tokens_max) != entries.end();
 }
 
@@ -548,7 +622,13 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     auto it = find(tokens, n_prefix_min, n_tokens_max);
     if (it == entries.end()) {
-        return false;
+        // a write-idle replica must see the files the other replicas committed
+        refresh_if_dir_changed();
+
+        it = find(tokens, n_prefix_min, n_tokens_max);
+        if (it == entries.end()) {
+            return false;
+        }
     }
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
@@ -675,7 +755,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
     return true;
 }
 
-void server_prompt_cache_disk::janitor() {
+void server_prompt_cache_disk::janitor(bool evict) {
     std::error_code ec;
 
     struct victim {
@@ -698,7 +778,7 @@ void server_prompt_cache_disk::janitor() {
         }
 
         // the entries are oldest first, the in-use files are skipped
-        if (limit_size > 0 && occupied > limit_size) {
+        if (evict && limit_size > 0 && occupied > limit_size) {
             for (const auto & entry : entries) {
                 if (occupied <= limit_size) {
                     break;
@@ -782,7 +862,7 @@ void server_prompt_cache_disk::janitor() {
             }
         }
 
-        if (limit_size > 0) {
+        if (evict && limit_size > 0) {
             for (const auto & entry : entries) {
                 if (occupied <= limit_size) {
                     break;
@@ -846,7 +926,7 @@ bool server_prompt_cache_disk::check_min_free(const fs::path & dir, size_t min_f
     return true;
 }
 
-void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
+server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / job.name;
@@ -901,7 +981,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     if (dedup) {
         // TTL and LRU eviction must not starve when every write dedup-skips
         janitor();
-        return;
+        return write_outcome::done;
     }
 
     // crash-safety ordering: the data is fsynced before the atomic rename makes it visible
@@ -914,7 +994,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::retry;
     }
 
 #ifndef _WIN32
@@ -950,7 +1030,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::retry;
     }
 
     // the index entry and the prefix dedup need the tokens, deserialize them once here
@@ -965,10 +1045,11 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::drop; // a retry cannot fix the job data
     }
 
-    janitor();
+    // the eviction waits for the rename, a failed write must not remove healthy entries
+    janitor(false);
 
     if (params.min_free_mib > 0 && !check_min_free(dir, params.min_free_mib)) {
         SRV_WRN(" - not enough free disk space for '%s', skipping\n", job.name.c_str());
@@ -976,7 +1057,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::retry;
     }
 
     // the directory lock is held only for the prefix dedup and the rename
@@ -991,7 +1072,7 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::retry;
     }
 
     {
@@ -1022,8 +1103,11 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
-        return;
+        return write_outcome::retry;
     }
+
+    // the state is committed, the eviction of the older entries is safe now
+    janitor();
 
     std::lock_guard<std::mutex> lk(mutex);
 
@@ -1048,6 +1132,8 @@ void server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     t_last_activity   = ggml_time_us();
 
     SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", job.header.n_tokens, job.size_file / (1024.0 * 1024.0), job.name.c_str());
+
+    return write_outcome::done;
 }
 
 void server_prompt_cache_disk::writer_loop() {
@@ -1123,27 +1209,40 @@ void server_prompt_cache_disk::writer_loop() {
             refresh();
         }
 
+        std::vector<std::list<write_job>::iterator> retry_jobs; // transient failures, one retry
+
         auto it = jobs.begin();
 
         for (; it != jobs.end(); ++it) {
             // M7: the permit is per job and released before any wait (rev E 3.8), the
             // drain writes the staged jobs without one
             int slot = -1;
+            write_outcome outcome = write_outcome::done;
 
             if (permits && !stopping) {
                 if (!acquire_permit(slot, false)) {
                     break; // capacity unavailable: defer the rest, deferral is not loss (rev E 3.7)
                 }
 
-                write_job_to_disk(*it);
+                outcome = write_job_to_disk(*it);
                 permits->release(slot);
             } else {
-                write_job_to_disk(*it);
+                outcome = write_job_to_disk(*it);
             }
 
             // the staged bytes are on disk, the global claim is released with the write
             if (budget) {
                 budget->release(it->budget_claim);
+            }
+
+            // a transient failure gets one retry, a final drop invalidates the sweep signature
+            if (outcome == write_outcome::retry && it->n_attempts < 1) {
+                it->n_attempts++;
+                retry_jobs.push_back(it);
+            } else if (outcome != write_outcome::done) {
+                if (write_dropped) {
+                    write_dropped(it->prompt_hash);
+                }
             }
         }
 
@@ -1153,6 +1252,29 @@ void server_prompt_cache_disk::writer_loop() {
             // deferred rest goes back to the queue front
             for (auto jt = jobs.begin(); jt != it; ++jt) {
                 names_writing.erase(jt->name);
+            }
+            // a retried job goes back to the queue, its claim is re-acquired, a denied one is dropped
+            for (auto jt : retry_jobs) {
+                const auto prompt_hash = jt->prompt_hash;
+                bool dropped = false;
+
+                if (budget) {
+                    const size_t job_mib = (jt->size_file + (1024ull*1024ull) - 1) / (1024ull*1024ull);
+                    jt->budget_claim = budget->try_acquire(job_mib);
+                    dropped = jt->budget_claim.seq == 0;
+                }
+
+                if (dropped) {
+                    stats.n_writes_dropped++;
+                    if (write_dropped) {
+                        write_dropped(prompt_hash);
+                    }
+                } else {
+                    jobs_pending_size += jt->size_file;
+                    jobs_pending.push_front(std::move(*jt));
+                }
+
+                jobs.erase(jt);
             }
             if (it != jobs.end()) {
                 size_t n_deferred = 0;
@@ -1326,11 +1448,20 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params) {
+std::string server_prompt_cache_disk_compat(const common_params & params, const llama_context * ctx_tgt, const llama_context * ctx_dft) {
     std::string buf;
 
     compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
     compat_add(buf, (uint32_t) params.n_ctx);
+
+    // the runtime layout fingerprint: recurrent config, ctx type and effective RoPE, which
+    // the config fields below do not necessarily capture
+    if (ctx_tgt) {
+        compat_add(buf, llama_state_seq_compat_id(ctx_tgt));
+    }
+    if (ctx_dft) {
+        compat_add(buf, llama_state_seq_compat_id(ctx_dft));
+    }
 
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
@@ -1397,7 +1528,12 @@ server_prompt_cache::~server_prompt_cache() = default;
 
 void server_prompt_cache::save_to_disk(server_prompt_cache_state & state) {
     // the lora config is not a part of the prompt hash, the disk only holds the states made with the one at startup
-    if (!disk || !are_lora_equal(state.prompt.lora, lora_disk)) {
+    if (!disk) {
+        return;
+    }
+
+    if (!are_lora_equal(state.prompt.lora, lora_disk)) {
+        disk->note_skip_lora();
         return;
     }
 

@@ -241,13 +241,34 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
+        // a draft state and a draft context must be present together, the entry can never
+        // be restored otherwise
+        const bool has_draft_state = it_best->data.drft && !it_best->data.drft->empty();
+
+        if (has_draft_state != (ctx_dft != nullptr)) {
+            SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
+            states.erase(it_best);
+
+            return true;
+        }
+
         {
             const auto & data = it_best->data.main;
+
+            if (!data || data->empty()) {
+                SRV_WRN("%s", "cached prompt has no state, skipping\n");
+                states.erase(it_best);
+
+                return true;
+            }
 
             const size_t size = data->size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data->data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu, it does not fit the current context size\n", size);
+
+                // the entry is at best partially restored, it must not be reused
+                states.erase(it_best);
 
                 return false;
             }
@@ -272,6 +293,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data->data(), size, id_slot, 0);
                 if (n != size) {
                     SRV_WRN("failed to restore draft state with size %zu, it does not fit the current context size\n", size);
+
+                    // the main state is already consumed, the entry must not be reused
+                    states.erase(it_best);
 
                     return false;
                 }

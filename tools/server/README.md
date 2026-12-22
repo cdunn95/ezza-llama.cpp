@@ -391,11 +391,11 @@ llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 327
 ```
 
 - **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM.
-- **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
-- **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
+- **Loading:** a disk entry must match more tokens than the best match in the slot or RAM cache, and it must gain more than `LLAMA_PERSISTENT_KV_MIN_TOKENS` tokens (default 64) over that match. At least 25% of the saved prompt must match. Of the qualifying files, the server loads the one with the longest matching prefix.
+- **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the current request and the nearest ones at the start of the system prompt and of the last user message, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
 - **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
 - **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
-- **Not saved:** prompts shorter than `--cache-disk-min-tokens` tokens, and prompts processed with a LoRA configuration other than the one given at startup.
+- **Not saved:** prompts shorter than `LLAMA_PERSISTENT_KV_MIN_TOKENS` tokens (default 64), and prompts processed with a LoRA configuration other than the one given at startup.
 
 Notes:
 

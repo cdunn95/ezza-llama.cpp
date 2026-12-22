@@ -1244,6 +1244,11 @@ private:
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
+    // the write drops reported by the writer threads, drained by the sweep: declared before
+    // the prompt cache so they outlive it, a writer can report a drop while the cache is destroyed
+    std::mutex sweep_drop_mutex;
+    std::vector<server_tokens::prompt_hash> sweep_drops;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
@@ -1325,6 +1330,23 @@ private:
         }
 
         t_sweep_last_ms = t_now_ms;
+
+        // a write dropped for good lost the state that left the RAM cache: re-extract it
+        {
+            std::lock_guard<std::mutex> lk(sweep_drop_mutex);
+
+            for (const auto & hash : sweep_drops) {
+                for (auto it = sweep_sigs.begin(); it != sweep_sigs.end();) {
+                    if (it->second.first == hash) {
+                        it = sweep_sigs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+
+            sweep_drops.clear();
+        }
 
         // M7: under the new-KV configs the extraction is handed off to a writer thread,
         // the serving thread only enqueues, the claim gate defers the dispatch meanwhile
@@ -1919,7 +1941,7 @@ private:
 
                 server_prompt_cache_disk_params disk_params;
                 disk_params.dir           = params_base.cache_disk_path;
-                disk_params.compat        = server_prompt_cache_disk_compat(params_base);
+                disk_params.compat        = server_prompt_cache_disk_compat(params_base, ctx_tgt, ctx_dft);
                 disk_params.limit_size    = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
                 disk_params.ram_mib       = params_base.cache_disk_ram_mib;
                 // LLAMA_PERSISTENT_KV_RAM_MB is a cumulative cap across all replicas: when
@@ -2024,6 +2046,15 @@ private:
                     queue_tasks.pop_deferred_tasks(-1);
                 };
             }
+        }
+
+        // a write dropped for good on a writer thread: the sweep signature of the slot that
+        // owned the state must be invalidated, the next sweep re-extracts it
+        if (prompt_cache && prompt_cache->disk) {
+            prompt_cache->disk->write_dropped = [this](const server_tokens::prompt_hash & hash) {
+                std::lock_guard<std::mutex> lk(sweep_drop_mutex);
+                sweep_drops.push_back(hash);
+            };
         }
         queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
             // the router handed the session ownership to another session: publish the
