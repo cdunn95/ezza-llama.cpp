@@ -63,6 +63,13 @@ static int64_t host_charge_of(const std::optional<server_model_memory> & min,
     return self;
 }
 
+// true when the model pays a host charge and MemAvailable is unreadable: new admissions of
+// such a model are deferred until the accounting recovers, fail-closed
+static bool host_accounting_unavailable(const std::optional<server_model_memory> & min,
+        const std::vector<std::string> & args, int64_t global_cache_mib, size_t live_slots) {
+    return host_free_bytes() < 0 && host_charge_of(min, args, global_cache_mib, live_slots) > 0;
+}
+
 //
 // server_model_memory
 //
@@ -394,17 +401,28 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
         }
     }
 
-    if (limits_exceeded(lk, model_id, replica_id, /* verbose */ false)) {
+    auto undo_claim = [&]() {
+        if (!claim_dev.empty()) {
+            models.device_reservations.erase(claim_dev);
+            if (claim_prev_set) {
+                mit->second.replicas[replica_id].device = claim_prev;
+            }
+        }
+    };
+    bool exceeded;
+    try {
+        exceeded = limits_exceeded(lk, model_id, replica_id, /* verbose */ false);
+    } catch (...) {
+        // a permanent denial must not leave the claim-time commitment behind
+        undo_claim();
+        throw;
+    }
+    if (exceeded) {
         // a pool replica may be admitted on a free eligible destination: its admissibility
         // follows the destination device, not the unplaced state
         if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
             // the claim is denied: nothing it committed may stay behind
-            if (!claim_dev.empty()) {
-                models.device_reservations.erase(claim_dev);
-                if (claim_prev_set) {
-                    mit->second.replicas[replica_id].device = claim_prev;
-                }
-            }
+            undo_claim();
             return deny("memory-pool");
         }
     }
@@ -647,6 +665,17 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
         log_admission_failed(lk, name, replica_id, "memory");
         return true;
     }
+    auto lit = models.mapping.find(name);
+    if (memory_enabled() && lit != models.mapping.end()
+            && host_accounting_unavailable(lit->second.memory.min, lit->second.meta.args,
+                    models.base_params.cache_ram_mib, count_running())) {
+        if (probe_warned.insert(name + "#host-accounting").second) {
+            SRV_WRN("model name=%s: host memory accounting is unavailable, admission is deferred until it recovers\n",
+                    name.c_str());
+        }
+        log_admission_failed(lk, name, replica_id, "host-accounting");
+        return true;
+    }
     const auto missing = deficit(name, replica_id);
     if (missing.empty()) {
         return false;
@@ -663,6 +692,16 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
             break;
         }
     }
+    // a host deficit is never bypassed with nothing running: no eviction victim exists and
+    // the charge cannot fit even with all replicas evicted, a permanent denial. with
+    // something running the queue and the eviction resolve it as usual
+    if (!any_running && missing.count("Host") > 0) {
+        log_admission_failed(lk, name, replica_id, "memory");
+        throw server_admission_denied(string_format(
+                "model '%s' replica %d is short on host memory with nothing loaded, eviction cannot free it, "
+                "free host memory or lower the cache budget, then retry",
+                name.c_str(), replica_id));
+    }
     for (const auto & [dev, bytes] : missing) {
         if (!verbose) {
             break;
@@ -671,6 +710,7 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
             SRV_DBG("model name=%s is short by %zu MiB on %s\n", name.c_str(), bytes / (1024 * 1024), dev.c_str());
         } else {
             // nothing to unload: min is pessimistic, let --fit in the instance try
+            // (device deficits only, the host deficit is denied above)
             SRV_WRN("model name=%s is projected to be short by %zu MiB on %s with nothing else loaded, loading anyway\n",
                 name.c_str(), bytes / (1024 * 1024), dev.c_str());
         }
@@ -706,6 +746,13 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
             }
             // an unmeasurable designated device cannot be resolved by eviction
             if (memory_enabled() && probe_blocked(name, replica_id)) {
+                return;
+            }
+            // host accounting down: limits_exceeded defers the admission, evicting cannot help
+            auto mit = models.mapping.find(name);
+            if (memory_enabled() && mit != models.mapping.end()
+                    && host_accounting_unavailable(mit->second.memory.min, mit->second.meta.args,
+                            models.base_params.cache_ram_mib, count_running())) {
                 return;
             }
             const auto missing = deficit(name, replica_id);
