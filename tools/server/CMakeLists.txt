@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-cache-disk.h
     server-kv-permit.cpp
     server-kv-permit.h
+    server-kv-budget.cpp
+    server-kv-budget.h
     server-slot-sched.cpp
     server-slot-sched.h
 )

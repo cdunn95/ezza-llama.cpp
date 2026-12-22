@@ -243,6 +243,12 @@ server_prompt_cache_disk::server_prompt_cache_disk(const server_prompt_cache_dis
         permits = std::make_unique<server_kv_permit_pool>(params.dir, params.kv_cpus, params.kv_strict, n_permits);
     }
 
+    // the global staging budget is additional to the per-process ram_budget: every
+    // replica registers its staged bytes against the shared cap in the cache dir
+    if (params.global_ram_mib > 0) {
+        budget = std::make_unique<server_kv_budget>(params.dir, params.global_ram_mib);
+    }
+
     const int n_threads = std::max(1, std::min(8, params.io_threads));
     for (int i = 0; i < n_threads; i++) {
         writers.push_back(std::thread([this] { writer_loop(); }));
@@ -449,9 +455,23 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
         return false;
     }
 
+    // the global budget is additional: claim this job's MiB against the shared table,
+    // fail-fast, a denied job is dropped and the caller keeps the state
+    if (budget) {
+        const size_t job_mib = (job.size_file + (1024ull*1024ull) - 1) / (1024ull*1024ull);
+        job.budget_claim = budget->try_acquire(job_mib);
+        if (job.budget_claim.seq == 0) {
+            stats.n_writes_dropped++;
+            return false;
+        }
+    }
+
     for (auto it = jobs_pending.begin(); it != jobs_pending.end();) {
         if (it->name == job.name) {
             jobs_pending_size -= it->size_file;
+            if (budget) {
+                budget->release(it->budget_claim);
+            }
             it = jobs_pending.erase(it);
         } else {
             ++it;
@@ -463,6 +483,9 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
     while (!jobs_pending.empty() && jobs_pending_size + writing_size + job.size_file > ram_budget) {
         SRV_TRC(" - write queue is full, dropping the oldest job '%s'\n", jobs_pending.front().name.c_str());
         jobs_pending_size -= jobs_pending.front().size_file;
+        if (budget) {
+            budget->release(jobs_pending.front().budget_claim);
+        }
         jobs_pending.pop_front();
         stats.n_writes_dropped++;
     }
@@ -1116,6 +1139,11 @@ void server_prompt_cache_disk::writer_loop() {
                 permits->release(slot);
             } else {
                 write_job_to_disk(*it);
+            }
+
+            // the staged bytes are on disk, the global claim is released with the write
+            if (budget) {
+                budget->release(it->budget_claim);
             }
         }
 

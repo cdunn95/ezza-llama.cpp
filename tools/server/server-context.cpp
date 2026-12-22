@@ -1922,6 +1922,11 @@ private:
                 disk_params.compat        = server_prompt_cache_disk_compat(params_base);
                 disk_params.limit_size    = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
                 disk_params.ram_mib       = params_base.cache_disk_ram_mib;
+                // LLAMA_PERSISTENT_KV_RAM_MB is a cumulative cap across all replicas: when
+                // it is set, every child shares the global budget table in the cache dir
+                if (!common_get_env("LLAMA_PERSISTENT_KV_RAM_MB").empty()) {
+                    disk_params.global_ram_mib = params_base.cache_disk_ram_mib;
+                }
                 disk_params.min_tokens    = params_base.cache_disk_min_tokens;
                 disk_params.idle_seconds  = params_base.cache_disk_idle_seconds;
                 disk_params.io_threads    = params_base.cache_disk_io_threads;

@@ -3,6 +3,7 @@
 #include "server-slot-sched.h"
 
 #include "file-lock.h"
+#include "server-kv-budget.h"
 #include "server-kv-permit.h"
 
 #include <atomic>
@@ -26,6 +27,7 @@ struct server_prompt_cache_disk_params {
 
     size_t limit_size   = 0;   // in bytes, 0 = no limit
     size_t ram_mib      = 512; // staging budget of the write queue, per process
+    size_t global_ram_mib = 0; // cumulative KV staging cap across replicas, 0 = off
     size_t min_tokens   = 64;  // prompts with fewer tokens are not saved
     int    idle_seconds = 30;  // the writer waits this long after queueing a job, 0 = write immediately
     int    io_threads   = 1;   // writer threads sharing one queue, 1..8
@@ -160,6 +162,9 @@ private:
         std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
         int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
+
+        // claim against the global staging budget, seq 0 when the budget is off
+        server_kv_budget::claim budget_claim;
     };
 
     using entry_list = std::list<server_prompt_cache_disk_entry>;
@@ -222,6 +227,9 @@ private:
 
     // M7 global persistence-worker cap, null when all KV placement vars are unset
     std::unique_ptr<server_kv_permit_pool> permits;
+
+    // global staging RAM cap, null when LLAMA_PERSISTENT_KV_RAM_MB is unset
+    std::unique_ptr<server_kv_budget> budget;
 
     std::list<std::function<void()>> handoffs; // M7 handoffs, one runs at a time
     std::atomic<int> n_handoffs_in_flight = 0; // claim: queued + running handoffs
