@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "../common-reduce.cuh"
 
 // The expert-bounds form of the MUL_MAT_ID ids helper, which the repacked Q8_0 MoE path still consumes.
 // Upstream replaced it with a tile_spec layout, so this keeps the per-expert bounds output under its own name.

@@ -724,7 +724,7 @@ static void rms_norm_f32_cuda(
     const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
     auto launch = [&](auto clamped_tag) {
         constexpr bool clamped = decltype(clamped_tag)::value;
-        rms_norm_f32_dispatch</*do_multiply*/false, /*do_add*/false, do_scale, float, clamped>(
+        rms_norm_f32_dispatch</*do_multiply*/false, /*do_add*/false, do_scale, float, void, clamped>(
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
             nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
@@ -805,7 +805,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
             const uint3 add_nsamples_packed  = init_fastdiv_values(add_nsamples);
             // the add operand is F32 or has the type of x (e.g. a BF16 residual)
             if (add_t->type == GGML_TYPE_F32) {
-                rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, float, clamped>(
+                rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/true, /*do_scale*/false, float, void, clamped>(
                     blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
                     mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
                     mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,

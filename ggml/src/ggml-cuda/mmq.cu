@@ -384,7 +384,7 @@ void ggml_cuda_mul_mat_q(
             const int64_t ntj_chunk = (iter_ne11 + J_best - 1) / J_best;
 
             const mmq_args args = {
-                src0_d, src0->type, (const int *) src1_q8_1_ptr, nullptr, nullptr, dst_d + col*s1,
+                src0_d, src0->type, (const int *) src1_q8_1_ptr, nullptr, nullptr, (float *) dst_d + col*s1, dst->type,
                 src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
                 ne00, ne01, iter_ne11, s01, iter_ne11, s1,
                 ne02, ne12, s02, ys12, s2,
@@ -489,7 +489,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t iter_rows = iter_ne12*n_expert_used;
         const int32_t * ids_chunk = (const int32_t *) ids->data + token*ids_s1;
         const void * src1_chunk = (const char *) src1->data + token*src1->nb[2];
-        float * dst_chunk = dst_d + token*s2;
+        float * dst_chunk = (float *) dst_d + token*s2;
 
         ggml_cuda_launch_mm_ids_helper(ids_chunk, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             ne02, iter_ne12, n_expert_used, ne11, J_best, ids_s1, src1_ids_s1,
@@ -522,7 +522,7 @@ void ggml_cuda_mul_mat_q(
         // determines the z dimension of the CUDA grid.
         const int64_t ntj_chunk = (iter_rows + J_best - 1) / J_best + ne02;
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_chunk,
+            src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_chunk, dst->type,
             src1_scale.ptr,
             ne00, ne01, iter_rows, s01, iter_rows, s1,
             ne02,    1, s02, workspace_s12, s2,
