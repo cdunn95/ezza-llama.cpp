@@ -3908,8 +3908,24 @@ void server_models::command_replica_sleep(const std::string & name, const replic
     monitor->sleep(name, rep.id);
 }
 
-// min gap between sleep commands per replica; a stalled child that never acks would otherwise be re-sent every tick
-static constexpr int64_t SLEEP_SEND_COOLDOWN_MS = 30 * 1000;
+// retry cadence and cap for a sleep command whose completion ack never arrives: an episode
+// sends at most SLEEP_MAX_RETRIES commands, then waits for a new idle period
+static constexpr int64_t SLEEP_RETRY_MS    = 10 * 1000;
+static constexpr int     SLEEP_MAX_RETRIES = 3;
+
+// one router-forced sleep episode per replica: the command is sent once per idle period,
+// identified by rep.last_active. Completion is the child's SLEEPING status, not the
+// command receipt. A new idle period replaces a stale episode, so a late ack of an old
+// episode cannot suppress or overwrite the newer one.
+struct sleep_episode_t {
+    int64_t active      = -1; // the rep.last_active this episode was opened for
+    int     retries     = 0;  // commands sent so far
+    int64_t next_try_ms = 0;  // earliest time of the next retry
+    bool    closed      = false; // completed, given up, or cancelled: no more sends in this episode
+};
+
+// guarded by server_models::mutex, only dupe_sleep_loop() touches this
+static std::map<std::string, sleep_episode_t> s_sleep_episodes;
 
 void server_models::dupe_sleep_loop() {
     while (!dupe_sleep_stop.load()) {
@@ -3933,10 +3949,25 @@ void server_models::dupe_sleep_loop() {
                 continue;
             }
             for (auto & rep : inst.replicas) {
-                if (rep.status != SERVER_MODEL_STATUS_LOADED || rep.req_count != 0) {
+                const std::string rep_key = server_replica_key(name, rep.id);
+                sleep_episode_t & ep = s_sleep_episodes[rep_key];
+                if (ep.active != rep.last_active) {
+                    // a new idle period or a respawn: open a fresh episode, a pending one is stale
+                    ep = sleep_episode_t{ rep.last_active, 0, 0, false };
+                }
+                if (rep.status == SERVER_MODEL_STATUS_SLEEPING) {
+                    ep.closed = true; // the child reported the completed transition
                     continue;
                 }
-                if (stopping_models.count(server_replica_key(name, rep.id))) {
+                if (rep.status != SERVER_MODEL_STATUS_LOADED) {
+                    s_sleep_episodes.erase(rep_key); // the replica is gone, drop its episode state
+                    continue;
+                }
+                if (rep.req_count != 0) {
+                    continue;
+                }
+                if (stopping_models.count(rep_key)) {
+                    ep.closed = true;
                     continue;
                 }
                 if (sched->find_any(name)) {
@@ -3945,11 +3976,15 @@ void server_models::dupe_sleep_loop() {
                 if (now - rep.last_active <= idle_ms) {
                     continue;
                 }
-                if (now - rep.sleep_sent_ms < SLEEP_SEND_COOLDOWN_MS) {
+                if (ep.closed || ep.retries >= SLEEP_MAX_RETRIES || now < ep.next_try_ms) {
                     continue;
                 }
                 command_replica_sleep(name, rep);
-                rep.sleep_sent_ms = now;
+                ep.retries++;
+                ep.next_try_ms = now + SLEEP_RETRY_MS;
+                if (ep.retries >= SLEEP_MAX_RETRIES) {
+                    ep.closed = true; // the command or its ack was lost, give up on this episode
+                }
             }
         }
     }

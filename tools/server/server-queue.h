@@ -18,6 +18,7 @@ private:
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool req_sleep_now = false; // router-forced sleep, consumed on sleep entry, cancelled by new work
     bool req_slot_reset = false; // router ownership handoff, see request_slot_reset()
     int64_t t_slot_reset_req_us = 0; // when the reset was requested, guards against late tasks
     int64_t time_last_task = 0;

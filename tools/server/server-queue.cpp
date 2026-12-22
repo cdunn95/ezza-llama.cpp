@@ -44,6 +44,7 @@ int server_queue::post(server_task && task, bool front) {
     }
     if (reset_timer) {
         time_last_task = ggml_time_ms();
+        req_sleep_now  = false; // new work cancels a pending router-forced sleep
     }
     condition_tasks.notify_one();
     return task_id;
@@ -70,6 +71,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
     }
     if (reset_timer) {
         time_last_task = ggml_time_ms();
+        req_sleep_now  = false;
     }
     condition_tasks.notify_one();
     return 0;
@@ -80,6 +82,7 @@ void server_queue::defer(server_task && task) {
     QUE_DBG("defer task, id = %d\n", task.id);
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
+    req_sleep_now  = false;
     condition_tasks.notify_one();
 }
 
@@ -111,6 +114,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
 
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    req_sleep_now = false; // a new request cancels a pending router-forced sleep
     if (sleeping) {
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
@@ -282,11 +286,11 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     time_last_task = ggml_time_ms();
 
-    // router-forced sleep: wake the loop if it is sleeping and reset the idle timer
+    // router-forced sleep: the loop enters sleep at its next idle check, even when
+    // autonomous idle sleep is disabled; new work cancels a pending request
     server_set_sleep_command_handler([this]() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
-        time_last_task    = ggml_time_ms();
-        req_stop_sleeping = true;
+        req_sleep_now = true;
         condition_tasks.notify_all();
     });
 
@@ -305,7 +309,13 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0 || n_inflight > 0) {
+        if (n_inflight > 0) {
+            return false; // never interrupt active inference
+        }
+        if (req_sleep_now) {
+            return true;
+        }
+        if (idle_sleep_ms < 0) {
             return false;
         }
         int64_t now = ggml_time_ms();
@@ -360,6 +370,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
+                req_sleep_now = false; // the request is consumed
                 // Call order cb0 -> cb1 -> cb{N}
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
@@ -374,6 +385,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 }
                 QUE_INF("%s", "exiting sleeping state\n");
                 req_stop_sleeping = false;
+                req_sleep_now     = false; // a command repeated during sleep must not re-trigger it
                 // Call order cb{N} -> cb1 -> cb0
                 for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
                     callback_sleeping_state[i - 1](false);
