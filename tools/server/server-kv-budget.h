@@ -16,8 +16,15 @@
 // invalid claim when the cumulative budget is exhausted and the caller drops
 // the job.
 //
-// Fallback: when the table is unavailable or corrupt the budget is inert and
-// per-process behavior stands (try_acquire succeeds, release is a no-op).
+// The cap is router-owned: the router writes it (with a generation number)
+// through server_kv_budget_write_cap at registration/reload, children only
+// read it, re-read under flock at claim time, so a cap change takes effect
+// without a restart and never invalidates outstanding claims.
+//
+// Fail closed: when the table cannot be locked or mapped, new claims are
+// denied (the caller drops the staging job, inference keeps running). A
+// zero total_mib is a config choice, not a failure, it leaves the budget
+// inert and claims succeed.
 //
 // POSIX only. On Windows the budget is a no-op.
 class server_kv_budget {
@@ -61,3 +68,9 @@ private:
     uint64_t n_acquired_ = 0;
     uint64_t n_denied_   = 0;
 };
+
+// router side: write the configured staging cap into the shared table and
+// bump its generation, children never call this. Refuses (returns false,
+// err set) when another live router owns the table with a different cap.
+// A no-op returning true on non-POSIX.
+bool server_kv_budget_write_cap(const std::string & dir, size_t total_mib, std::string & err);

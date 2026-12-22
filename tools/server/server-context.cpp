@@ -1251,6 +1251,19 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // the last router-applied prompt cache resize: generation is -1 until the first one, the
+    // limit then seeds the cache creation in load_model() so it survives sleep/wake
+    int64_t kv_limit_generation = -1;
+    int32_t kv_limit_mib        = 0;
+
+    // a resize deferred while a handoff was in flight, retried by the idle/tick hooks
+    struct kv_resize_request {
+        bool    valid      = false;
+        int64_t generation = 0;
+        int32_t limit_mib  = 0;
+    };
+    kv_resize_request kv_resize_pending;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1391,6 +1404,63 @@ private:
         if (!handoff) {
             prompt_cache->flush_new_to_disk();
         }
+    }
+
+    // apply the pending router resize, run on the loop thread; returns false when deferred
+    bool apply_kv_resize() {
+        if (!kv_resize_pending.valid) {
+            return true;
+        }
+
+        // M7: a handoff extraction reads the prompt cache, the resize waits for it like the
+        // task dispatch does, the idle/tick hooks retry it
+        if (prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0) {
+            return false;
+        }
+
+        const int64_t generation = kv_resize_pending.generation;
+        const int32_t limit_mib  = kv_resize_pending.limit_mib;
+        kv_resize_pending.valid  = false;
+
+        if (generation < kv_limit_generation) {
+            SRV_WRN("ignoring stale prompt cache resize: generation %lld < applied %lld\n",
+                    (long long) generation, (long long) kv_limit_generation);
+            report_kv_resize(generation, "ignored_stale");
+            return true;
+        }
+
+        kv_limit_generation = generation;
+        kv_limit_mib        = limit_mib;
+
+        if (limit_mib == 0) {
+            // disabled: drop the cache, load_model() will not recreate it; the idle-slot
+            // saves dereference it unconditionally
+            params_base.cache_idle_slots = false;
+            prompt_cache.reset();
+        } else if (prompt_cache) {
+            prompt_cache->limit_size = limit_mib < 0 ? 0 : (size_t) limit_mib * 1024ull * 1024ull;
+            prompt_cache->update(); // evicts the oldest entries down to the new limit
+        } else {
+            // the cache was disabled at spawn, the resize enables it, RAM only
+            prompt_cache = std::make_unique<server_prompt_cache>(limit_mib, n_ctx);
+        }
+
+        report_kv_resize(generation, "applied");
+        return true;
+    }
+
+    // the router tracks the occupancy: a capacity acknowledgement alone is not proof of residency
+    void report_kv_resize(int64_t generation, const char * status) {
+        if (!callback_state) {
+            return;
+        }
+
+        callback_state(SERVER_STATE_KV_RESIZE, {
+            {"generation",      generation},
+            {"status",          status},
+            {"cap_mib",         kv_limit_mib},
+            {"occupancy_bytes", prompt_cache ? prompt_cache->size() : 0},
+        });
     }
 
     void destroy(bool on_sleep = false) {
@@ -1924,15 +1994,18 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
+        // a router resize overrides the spawn-time limit: 0 keeps the cache disabled after wake
+        const int32_t cache_ram_mib = kv_limit_generation >= 0 ? kv_limit_mib : params_base.cache_ram_mib;
+
+        if (cache_ram_mib != 0) {
+            if (cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
-                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", cache_ram_mib);
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(cache_ram_mib, n_ctx);
 
             if (!params_base.cache_disk_path.empty()) {
                 prompt_cache->lora_disk = params_base.lora_adapters;
@@ -2031,12 +2104,14 @@ private:
         });
         queue_tasks.on_idle([this]() {
             sweep_prompt_cache_to_disk();
+            apply_kv_resize(); // retry a resize deferred while a handoff was in flight
         });
         if (server_kv_new_config(params_base)) {
             // the idle tick starves under continuous task traffic (e.g. /metrics scrapes):
             // the tick trigger checks inference activity every iteration instead
             queue_tasks.on_tick([this]() {
                 sweep_prompt_cache_to_disk();
+                apply_kv_resize();
             });
 
             // a handoff completion clears the claim gate, retry the tasks it deferred:
@@ -2090,6 +2165,11 @@ private:
             if (saved) {
                 prompt_cache->update();
             }
+        });
+
+        queue_tasks.on_kv_resize([this](int64_t generation, int32_t limit_mib) {
+            kv_resize_pending = kv_resize_request{true, generation, limit_mib};
+            return apply_kv_resize();
         });
 
         metrics.init();

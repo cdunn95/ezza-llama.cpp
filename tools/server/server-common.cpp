@@ -2579,6 +2579,26 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                     SRV_INF("%s", "slot-reset command received from the router\n");
                 }
             }
+            if (line.find(CMD_ROUTER_TO_CHILD_KV_RESIZE) != std::string::npos) {
+                // payload: :<generation>:<limit_mib>, both integers required
+                int64_t generation = 0;
+                int32_t limit_mib  = 0;
+                bool ok = false;
+                const std::string payload = line.substr(line.find(CMD_ROUTER_TO_CHILD_KV_RESIZE) + strlen(CMD_ROUTER_TO_CHILD_KV_RESIZE));
+                char * p_end = nullptr;
+                generation = strtoll(payload.c_str(), &p_end, 10);
+                ok = p_end != payload.c_str() && *p_end == ':';
+                if (ok) {
+                    char * p_mib = p_end + 1;
+                    limit_mib = (int32_t) strtol(p_mib, &p_end, 10);
+                    ok = p_end != p_mib;
+                }
+                if (!ok) {
+                    SRV_WRN("malformed kv-resize command, ignoring: %s\n", line.c_str());
+                } else if (server_run_kv_resize_command_handler(generation, limit_mib)) {
+                    SRV_INF("%s", "kv-resize command received from the router\n");
+                }
+            }
         }
         if (eof) {
             SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
@@ -2833,6 +2853,23 @@ bool server_run_slot_reset_command_handler() {
         return false;
     }
     g_slot_reset_command_handler();
+    return true;
+}
+
+static std::mutex g_kv_resize_command_mtx;
+static std::function<void(int64_t, int32_t)> g_kv_resize_command_handler;
+
+void server_set_kv_resize_command_handler(std::function<void(int64_t, int32_t)> handler) {
+    std::lock_guard<std::mutex> lk(g_kv_resize_command_mtx);
+    g_kv_resize_command_handler = std::move(handler);
+}
+
+bool server_run_kv_resize_command_handler(int64_t generation, int32_t limit_mib) {
+    std::lock_guard<std::mutex> lk(g_kv_resize_command_mtx);
+    if (!g_kv_resize_command_handler) {
+        return false;
+    }
+    g_kv_resize_command_handler(generation, limit_mib);
     return true;
 }
 

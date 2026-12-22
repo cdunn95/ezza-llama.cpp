@@ -228,6 +228,11 @@ struct server_models_sched {
     // true when held[] already counts this replica: need models.mutex held by the caller
     bool admission_charged(const std::string & name, int replica_id);
 
+    // growth-delta reservation for the dynamic cache resize: adjust the key's in-flight host
+    // charge, false when bytes <= 0; need models.mutex held by the caller, as for reserve()
+    bool reserve_host_delta(const std::string & key, int64_t bytes);
+    void release_host_delta(const std::string & key, int64_t bytes);
+
     // run fn under models.mutex: the claim gate commits admission state that needs the
     // admission mutex, which server_models keeps private
     void with_admission_lock(const std::function<void (std::unique_lock<std::mutex> &)> & fn);

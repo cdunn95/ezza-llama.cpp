@@ -138,6 +138,7 @@ void server_queue::release_inflight() {
 void server_queue::terminate() {
     server_set_sleep_command_handler(nullptr);
     server_set_slot_reset_command_handler(nullptr);
+    server_set_kv_resize_command_handler(nullptr);
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
     condition_tasks.notify_all();
@@ -283,6 +284,19 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     }
 }
 
+void server_queue::run_kv_resize() {
+    // caller holds mutex_tasks
+    if (!req_kv_resize) {
+        return;
+    }
+    const int64_t generation = kv_resize_generation;
+    const int32_t limit_mib  = kv_resize_limit_mib;
+    req_kv_resize = false; // the request is consumed; a deferred resize is kept pending by the caller
+    if (callback_kv_resize && !callback_kv_resize(generation, limit_mib)) {
+        QUE_WRN("kv-resize generation %lld deferred\n", (long long) generation);
+    }
+}
+
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     time_last_task = ggml_time_ms();
 
@@ -297,6 +311,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     // router-forced slot reset: handled on the loop thread, below
     server_set_slot_reset_command_handler([this]() {
         request_slot_reset();
+    });
+
+    // router-forced prompt cache resize: handled on the loop thread, below
+    server_set_kv_resize_command_handler([this](int64_t generation, int32_t limit_mib) {
+        request_kv_resize(generation, limit_mib);
     });
 
     // spawn the worker thread used by yield_to_queue()
@@ -337,6 +356,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     callback_slot_reset(t_slot_reset_req_us);
                 }
             }
+            run_kv_resize();
         }
 
         // all tasks in the current loop is processed, slots data is now ready
@@ -362,7 +382,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty() || req_slot_reset) {
+            if (!running || !queue_tasks.empty() || req_slot_reset || req_kv_resize) {
                 break; // go back to process new tasks or terminate
             }
 
@@ -376,10 +396,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     cb(true);
                 }
                 req_stop_sleeping = false;
-                // wait until we are requested to exit sleeping state
-                condition_tasks.wait(lock, [&]{
-                    return (!running || req_stop_sleeping);
-                });
+                // wait until we are requested to exit sleeping state; a router resize is
+                // applied on this thread, the server stays asleep
+                while (true) {
+                    condition_tasks.wait(lock, [&]{
+                        return (!running || req_stop_sleeping || req_kv_resize);
+                    });
+                    if (!running || req_stop_sleeping) {
+                        break;
+                    }
+                    run_kv_resize();
+                }
                 if (!running) { // may changed during sleep
                     break; // terminate
                 }
@@ -397,7 +424,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running || req_slot_reset);
+                    return (!queue_tasks.empty() || !running || req_slot_reset || req_kv_resize);
                 });
                 if (res) {
                     break; // new task arrived or terminate

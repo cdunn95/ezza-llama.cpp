@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-kv-budget.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -104,6 +105,11 @@ struct server_monitor {
         push({ cmd_t::SLOT_RESET, {}, name, replica_id, 0, false });
     }
 
+    // thread-safe: command one replica's child to resize its prompt cache cap
+    void kv_resize(const std::string & name, int replica_id, int64_t generation, int32_t limit_mib) {
+        push({ cmd_t::KV_RESIZE, {}, name, replica_id, 0, false, generation, limit_mib });
+    }
+
 private:
     struct child_t {
         std::string name;
@@ -117,12 +123,14 @@ private:
     };
 
     struct cmd_t {
-        enum { WATCH, STOP, SLEEP, SLOT_RESET, QUIT } type;
+        enum { WATCH, STOP, SLEEP, SLOT_RESET, KV_RESIZE, QUIT } type;
         child_t child;
         std::string name;
         int  replica_id = -1;
         int  stop_timeout = 0;
         bool send_exit = false;
+        int64_t generation = -1; // kv-resize payload
+        int32_t limit_mib  = 0;  // kv-resize payload
     };
 
     void push(cmd_t && cmd) {
@@ -181,6 +189,21 @@ private:
                         break;
                     }
                     break;
+                case cmd_t::KV_RESIZE: {
+                    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                        if (it->name != cmd.name || it->replica_id != cmd.replica_id || it->role == SERVER_ROLE_MEASURE) {
+                            continue;
+                        }
+                        if (!it->eof) {
+                            char cmd_buf[128];
+                            snprintf(cmd_buf, sizeof(cmd_buf), "%s:%lld:%d",
+                                    CMD_ROUTER_TO_CHILD_KV_RESIZE, (long long) cmd.generation, (int) cmd.limit_mib);
+                            request_child_cmd(*it->proc, cmd_buf);
+                        }
+                        break;
+                    }
+                    break;
+                }
                 case cmd_t::QUIT:
                     return true;
             }
@@ -944,6 +967,49 @@ void server_models::resolve_dupe_settings(server_model_meta & meta) {
             meta.dupe_queue_timeout >= 0 ? meta.dupe_queue_timeout : base_params.model_dupe_queue_timeout);
 }
 
+// cache dir and disk size limit a preset configures, empty dir or -1 when unset
+static std::pair<std::string, int> server_cache_dir_budget(const common_preset & preset) {
+    std::string dir, val;
+    if (!preset.get_option("LLAMA_PERSISTENT_KV_DIR", dir)) {
+        preset.get_option("LLAMA_ARG_CACHE_DISK", dir);
+    }
+    if (dir.empty()) {
+        dir = common_get_env("LLAMA_PERSISTENT_KV_DIR");
+        if (dir.empty()) {
+            dir = common_get_env("LLAMA_ARG_CACHE_DISK");
+        }
+    }
+    if (!preset.get_option("LLAMA_PERSISTENT_KV_MB", val) && !preset.get_option("LLAMA_ARG_CACHE_DISK_MAX_SIZE", val)) {
+        val = common_get_env("LLAMA_PERSISTENT_KV_MB");
+        if (val.empty()) {
+            val = common_get_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE");
+        }
+    }
+    int budget = -1;
+    try {
+        budget = std::stoi(val);
+    } catch (...) {}
+    return std::make_pair(dir, budget);
+}
+
+// the staging RAM cap is router-owned: write it to the shared budget table so a
+// cap change takes effect without deleting the table, a refusal is logged only
+static void server_write_staging_cap(const common_preset & preset) {
+    const std::string dir = server_cache_dir_budget(preset).first;
+    std::string ram_val;
+    if (!preset.get_option("LLAMA_PERSISTENT_KV_RAM_MB", ram_val)) {
+        ram_val = common_get_env("LLAMA_PERSISTENT_KV_RAM_MB");
+    }
+    const int ram_mib = server_parse_int_or(ram_val, 0);
+    if (dir.empty() || ram_mib <= 0) {
+        return;
+    }
+    std::string err;
+    if (!server_kv_budget_write_cap(dir, (size_t) ram_mib, err)) {
+        SRV_ERR("persistent-KV staging budget: %s\n", err.c_str());
+    }
+}
+
 void server_models::add_model(server_model_meta && meta) {
     if (mapping.find(meta.name) != mapping.end()) {
         throw std::runtime_error(string_format("model '%s' appears multiple times", meta.name.c_str()));
@@ -995,36 +1061,13 @@ void server_models::add_model(server_model_meta && meta) {
 
     // the size limit is global over the shared cache dir: models sharing a dir with
     // different positive limits fight over it, reject the registration
-    auto cache_dir_budget = [](const common_preset & preset) {
-        std::string dir, val;
-        if (!preset.get_option("LLAMA_PERSISTENT_KV_DIR", dir)) {
-            preset.get_option("LLAMA_ARG_CACHE_DISK", dir);
-        }
-        if (dir.empty()) {
-            dir = common_get_env("LLAMA_PERSISTENT_KV_DIR");
-            if (dir.empty()) {
-                dir = common_get_env("LLAMA_ARG_CACHE_DISK");
-            }
-        }
-        if (!preset.get_option("LLAMA_PERSISTENT_KV_MB", val) && !preset.get_option("LLAMA_ARG_CACHE_DISK_MAX_SIZE", val)) {
-            val = common_get_env("LLAMA_PERSISTENT_KV_MB");
-            if (val.empty()) {
-                val = common_get_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE");
-            }
-        }
-        int budget = -1;
-        try {
-            budget = std::stoi(val);
-        } catch (...) {}
-        return std::make_pair(dir, budget);
-    };
-    const auto cache = cache_dir_budget(mapping[name].meta.preset);
+    const auto cache = server_cache_dir_budget(mapping[name].meta.preset);
     if (!cache.first.empty() && cache.second > 0) {
         for (const auto & [other_name, other] : mapping) {
             if (other_name == name) {
                 continue;
             }
-            const auto other_cache = cache_dir_budget(other.meta.preset);
+            const auto other_cache = server_cache_dir_budget(other.meta.preset);
             if (other_cache.first == cache.first && other_cache.second > 0 && other_cache.second != cache.second) {
                 throw std::runtime_error(string_format(
                         "models '%s' and '%s' share the disk cache dir '%s' with conflicting size limits (%d vs %d MiB)",
@@ -1032,6 +1075,8 @@ void server_models::add_model(server_model_meta && meta) {
             }
         }
     }
+
+    server_write_staging_cap(mapping[name].meta.preset);
 }
 
 static bool has_sidecar(const std::vector<std::string> & sidecars, const std::string & kind) {
@@ -1143,6 +1188,185 @@ static void scale_child_arg_mib(std::vector<std::string> & args, const std::stri
         return;
     }
 }
+
+
+// ack budget of a dispatched kv-resize: bounded wait, then bounded resends of the command
+static constexpr int64_t KV_RESIZE_ACK_TIMEOUT_MS = 15000;
+static constexpr int64_t KV_RESIZE_RETRY_MS       = 3000;
+static constexpr int     KV_RESIZE_MAX_RETRIES    = 3;
+
+// one replica's share of the aggregate budget: floor division, a share below 1 MiB
+// disables the replica instead of rounding up past the aggregate
+static int32_t kv_share_mib(int64_t budget_mib, size_t population) {
+    if (budget_mib <= 0 || population == 0) {
+        return 0;
+    }
+    const int64_t share = budget_mib / (int64_t) population;
+    return share < 1 ? 0 : (int32_t) share;
+}
+
+// the aggregate RAM cache budget is one configured value over all models and replicas;
+// presets that disagree keep the static per-spawn division, warned once
+bool server_models::kv_aggregate_mode() {
+    int64_t budget = -1;
+    bool mismatch = false;
+    for (const auto & [name, inst] : mapping) {
+        std::string val;
+        if (!inst.meta.preset.get_option("LLAMA_ARG_CACHE_RAM", val)) {
+            val = common_get_env("LLAMA_ARG_CACHE_RAM");
+        }
+        const int64_t mib = server_parse_int_or(val, 0);
+        if (budget < 0) {
+            budget = mib;
+        } else if (budget != mib) {
+            mismatch = true;
+            break;
+        }
+    }
+    if (mismatch && !kv_budget_warned) {
+        kv_budget_warned = true;
+        SRV_WRN("%s", "persistent-KV: model presets disagree on the RAM cache budget, keeping the static per-spawn division\n");
+    }
+    kv_budget_mib = (!mismatch && budget > 0) ? budget : 0;
+    return kv_budget_mib > 0;
+}
+
+// dispatch one resize command: the generation is monotonic per replica, the child ignores
+// a stale one; a resend re-pushes the in-flight command after a lost-command window
+void server_models::kv_send_resize(const std::string & name, int replica_id, int32_t limit_mib, bool resend) {
+    auto it = mapping.find(name);
+    if (it == mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {
+        return;
+    }
+    auto & rep = it->second.replicas[replica_id];
+    if (!resend && rep.kv_limit_mib == limit_mib && rep.kv_gen_pending != -1) {
+        return; // the same limit is already in flight
+    }
+    rep.kv_gen_sent += 1; // -1 -> 0
+    rep.kv_gen_pending = rep.kv_gen_sent;
+    rep.kv_limit_mib   = limit_mib;
+    monitor->kv_resize(name, replica_id, rep.kv_gen_sent, limit_mib);
+}
+
+// recompute the shares of the live population and dispatch the changes; a LOADING replica
+// without a child yet takes its cap from the spawn args instead
+void server_models::kv_reconcile() {
+    if (!kv_aggregate_mode()) {
+        return;
+    }
+    size_t population = 0;
+    for (const auto & [name, inst] : mapping) {
+        for (const auto & rep : inst.replicas) {
+            if (rep.is_running()) {
+                population++;
+            }
+        }
+    }
+    const int32_t share = kv_share_mib(kv_budget_mib, population);
+    for (const auto & [name, inst] : mapping) {
+        for (const auto & rep : inst.replicas) {
+            if (!rep.is_running() || rep.subproc == nullptr || rep.kv_limit_mib == share) {
+                continue;
+            }
+            kv_send_resize(name, rep.id, share, false);
+        }
+    }
+}
+
+
+// owner-mandated admission ordering: propose the share of the new population, request the
+// reductions from the replicas above it, wait for the applied acks, and only then let the
+// caller spawn. A reduction that is deferred, rejected or timed out defers the admission:
+// the previous committed caps are retained, the replica is marked degraded and the throw
+// keeps the request queued, the aggregate is never temporarily overcommitted.
+int32_t server_models::kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk) {
+    auto it = mapping.find(name);
+    if (it == mapping.end()) {
+        return 0;
+    }
+    if (!kv_aggregate_mode()) {
+        return -1;
+    }
+    // a degraded replica means an earlier reduction never landed: stop admitting this model
+    for (const auto & r : it->second.replicas) {
+        if (r.kv_degraded) {
+            throw std::runtime_error("persistent-KV budget of model '" + name + "' is degraded, admission deferred");
+        }
+    }
+    auto & rep = it->second.replicas[replica_id];
+    size_t population = 0; // the new replica is LOADING already, it counts
+    for (const auto & [oname, oinst] : mapping) {
+        for (const auto & o : oinst.replicas) {
+            if (o.is_running()) {
+                population++;
+            }
+        }
+    }
+    const int32_t share = kv_share_mib(kv_budget_mib, population);
+    rep.kv_limit_mib = share; // the spawn cap equals the reserved share
+    std::vector<std::pair<std::string, int>> required;
+    for (const auto & [oname, oinst] : mapping) {
+        for (const auto & o : oinst.replicas) {
+            if (!o.is_running() || o.subproc == nullptr || (oname == name && o.id == replica_id)) {
+                continue;
+            }
+            const int32_t cur = o.kv_cap_reported ? o.kv_committed_mib : o.kv_limit_mib;
+            if (cur > share) {
+                kv_send_resize(oname, o.id, share, false);
+                required.push_back({ oname, o.id });
+            }
+        }
+    }
+    auto acked = [&](const std::string & oname, int orid) {
+        auto oit = mapping.find(oname);
+        if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
+            return true; // the replica is gone, its capacity is freed
+        }
+        const auto & o = oit->second.replicas[orid];
+        if (!o.is_running()) {
+            return true; // it exited while we waited, the reconcile recomputes the shares
+        }
+        return o.kv_cap_reported && o.kv_committed_mib <= share && o.kv_gen_pending == -1;
+    };
+    const int64_t deadline = ggml_time_ms() + KV_RESIZE_ACK_TIMEOUT_MS;
+    int retries = 0;
+    int64_t last_send = ggml_time_ms();
+    while (true) {
+        bool done = true;
+        for (const auto & [oname, orid] : required) {
+            if (!acked(oname, orid)) {
+                done = false;
+                break;
+            }
+        }
+        if (done) {
+            return share;
+        }
+        const int64_t now = ggml_time_ms();
+        if (now >= deadline) {
+            for (const auto & [oname, orid] : required) {
+                auto oit = mapping.find(oname);
+                if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()
+                        && oit->second.replicas[orid].is_running()) {
+                    oit->second.replicas[orid].kv_degraded = true;
+                }
+            }
+            throw std::runtime_error("persistent-KV budget reduction of model '" + name + "' was not acknowledged, admission deferred");
+        }
+        cv.wait_for(lk, std::chrono::milliseconds((std::min)(deadline - now, KV_RESIZE_RETRY_MS)));
+        // a lost command never acks: resend the in-flight ones a bounded number of times
+        if (retries < KV_RESIZE_MAX_RETRIES && ggml_time_ms() - last_send >= KV_RESIZE_RETRY_MS) {
+            retries++;
+            last_send = ggml_time_ms();
+            for (const auto & [oname, orid] : required) {
+                if (!acked(oname, orid)) {
+                    kv_send_resize(oname, orid, share, true);
+                }
+            }
+        }
+    }
+}
+
 
 // any replica of the model is up
 bool server_models::instance_running(const server_models::instance_t & inst) {
@@ -1687,6 +1911,9 @@ void server_models::load_models() {
                 }
             }
             inst.meta.preset = it->second;
+
+            // the updated preset may carry a new staging cap, the write is idempotent
+            server_write_staging_cap(inst.meta.preset);
             if (inst.meta.is_spawned()) {
                 // a spawned model that exited and is in a source now, for ex. the -hf it downloaded
                 inst.meta.source = get_source(name);
@@ -2225,6 +2452,20 @@ void server_models::load_replica(const std::string & name, int replica_id, const
         throw std::runtime_error("failed to get a port number");
     }
 
+    // the aggregate budget ordering runs before the spawn: reductions to the share of the
+    // new population are acknowledged first, a timeout defers the admission (the throw
+    // releases the reservation guard above and keeps the request queued)
+    if (opts.role == SERVER_ROLE_INSTANCE) {
+        try {
+            kv_admit(name, replica_id, lk);
+        } catch (...) {
+            // do not wedge the replica in LOADING, the deferred admission must be retryable
+            rep.status = SERVER_MODEL_STATUS_UNLOADED;
+            cv.notify_all();
+            throw;
+        }
+    }
+
     rep.subproc = std::make_shared<server_subproc>();
     {
         SRV_INF("spawning server instance with name=%s on port %d for replica %d\n", meta.name.c_str(), rep.port, replica_id);
@@ -2267,22 +2508,34 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                 set_child_env(child_env, "LLAMA_ARG_THREADS", std::to_string(part.threads));
                 set_child_env(child_env, "LLAMA_ARG_THREADS_HTTP", std::to_string(part.threads_http));
             }
-            // the plain RAM cache budget is a cumulative host cap: divide by every live
-            // instance at spawn time, all models and replicas, each slot counts once, a
-            // sleeping child keeps its cache. LLAMA_PERSISTENT_KV_RAM_MB is deliberately
-            // NOT divided: it is the cumulative KV staging cap, each child registers it
-            // against the shared global budget table
-            size_t live_slots = 0;
-            for (const auto & inst : mapping) {
-                for (const auto & other : inst.second.replicas) {
-                    if (other.is_running()) {
-                        live_slots++;
+            // the plain RAM cache budget is a cumulative host cap. In aggregate mode the
+            // spawn cap is the share kv_admit() reserved for this replica, reconciled over
+            // the live population. In static mode it divides by every live instance at
+            // spawn time. LLAMA_PERSISTENT_KV_RAM_MB is deliberately NOT divided: it is
+            // the cumulative KV staging cap, each child registers it against the shared
+            // global budget table
+            if (kv_aggregate_mode()) {
+                const int32_t share = rep.kv_limit_mib; // 0 disables the cache
+                set_child_env(child_env, "LLAMA_ARG_CACHE_RAM", std::to_string(share));
+                for (size_t i = 0; i + 1 < child_args.size(); i++) {
+                    if (child_args[i] == "--cache-ram") {
+                        child_args[i + 1] = std::to_string(share);
+                        break;
                     }
                 }
+            } else {
+                size_t live_slots = 0;
+                for (const auto & inst : mapping) {
+                    for (const auto & other : inst.second.replicas) {
+                        if (other.is_running()) {
+                            live_slots++;
+                        }
+                    }
+                }
+                const int bound = (int) live_slots;
+                scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", bound);
+                scale_child_arg_mib(child_args, "--cache-ram", bound);
             }
-            const int bound = (int) live_slots;
-            scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", bound);
-            scale_child_arg_mib(child_args, "--cache-ram", bound);
         }
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
@@ -2837,6 +3090,20 @@ void server_models::update_status(const std::string & name, int replica_id, cons
             if (rep.loaded_info.is_object()) {
                 rep.loaded_info.erase("progress");
             }
+            // the replica left the population, its budget state goes with it
+            rep.kv_gen_sent      = -1;
+            rep.kv_gen_pending   = -1;
+            rep.kv_limit_mib     = 0;
+            rep.kv_committed_mib = -1;
+            rep.kv_occupancy_bytes = 0;
+            rep.kv_cap_reported  = false;
+            rep.kv_degraded      = false;
+        }
+        if (to_loaded) {
+            // the child runs with the spawn-time cap until the first resize ack replaces it
+            rep.kv_committed_mib = rep.kv_limit_mib;
+            rep.kv_cap_reported  = true;
+            rep.kv_degraded      = false;
         }
         if (!args.loaded_info.is_null()) {
             rep.loaded_info = args.loaded_info;
@@ -2890,6 +3157,10 @@ void server_models::update_status(const std::string & name, int replica_id, cons
         }
         // a replica that comes up idle or goes down changes the slot count for queued requests
         sched->tick(lk);
+        if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
+            // the population shrank: recompute the shares, the freed capacity may grow
+            kv_reconcile();
+        }
     }
     // broadcast status change to SSE
     {
@@ -3703,6 +3974,41 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
         case SERVER_STATE_SLEEPING:
             {
                 update_status(name, replica_id, { SERVER_MODEL_STATUS_SLEEPING });
+            } break;
+        case SERVER_STATE_KV_RESIZE:
+            {
+                // exactly one report per consumed kv-resize command, see apply_kv_resize()
+                const int64_t generation = json_value(payload, "generation", (int64_t) -1);
+                const std::string status = json_value(payload, "status", std::string());
+                const int64_t cap_mib    = json_value(payload, "cap_mib", (int64_t) 0);
+                const int64_t occupancy  = json_value(payload, "occupancy_bytes", (int64_t) 0);
+                std::lock_guard<std::mutex> lk(mutex);
+                auto it = mapping.find(name);
+                if (it != mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
+                    auto & rep = it->second.replicas[replica_id];
+                    rep.kv_occupancy_bytes = occupancy;
+                    if (status == "applied" && generation == rep.kv_gen_pending) {
+                        // a growth ack reserves the physical delta until the child's next
+                        // memory report; the entry is cleared wholesale on UNLOADED
+                        if (rep.kv_cap_reported && cap_mib > rep.kv_committed_mib) {
+                            sched->reserve_host_delta(server_replica_key(name, replica_id),
+                                    (cap_mib - (int64_t) rep.kv_committed_mib) * 1024 * 1024);
+                        }
+                        rep.kv_committed_mib = (int32_t) cap_mib;
+                        rep.kv_cap_reported  = true;
+                        rep.kv_gen_pending   = -1;
+                        rep.kv_degraded      = false;
+                    } else if (status == "ignored_stale") {
+                        // the child applied a newer generation: adopt its cap, drop the pending
+                        rep.kv_committed_mib = (int32_t) cap_mib;
+                        rep.kv_cap_reported  = true;
+                        rep.kv_gen_pending   = -1;
+                    } else {
+                        SRV_WRN("unexpected kv-resize report for %s: generation %lld status %s\n",
+                                server_replica_key(name, replica_id).c_str(), (long long) generation, status.c_str());
+                    }
+                    cv.notify_all(); // wake the admission protocol waiting for the ack
+                }
             } break;
         default:
             // should never happen, but just in case

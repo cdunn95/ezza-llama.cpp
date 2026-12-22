@@ -153,6 +153,16 @@ struct replica_t {
     int64_t last_respawn_ms = 0; // crash re-spawn backoff for --model-dupe-min
     int64_t sleep_sent_ms = 0; // last sleep command sent to this replica, for send cooldown
 
+    // router-owned prompt cache budget state: the aggregate RAM cache budget divided
+    // over the live population, reconciled as the population changes
+    int64_t kv_gen_sent      = -1;  // last kv-resize generation sent to this child
+    int64_t kv_gen_pending   = -1;  // generation of the in-flight resize command, -1 = none
+    int32_t kv_limit_mib     = 0;   // current assigned cap: spawn cap or last dispatched share
+    int32_t kv_committed_mib = -1;  // cap acknowledged by the child, -1 = unknown
+    int64_t kv_occupancy_bytes = 0; // last reported occupancy (used bytes, not capacity)
+    bool    kv_cap_reported   = false; // the child acknowledged a cap for the current assignment
+    bool    kv_degraded       = false; // an ack timed out: stop admitting this model's replicas
+
     // a spawned model runs in the cwd and with the extra env of the request that started it
     std::string              spawn_cwd = {};
     std::vector<std::string> spawn_env = {}; // KEY=VALUE
@@ -552,6 +562,22 @@ private:
 
     // set to true while load_models() is executing a reload; load() will wait until clear
     bool is_reloading = false;
+
+    // aggregate RAM prompt cache budget (MiB) over the live population, 0 = static mode
+    // (budget unset, or the model presets disagree: keep the static per-spawn division)
+    int64_t kv_budget_mib   = 0;
+    bool    kv_budget_warned = false; // the preset-mismatch warning fires once
+
+    // resolve the aggregate budget from the current mapping, false = static mode; need mutex held
+    bool kv_aggregate_mode();
+    // dispatch a kv-resize command to one replica, gen = kv_gen_sent + 1; need mutex held
+    void kv_send_resize(const std::string & name, int replica_id, int32_t limit_mib, bool resend);
+    // recompute the shares of the live population and dispatch the changes; need mutex held
+    void kv_reconcile();
+    // admission ordering: reduce the existing replicas to the share of the new population
+    // and wait for the applied acks; returns the reserved share, -1 in static mode,
+    // throws to defer the admission when a reduction is not acknowledged
+    int32_t kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk);
 
     // if true, the next get_meta() will trigger a reload of model list
     bool need_reload = false;

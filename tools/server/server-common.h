@@ -878,6 +878,7 @@ static inline server_role_type server_role_type_from_str(const std::string & str
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
 #define CMD_ROUTER_TO_CHILD_SLEEP "cmd_router_to_child:sleep"
 #define CMD_ROUTER_TO_CHILD_SLOT_RESET "cmd_router_to_child:slot-reset"
+#define CMD_ROUTER_TO_CHILD_KV_RESIZE "cmd_router_to_child:kv-resize" // followed by :<generation>:<limit_mib>
 #define CMD_CHILD_TO_ROUTER_STATE "cmd_child_to_router:state:" // followed by json string
 
 // address a child binds to: the router may listen on 0.0.0.0, but reaches its children locally
@@ -891,6 +892,7 @@ enum server_state {
     SERVER_STATE_LOADING,
     SERVER_STATE_READY,
     SERVER_STATE_SLEEPING,
+    SERVER_STATE_KV_RESIZE, // sent after a router-forced prompt cache resize, see apply_kv_resize()
 };
 
 static inline std::string server_state_to_str(server_state state) {
@@ -900,6 +902,7 @@ static inline std::string server_state_to_str(server_state state) {
         case SERVER_STATE_LOADING:     return "loading";
         case SERVER_STATE_READY:       return "ready";
         case SERVER_STATE_SLEEPING:    return "sleeping";
+        case SERVER_STATE_KV_RESIZE:   return "kv-resize";
         default: GGML_ASSERT(false && "invalid server_state");
     }
 }
@@ -910,6 +913,7 @@ static inline server_state server_state_from_str(const std::string & str) {
     if (str == "loading")     return SERVER_STATE_LOADING;
     if (str == "ready")       return SERVER_STATE_READY;
     if (str == "sleeping")    return SERVER_STATE_SLEEPING;
+    if (str == "kv-resize")   return SERVER_STATE_KV_RESIZE;
     GGML_ASSERT(false && "invalid server_state string");
 }
 

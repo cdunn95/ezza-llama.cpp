@@ -21,6 +21,9 @@ private:
     bool req_sleep_now = false; // router-forced sleep, consumed on sleep entry, cancelled by new work
     bool req_slot_reset = false; // router ownership handoff, see request_slot_reset()
     int64_t t_slot_reset_req_us = 0; // when the reset was requested, guards against late tasks
+    bool req_kv_resize = false; // router prompt cache resize, see request_kv_resize()
+    int64_t kv_resize_generation = 0; // payload of the pending resize
+    int32_t kv_resize_limit_mib  = 0;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -49,6 +52,7 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::function<void(int64_t)>              callback_slot_reset; // arg: t_slot_reset_req_us
+    std::function<bool(int64_t, int32_t)>     callback_kv_resize;  // args: generation, limit in MiB; false defers
     std::function<void(void)>                 callback_idle;
     std::function<void(void)>                 callback_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
@@ -84,6 +88,16 @@ public:
         std::unique_lock<std::mutex> lock(mutex_tasks);
         req_slot_reset      = true;
         t_slot_reset_req_us = ggml_time_us();
+        condition_tasks.notify_all();
+    }
+
+    // the router resizes this replica's prompt cache limit, applied on the start_loop() thread;
+    // a later request replaces a pending one, the callback reports the outcome
+    void request_kv_resize(int64_t generation, int32_t limit_mib) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        req_kv_resize        = true;
+        kv_resize_generation = generation;
+        kv_resize_limit_mib  = limit_mib;
         condition_tasks.notify_all();
     }
 
@@ -163,6 +177,14 @@ public:
         callback_slot_reset = std::move(callback);
     }
 
+    // Register the function run for a router-forced prompt cache resize; the caller holds
+    // mutex_tasks, the args are the generation and the new limit in MiB
+    // returning false defers the resize: it is dropped here, the caller keeps it pending and
+    // retries it from its idle/tick hooks (e.g. while a handoff is in flight)
+    void on_kv_resize(std::function<bool(int64_t, int32_t)> callback) {
+        callback_kv_resize = std::move(callback);
+    }
+
     // Register the function run on the loop thread while it waits with no work, about once
     // per second, not holding mutex_tasks; e.g. the periodic prompt cache durability sweep
     void on_idle(std::function<void()> callback) {
@@ -178,6 +200,9 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // consume the pending resize and run the callback; caller holds mutex_tasks
+    void run_kv_resize();
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process

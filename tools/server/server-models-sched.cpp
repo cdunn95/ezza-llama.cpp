@@ -1126,6 +1126,32 @@ bool server_models_sched::admission_charged(const std::string & name, int replic
     return held.count(server_replica_key(name, replica_id)) > 0;
 }
 
+// the growth-delta entry point of the dynamic cache resize: the physical delta between the
+// growth ack and the child's next memory report is not in host_inflight yet, the router
+// adjusts it here so available("Host") sees it during the gap
+bool server_models_sched::reserve_host_delta(const std::string & key, int64_t bytes) {
+    if (bytes <= 0) {
+        return false;
+    }
+    auto it = host_inflight.find(key);
+    const int64_t base = it == host_inflight.end() ? 0 : (int64_t) it->second;
+    host_inflight[key] = (size_t) (base + bytes);
+    return true;
+}
+
+void server_models_sched::release_host_delta(const std::string & key, int64_t bytes) {
+    auto it = host_inflight.find(key);
+    if (it == host_inflight.end()) {
+        return;
+    }
+    const int64_t rest = (int64_t) it->second - bytes;
+    if (rest <= 0) {
+        host_inflight.erase(it); // same baseline handling as reserve(): a non-positive charge is erased
+    } else {
+        it->second = (size_t) rest;
+    }
+}
+
 void server_models_sched::with_admission_lock(const std::function<void (std::unique_lock<std::mutex> &)> & fn) {
     std::unique_lock<std::mutex> lk(models.mutex);
     fn(lk);
