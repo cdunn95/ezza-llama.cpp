@@ -292,7 +292,7 @@ struct server_models_sched {
 
     entry_t * find(const std::string & model_id, int replica_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
-    size_t count_running();
+    size_t count_running() const;
     size_t count_loading();
 
     // all below need models.mutex
@@ -302,14 +302,17 @@ struct server_models_sched {
     void calibrate(const server_model_memory & mem, const std::string & reporter);
     void reserve(const std::string & name, int replica_id); // count the replica's memory (effective, else min)
     void release(const std::string & name, int replica_id);
-    // total - external - what the instances hold; exclude_key skips one replica's own charge
+    // total - external - what the instances hold; exclude_key skips one replica's own charge;
+    // "Host" returns the real free host DRAM, held is not subtracted from it
     int64_t available(const std::string & dev, const std::string & exclude_key = "") const;
+    // the candidate's share of the divided --cache-ram budget, 0 when the cache is off
+    size_t host_cache_share() const;
     // free memory of a device that never reported, probed from the router, -1 when unknown
     int64_t probe_available(const std::string & dev) const;
     // true when the replica's designated device has no measured row and the probe fails
     bool probe_blocked(const std::string & name, int replica_id) const;
     // bytes missing per device to load the replica at its min, empty if it fits;
-    // a replica with a designated device is checked against that device only
+    // a replica with a designated device is checked against that device only, plus "Host"
     std::map<std::string, size_t> deficit(const std::string & name, int replica_id) const;
     // false when no running replica holds memory on a deficit device, so no eviction can free it;
     // exclude_key skips the subject replica's own claim-time charge

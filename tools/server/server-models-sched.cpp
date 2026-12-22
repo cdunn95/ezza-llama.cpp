@@ -9,6 +9,23 @@
 
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
 
+// real free host DRAM at admission time, -1 when /proc/meminfo is unreadable
+static int64_t host_free_bytes() {
+    FILE * f = std::fopen("/proc/meminfo", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[256];
+    int64_t kb = -1;
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        if (std::sscanf(line, "MemAvailable: %" PRId64 " kB", &kb) == 1) {
+            break;
+        }
+    }
+    std::fclose(f);
+    return kb < 0 ? -1 : kb * 1024;
+}
+
 //
 // server_model_memory
 //
@@ -476,7 +493,7 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
     GGML_ASSERT(lk.owns_lock() && lk.mutex() == &models.mutex);
 }
 
-size_t server_models_sched::count_running() {
+size_t server_models_sched::count_running() const {
     size_t count = 0;
     for (const auto & m : models.mapping) {
         for (const auto & rep : m.second.replicas) {
@@ -671,6 +688,9 @@ void server_models_sched::make_room(const std::string & name, int replica_id) {
             }
             if (missing.empty()) {
                 // global instance-count exhaustion: the established global LRU victim
+                victim = pick_victim(lk);
+            } else if (missing.count("Host") > 0) {
+                // a host DRAM deficit is freed by any replica's cache: the global LRU victim
                 victim = pick_victim(lk);
             } else {
                 // device-specific memory exhaustion: only a replica holding memory on a deficit
@@ -1012,7 +1032,21 @@ void server_models_sched::with_admission_lock(const std::function<void (std::uni
     fn(lk);
 }
 
+size_t server_models_sched::host_cache_share() const {
+    const int64_t mib = models.base_params.cache_ram_mib;
+    if (mib <= 0) {
+        return 0;
+    }
+    // the spawn divisor counts the new replica itself, so admission adds it here
+    return (size_t) mib * 1024 * 1024 / (count_running() + 1);
+}
+
 int64_t server_models_sched::available(const std::string & dev, const std::string & exclude_key) const {
+    if (dev == "Host") {
+        // real free DRAM: running children are already outside MemAvailable, held is not subtracted
+        const int64_t free = host_free_bytes();
+        return free < 0 ? INT64_MAX : free;
+    }
     auto dm = device_memory.find(dev);
     if (dm == device_memory.end()) {
         return INT64_MAX; // never reported, nothing to check against
@@ -1101,10 +1135,14 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
         return {};
     }
     std::vector<std::pair<std::string, size_t>> rows;
+    int64_t host_charge = 0;
     for (const auto & d : it->second.memory.min->devices) {
-        // host memory is assumed unlimited, same as --fit
-        if (!d.is_device() || d.total == 0) {
+        if (d.kind == "host") {
+            host_charge = (int64_t) d.self() + (int64_t) host_cache_share();
             continue;
+        }
+        if (!d.is_device() || d.total == 0) {
+            continue; // buffer types are unmeasured, same as --fit
         }
         rows.emplace_back(d.name, d.self());
     }
@@ -1132,18 +1170,27 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
     const int64_t margin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
     // the subject replica's own claim-time charge must not count against its admission
     const std::string self_key = server_replica_key(name, replica_id);
-    return server_memory_deficit(rows, device,
+    auto missing = server_memory_deficit(rows, device,
             [this, &self_key](const std::string & dev) { return available(dev, self_key); },
             [this](const std::string & dev) {
                 const int64_t p = probe_available(dev);
                 return p < 0 ? INT64_MAX : p;
             },
             margin);
+    // the host footprint is checked on its own: a designated device must not absorb host bytes
+    const int64_t host_avail = available("Host");
+    if (host_charge > 0 && host_avail != INT64_MAX && host_charge > host_avail - margin) {
+        missing["Host"] = (size_t) (host_charge - std::max<int64_t>(0, host_avail - margin));
+    }
+    return missing;
 }
 
 bool server_models_sched::eviction_can_resolve(const std::map<std::string, size_t> & missing, const std::string & exclude_key) const {
     if (missing.empty()) {
         return true; // a capacity rejection, eviction frees slots
+    }
+    if (missing.count("Host") > 0) {
+        return true; // evicting any replica frees its prompt cache
     }
     for (const auto & [key, devs] : held) {
         if (key == exclude_key) {
