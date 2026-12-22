@@ -72,7 +72,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             // A forked sequence can later diverge into a different physical cell.
             // Preserving all of its historical ring planes across that move needs a multi-sequence copy planner.
             // until that exists, keep the proven plane-indexed path for parallel contexts instead of advertising history which remains in the source cell.
-            ring_enabled = n_rs_seq > 0 && n_seq_max == 1;
+            // rs_replay keeps a single state plane and never writes ring snapshots, so the ring cannot back rollbacks there
+            ring_enabled = n_rs_seq > 0 && n_seq_max == 1 && !rs_replay;
             if (ring_enabled && !ring_backends_ok(model, offload)) {
                 LLAMA_LOG_INFO("%s: snapshot ring disabled, the model runs on a backend where it is not verified\n", __func__);
                 ring_enabled = false;
