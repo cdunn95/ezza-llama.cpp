@@ -1106,6 +1106,26 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
     env.push_back(key + "=" + value);
 }
 
+// divide a positive MiB env budget across the replica bound: unset and non-positive
+// values (-1 no limit, 0 disable) pass through untouched, results floor with a
+// minimum of 1 so a small budget never collapses to 0
+static void scale_child_env_mib(std::vector<std::string> & env, const std::string & key, int bound) {
+    if (bound <= 1) {
+        return;
+    }
+    for (auto & e : env) {
+        if (e.rfind(key + "=", 0) != 0) {
+            continue;
+        }
+        const int val = server_parse_int_or(e.substr(key.size() + 1), 0);
+        if (val <= 0) {
+            continue;
+        }
+        e = key + "=" + std::to_string(std::max(1, val / bound));
+        return;
+    }
+}
+
 // any replica of the model is up
 bool server_models::instance_running(const server_models::instance_t & inst) {
     for (const auto & rep : inst.replicas) {
@@ -2228,6 +2248,12 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                 // the child thread pools follow the slice instead of the full host width
                 set_child_env(child_env, "LLAMA_ARG_THREADS", std::to_string(part.threads));
                 set_child_env(child_env, "LLAMA_ARG_THREADS_HTTP", std::to_string(part.threads_http));
+            }
+            // the RAM KV budgets are cumulative host caps, not per-replica: divide the
+            // configured values by the replica bound so N children stay within budget
+            if (base_params.models_max > 0) {
+                scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", base_params.models_max);
+                scale_child_env_mib(child_env, "LLAMA_PERSISTENT_KV_RAM_MB", base_params.models_max);
             }
         }
 
