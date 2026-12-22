@@ -1126,6 +1126,24 @@ static void scale_child_env_mib(std::vector<std::string> & env, const std::strin
     }
 }
 
+// same division for a CLI arg value, which the child parse applies over the env
+static void scale_child_arg_mib(std::vector<std::string> & args, const std::string & key, int bound) {
+    if (bound <= 1) {
+        return;
+    }
+    for (size_t i = 0; i + 1 < args.size(); i++) {
+        if (args[i] != key) {
+            continue;
+        }
+        const int val = server_parse_int_or(args[i + 1], 0);
+        if (val <= 0) {
+            continue;
+        }
+        args[i + 1] = std::to_string(std::max(1, val / bound));
+        return;
+    }
+}
+
 // any replica of the model is up
 bool server_models::instance_running(const server_models::instance_t & inst) {
     for (const auto & rep : inst.replicas) {
@@ -2255,6 +2273,7 @@ void server_models::load_replica(const std::string & name, int replica_id, const
             // KV staging cap, each child registers it against the shared global budget table
             if (base_params.models_max > 0) {
                 scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", base_params.models_max);
+                scale_child_arg_mib(child_args, "--cache-ram", base_params.models_max);
             }
         }
 
