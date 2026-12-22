@@ -135,6 +135,12 @@ server_kv_budget::server_kv_budget(const std::string & dir, size_t total_mib)
         SRV_ERR("kv budget: cannot open table: %s\n", strerror(errno));
         return;
     }
+    // serialize init across replicas: hold the lock through sizing, mapping and
+    // first generation; error returns leave the lock to the destructor's close
+    if (flock(d->lock_fd, LOCK_EX) != 0) {
+        SRV_ERR("kv budget: cannot lock table: %s\n", strerror(errno));
+        return;
+    }
     d->table_size = sizeof(kv_budget_table_header) + (size_t) KV_BUDGET_MAX_CLAIMS * sizeof(kv_budget_claim_rec);
     if (ftruncate(d->table_fd, (off_t) d->table_size) != 0) {
         SRV_ERR("kv budget: cannot size table: %s\n", strerror(errno));
@@ -161,6 +167,7 @@ server_kv_budget::server_kv_budget(const std::string & dir, size_t total_mib)
         SRV_WRN("kv budget: table cap %llu MiB, configured %zu MiB, keeping the table\n",
                 (unsigned long long) d->header->total_mib, total_mib);
     }
+    flock(d->lock_fd, LOCK_UN);
     d->self_pid   = getpid();
     d->self_start = proc_starttime(d->self_pid);
     d->total_mib_eff = (size_t) d->header->total_mib;
@@ -176,6 +183,7 @@ server_kv_budget::~server_kv_budget() {
             if (d->recs[i].seq != 0 && d->recs[i].pid == (uint32_t) d->self_pid &&
                     d->recs[i].starttime == d->self_start) {
                 d->recs[i].seq = 0;
+                d->recs[i].mib = 0;
             }
         }
         flock(d->lock_fd, LOCK_UN);
@@ -208,6 +216,7 @@ void server_kv_budget::cleanup() {
         }
         if (!pid_alive_with_starttime((pid_t) r.pid, r.starttime)) {
             r.seq = 0; // the dead child never released its claim
+            r.mib = 0;
         }
     }
     flock(d->lock_fd, LOCK_UN);
@@ -243,7 +252,9 @@ server_kv_budget::claim server_kv_budget::try_acquire(size_t mib) {
     }
     size_t used = 0;
     for (int i = 0; i < KV_BUDGET_MAX_CLAIMS; i++) {
-        used += (size_t) d->recs[i].mib;
+        if (d->recs[i].seq != 0) {
+            used += (size_t) d->recs[i].mib;
+        }
     }
     if (used + mib > d->total_mib_eff) {
         flock(d->lock_fd, LOCK_UN);
@@ -285,6 +296,7 @@ void server_kv_budget::release(server_kv_budget::claim c) {
         kv_budget_claim_rec & r = d->recs[i];
         if (r.seq == c.seq && r.pid == (uint32_t) d->self_pid && r.starttime == d->self_start) {
             r.seq = 0;
+            r.mib = 0;
             break;
         }
     }
@@ -307,7 +319,9 @@ size_t server_kv_budget::used_mib() const {
     }
     size_t used = 0;
     for (int i = 0; i < KV_BUDGET_MAX_CLAIMS; i++) {
-        used += (size_t) d->recs[i].mib;
+        if (d->recs[i].seq != 0) {
+            used += (size_t) d->recs[i].mib;
+        }
     }
     return used;
 #else
