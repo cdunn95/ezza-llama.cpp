@@ -437,7 +437,7 @@ void ggml_cuda_mul_mat_q(
         }
         if (ok) ok = ids_src1.try_alloc(chunk_rows) != nullptr;
         if (ok) ok = ids_dst.try_alloc(chunk_rows + J_best-1) != nullptr; // padded for unconditional memory access
-        if (ok) ok = tile_spec.try_alloc((chunk_rows + J_best - 1) / J_best + ne02) != nullptr;
+        if (ok) ok = tile_spec.try_alloc(ggml_cuda_mm_ids_n_tiles(ne02, chunk_rows, J_best)) != nullptr;
         if (!ok) {
             reset_workspaces();
         }
@@ -520,7 +520,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t workspace_s13 = iter_ne12*workspace_s12;
         // ne02 is used instead of iter_ne12 because the number of y channels
         // determines the z dimension of the CUDA grid.
-        const int64_t ntj_chunk = (iter_rows + J_best - 1) / J_best + ne02;
+        const int64_t ntj_chunk = ggml_cuda_mm_ids_n_tiles(ne02, iter_rows, J_best);
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_chunk, dst->type,
             src1_scale.ptr,
