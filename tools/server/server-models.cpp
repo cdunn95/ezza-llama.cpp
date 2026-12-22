@@ -2268,12 +2268,22 @@ void server_models::load_replica(const std::string & name, int replica_id, const
                 set_child_env(child_env, "LLAMA_ARG_THREADS_HTTP", std::to_string(part.threads_http));
             }
             // the plain RAM cache budget is a cumulative host cap, not per-replica: divide
-            // the configured value by the replica bound so N children stay within budget.
+            // by the replicas live at spawn time (this one included, sleeping children keep
+            // their cache) so N children stay within budget.
             // LLAMA_PERSISTENT_KV_RAM_MB is deliberately NOT divided: it is the cumulative
             // KV staging cap, each child registers it against the shared global budget table
             if (base_params.models_max > 0) {
-                scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", base_params.models_max);
-                scale_child_arg_mib(child_args, "--cache-ram", base_params.models_max);
+                size_t active = 0;
+                for (const auto & inst : mapping) {
+                    for (const auto & other : inst.second.replicas) {
+                        if (other.is_running()) {
+                            active++;
+                        }
+                    }
+                }
+                const int bound = (int) active;
+                scale_child_env_mib(child_env, "LLAMA_ARG_CACHE_RAM", bound);
+                scale_child_arg_mib(child_args, "--cache-ram", bound);
             }
         }
 
