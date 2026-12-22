@@ -2586,8 +2586,12 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                 bool ok = false;
                 const std::string payload = line.substr(line.find(CMD_ROUTER_TO_CHILD_KV_RESIZE) + strlen(CMD_ROUTER_TO_CHILD_KV_RESIZE));
                 char * p_end = nullptr;
-                generation = strtoll(payload.c_str(), &p_end, 10);
-                ok = p_end != payload.c_str() && *p_end == ':';
+                // the generation starts after the leading ':' of the payload
+                ok = !payload.empty() && payload[0] == ':';
+                if (ok) {
+                    generation = strtoll(payload.c_str() + 1, &p_end, 10);
+                    ok = p_end != payload.c_str() + 1 && *p_end == ':';
+                }
                 if (ok) {
                     char * p_mib = p_end + 1;
                     limit_mib = (int32_t) strtol(p_mib, &p_end, 10);
