@@ -3231,6 +3231,177 @@ static void test_kv_handoff_claim(testing & t) {
     fs::remove_all(dir2);
 }
 
+// test-only fixture, declared a friend in server-models.h: it drives the private
+// aggregate admission path on crafted replica state. The state under test (an unacked
+// reduction whose dispatched target overwrote the cap) is a transient LOADING window
+// with no external seam to hold it, so the test crafts it directly.
+struct server_models::kv_admit_test {
+    // one admission under the lock, exactly as load_replica() calls it
+    static int32_t admit(server_models & m, const std::string & name, int replica_id, int64_t queue_deadline_ms) {
+        std::unique_lock<std::mutex> lk(m.mutex);
+        return m.kv_admit(name, replica_id, lk, queue_deadline_ms);
+    }
+    // a replica slot, for crafting state and post-asserts
+    static replica_t * replica(server_models & m, const std::string & name, int replica_id) {
+        auto it = m.mapping.find(name);
+        if (it == m.mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {
+            return nullptr;
+        }
+        return &it->second.replicas[replica_id];
+    }
+};
+
+// kv_admit aggregate ordering, one case per branch condition of the H1 fix:
+// 1. an unreported replica with an unacked reduction in flight blocks the admission,
+//    its cap is the dispatched target, not freed capacity; without the else-if branch
+//    the admission returns the share and the caller spawns overcommit
+// 2. the !kv_cap_reported gate: a reported member at or below the share does not block
+//    even with a generation in flight, committed is ground truth
+// 3. the kv_gen_pending != -1 gate: an unreported member with nothing in flight does
+//    not block, its cap equals the physical cap and is trustworthy
+// 4. the LOADING lowering: a childless member takes the lowered cap in place
+// Each case is falsifiable by inspection: deleting the named condition flips it.
+//
+// Documented gap: the churn-deadline throw in the done branch ("budget admission
+// churned past its deadline") is not deterministically constructible here - it needs
+// a required member to ack between two share revalidations, which is race timing.
+// Its mitigation is pinned indirectly: it reuses ack_deadline(), whose enforcement
+// case 1 exercises, and it fails closed through the same deferred-admission contract.
+static void test_kv_admit_unacked_pending(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-kv-admit.ini";
+    {
+        std::ofstream f(ini);
+        f << "[kvtest]\n"
+          << "model = /nonexistent/kvtest.gguf\n"
+          << "LLAMA_ARG_CACHE_RAM = 100\n"
+          << "LLAMA_ARG_MODEL_DUPE_MAX = 2\n";
+    }
+
+    common_params params;
+    params.models_preset       = ini.string();
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    t.assert_true("the preset model is registered", models.has_model("kvtest"));
+
+    replica_t * a = server_models::kv_admit_test::replica(models, "kvtest", 0);
+    replica_t * c = server_models::kv_admit_test::replica(models, "kvtest", 1);
+    if (!t.assert_true("both replica slots exist", a != nullptr && c != nullptr)) {
+        std::filesystem::remove(ini);
+        return;
+    }
+
+    // population 2, budget 100 -> share 50; every case starts from default state
+    const auto reset = [](replica_t * o) { *o = replica_t{}; };
+
+    // case 1 (H1): A holds an unacked reduction whose dispatched target equals the new
+    // share, so kv_cur_cap(A) reads exactly the share and the capacity looks freed
+    {
+        reset(a);
+        reset(c);
+        const int64_t deadline = ggml_time_ms() + 200; // bounds the ack wait, no sleep
+        a->status          = SERVER_MODEL_STATUS_LOADING; // counted in the population
+        a->subproc         = std::make_shared<server_subproc>(); // a child exists, it never acks
+        a->kv_gen_sent     = 7;
+        a->kv_gen_pending  = 7; // the reduction is in flight, unacked
+        a->kv_limit_mib    = 50; // the dispatched target overwrote the cap
+        a->kv_cap_reported = false;
+        c->status          = SERVER_MODEL_STATUS_LOADING; // the admitted replica, LOADING already
+
+        bool deferred = false;
+        try {
+            server_models::kv_admit_test::admit(models, "kvtest", 1, deadline);
+        } catch (const std::runtime_error & e) {
+            deferred = std::string(e.what()).find("admission deferred") != std::string::npos;
+        }
+        t.assert_true("the unacked reduction defers the admission", deferred);
+        t.assert_true("the blocked member is marked degraded", a->kv_degraded);
+        t.assert_equal("the pending generation is untouched", (int64_t) 7, a->kv_gen_pending);
+        t.assert_equal("the admitted replica holds the share", (int32_t) 50, c->kv_limit_mib);
+    }
+
+    // case 2 (!kv_cap_reported gate): a reported member at or below the share does not
+    // block even with a generation in flight
+    {
+        reset(a);
+        reset(c);
+        const int64_t deadline = ggml_time_ms() + 200;
+        a->status           = SERVER_MODEL_STATUS_LOADED;
+        a->subproc          = std::make_shared<server_subproc>();
+        a->kv_gen_sent      = 7;
+        a->kv_gen_pending   = 7; // in flight, but the committed cap is already <= share
+        a->kv_limit_mib     = 40;
+        a->kv_committed_mib = 40;
+        a->kv_cap_reported  = true;
+        c->status           = SERVER_MODEL_STATUS_LOADING;
+
+        int32_t share = -2;
+        bool threw = false;
+        try {
+            share = server_models::kv_admit_test::admit(models, "kvtest", 1, deadline);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        t.assert_true("a reported member at the share does not defer", !threw);
+        t.assert_equal("the admission returns the share", (int32_t) 50, share);
+        t.assert_equal("the in-flight generation is untouched", (int64_t) 7, a->kv_gen_pending);
+        t.assert_true("the reported member stays clean", !a->kv_degraded);
+    }
+
+    // case 3 (kv_gen_pending != -1 gate): an unreported member with nothing in flight
+    // has cap == physical, trustworthy at or below the share
+    {
+        reset(a);
+        reset(c);
+        const int64_t deadline = ggml_time_ms() + 200;
+        a->status           = SERVER_MODEL_STATUS_LOADED;
+        a->subproc          = std::make_shared<server_subproc>();
+        a->kv_limit_mib     = 40;
+        a->kv_cap_reported  = false;
+        a->kv_gen_pending   = -1; // nothing in flight
+        c->status           = SERVER_MODEL_STATUS_LOADING;
+
+        int32_t share = -2;
+        bool threw = false;
+        try {
+            share = server_models::kv_admit_test::admit(models, "kvtest", 1, deadline);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        t.assert_true("an idle unreported member does not defer", !threw);
+        t.assert_equal("the admission returns the share", (int32_t) 50, share);
+        t.assert_equal("no generation is invented", (int64_t) -1, a->kv_gen_pending);
+        t.assert_true("the member stays clean", !a->kv_degraded);
+    }
+
+    // case 4 (LOADING lowering): a childless member takes the lowered cap in place, no
+    // command can reach it and the spawn reads kv_limit_mib under the same lock
+    {
+        reset(a);
+        reset(c);
+        const int64_t deadline = ggml_time_ms() + 200;
+        a->status       = SERVER_MODEL_STATUS_LOADING;
+        a->subproc      = nullptr; // no child yet
+        a->kv_limit_mib = 100; // the stale spawn cap
+        c->status       = SERVER_MODEL_STATUS_LOADING;
+
+        int32_t share = -2;
+        bool threw = false;
+        try {
+            share = server_models::kv_admit_test::admit(models, "kvtest", 1, deadline);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        t.assert_true("the LOADING lowering does not defer", !threw);
+        t.assert_equal("the admission returns the share", (int32_t) 50, share);
+        t.assert_equal("the childless member cap is lowered in place", (int32_t) 50, a->kv_limit_mib);
+        t.assert_equal("no resize generation is invented", (int64_t) -1, a->kv_gen_pending);
+    }
+
+    std::filesystem::remove(ini);
+}
+
 #if defined(__linux__)
 // M7 binding policy (rev E 3.5): STRICT=1 binds the first-P of the sorted range and
 // pins at acquisition, soft placement does not pin, THREADS only is CPU-unbound
@@ -4130,6 +4301,15 @@ static void test_server_cpu_partition(testing & t) {
 }
 
 int main(int argc, char ** argv) {
+    // hermetic default: an isolated empty cache unless the caller set one, so
+    // ambient models in the developer's cache cannot change test outcomes
+    if (common_get_env("LLAMA_CACHE").empty()) {
+        const auto cache_dir = std::filesystem::temp_directory_path() / "test-server-component-llama-cache";
+        std::filesystem::remove_all(cache_dir);
+        std::filesystem::create_directories(cache_dir);
+        common_set_env("LLAMA_CACHE", cache_dir.string());
+    }
+
     testing t;
 
     const char * verbose = getenv("LLAMA_TEST_VERBOSE");
@@ -4199,6 +4379,7 @@ int main(int argc, char ** argv) {
     t.test("kv_coordination_validation",      test_kv_coordination_validation);
     t.test("kv_new_config_activation",        test_kv_new_config_activation);
     t.test("kv_handoff_claim",                test_kv_handoff_claim);
+    t.test("kv_admit_unacked_pending",        test_kv_admit_unacked_pending);
 #if defined(__linux__)
     t.test("kv_permit_pool",                  test_kv_permit_pool);
     t.test("kv_permit_shutdown_generation",   test_kv_permit_shutdown_generation);

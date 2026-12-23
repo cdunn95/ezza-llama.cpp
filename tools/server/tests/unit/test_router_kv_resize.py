@@ -1020,18 +1020,20 @@ def test_deferred_liveness_extension(monkeypatch, tmp_path):
     server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
                      sleep_idle_seconds=3600, queue_timeout=40)
     server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    # arm before start(): the deferral is child-side, so it must ride in the
+    # launch env every child inherits. monkeypatch.setenv only reaches the
+    # pytest process, so the seam would never fire and the pin would prove
+    # nothing.
+    server.extra_env["LLAMA_SERVER_DEBUG_KV_DEFERRED"] = MODEL_A
     server.start()
     _wait_memory_settled(server, MODEL_A)
     _snapshot_offset(server)
 
-    # two busy replicas so a third admission must reduce both
+    # each admission that reduces a replica exercises the seam: the child defers
+    # its first resize once, reports it, then applies it on the next idle tick
     assert _chat(server, conv="a").status_code == 200
     assert _chat(server, conv="b").status_code == 200
 
-    # arm the seam so the child emits one deferred report per generation
-    monkeypatch.setenv("LLAMA_SERVER_DEBUG_KV_DEFERRED", MODEL_A)
-
-    # the third admission will emit a deferred report before applying the resize
     resp = _chat(server, conv="c")
     # behavioral: the admission succeeds
     assert resp.status_code == 200, \
@@ -1039,3 +1041,49 @@ def test_deferred_liveness_extension(monkeypatch, tmp_path):
 
     # the resize landed and the model is still admitting
     assert _chat(server, conv="d").status_code == 200
+    # GAP: the deferred report is not assertable. the child sends it with no log
+    # line, the router handler only sets kv_deferred_ms and returns (no kv_seam
+    # event), and kv_deferred_ms is in no metric or endpoint. this pin proves the
+    # deferred path does not wedge admission, not that the report fired.
+
+
+# ---------------------------------------------------------------------------
+# D9 Lost resize command via the KV_DROP seam: the router drops every dispatch
+# for the model before delivery, so the child never sees the reduction and never
+# acks it. The admission that needs the reduction must defer and spawn nothing.
+# The dropped dispatch is logged as kv_seam event=command_dropped. Unlike 15.3
+# (SIGSTOP) this drops at the router, so no child process state is involved.
+
+def test_dropped_resize_command_defers_admission(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    # arm before start(): every kv_send_resize for this model is dropped at the
+    # router and never delivered, the pending bookkeeping stays set like a real
+    # lost command
+    server.extra_env["LLAMA_SERVER_DEBUG_KV_DROP"] = MODEL_A
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    # replica 0 takes the full share, no reduction needed yet
+    assert _chat(server, conv="a").status_code == 200
+    spawned_before = _spawn_count(server)
+    receipts_before = _resize_receipts(server)
+
+    # the next admission must reduce replica 0 to fit a second replica; the
+    # reduction is dropped, replica 0 never acks, so the wait ends in the ack
+    # timeout throw instead of a spawn
+    resp = _chat(server, conv="b")
+    # PRIMARY, behavioral: the admission is refused and nothing spawned
+    assert _deferred(resp), \
+        f"a dropped resize must defer the admission: {resp.status_code}"
+    assert _spawn_count(server) == spawned_before, \
+        "a deferred admission must not spawn a replica"
+    # the dropped command was never delivered: no child logged a resize receipt
+    assert _resize_receipts(server) == receipts_before, \
+        "the dropped resize must not reach the child"
+    # SECONDARY diagnostic: the drop is observable at the router
+    assert "event=command_dropped" in _log_at_offset(server), \
+        "the router never logged the dropped resize command"

@@ -540,6 +540,9 @@ struct server_models {
     friend struct server_models_routes;
     friend struct server_models_sched;
     friend struct server_monitor;
+    // test-only: the component test drives kv_admit on crafted replica state
+    struct kv_admit_test;
+    friend struct kv_admit_test;
 
 public:
     struct instance_t {

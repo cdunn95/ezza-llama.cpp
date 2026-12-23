@@ -988,12 +988,12 @@ def test_rendered_pool_replica_draft_device_follows_target():
 
 
 def test_failed_spawn_resets_loading_status():
-    # FIX 4: both post-LOADING throw sites reset the status and wake waiters
+    # FIX 4: all four post-LOADING throw sites reset the status and wake waiters
     lines = _src(SRC_MODELS).splitlines()
     n = sum(1 for i in range(len(lines) - 1)
             if "SERVER_MODEL_STATUS_UNLOADED;" in lines[i] and "cv.notify_all();" in lines[i + 1])
-    # port failure, update_args failure, spawn failure
-    assert n == 3, f"expected 3 LOADING resets, found {n}"
+    # port failure, kv_admit admission deferral, update_args failure, spawn failure
+    assert n == 4, f"expected 4 LOADING resets, found {n}"
 
 
 def test_fallback_selection_skips_unprobeable_devices():
