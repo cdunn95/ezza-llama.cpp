@@ -1191,9 +1191,32 @@ static void scale_child_arg_mib(std::vector<std::string> & args, const std::stri
 
 
 // ack budget of a dispatched kv-resize: bounded wait, then bounded resends of the command
-static constexpr int64_t KV_RESIZE_ACK_TIMEOUT_MS = 15000;
-static constexpr int64_t KV_RESIZE_RETRY_MS       = 3000;
-static constexpr int     KV_RESIZE_MAX_RETRIES    = 3;
+static constexpr int64_t KV_RESIZE_ACK_TIMEOUT_MS  = 15000;
+static constexpr int64_t KV_RESIZE_RETRY_MS        = 3000;
+static constexpr int64_t KV_DEGRADED_LOG_INTERVAL  = 60000; // rate-limit repeated degraded warnings to once per minute
+static constexpr int     KV_RESIZE_MAX_RETRIES      = 3;
+// a deferred report is liveness only: it extends the ack wait once per generation
+static constexpr int64_t KV_RESIZE_DEFERRED_LIVENESS_MS = 30000;
+
+// LLAMA_SERVER_DEBUG_KV_NO_ACK_N is "<name>:<n>", 0 when unset or malformed
+static int kv_noack_n_budget(const std::string & name) {
+    const std::string val = common_get_env("LLAMA_SERVER_DEBUG_KV_NO_ACK_N");
+    const size_t colon = val.rfind(':');
+    if (colon == std::string::npos || val.substr(0, colon) != name) {
+        return 0;
+    }
+    return server_parse_int_or(val.substr(colon + 1), 0);
+}
+
+// LLAMA_SERVER_DEBUG_KV_REORDER_GEN is the generation LLAMA_SERVER_DEBUG_KV_REORDER holds back;
+// inert when unset or malformed, and never throws
+static bool kv_reorder_gen_armed(int64_t generation) {
+    if (generation < 0) {
+        return false;
+    }
+    const std::string gen = common_get_env("LLAMA_SERVER_DEBUG_KV_REORDER_GEN");
+    return !gen.empty() && (int64_t) server_parse_int_or(gen, -1) == generation;
+}
 
 // one replica's share of the aggregate budget: floor division, a share below 1 MiB
 // disables the replica instead of rounding up past the aggregate
@@ -1239,12 +1262,36 @@ void server_models::kv_send_resize(const std::string & name, int replica_id, int
         return;
     }
     auto & rep = it->second.replicas[replica_id];
-    if (!resend && rep.kv_limit_mib == limit_mib && rep.kv_gen_pending != -1) {
-        return; // the same limit is already in flight
+    // test seam: the command is never delivered but the pending bookkeeping stays set,
+    // exactly like a genuine lost command
+    if (common_get_env("LLAMA_SERVER_DEBUG_KV_DROP") == name) {
+        SRV_INF("kv_seam: replica %s event=command_dropped gen_pending=%lld limit_mib=%d\n",
+                server_replica_key(name, replica_id).c_str(), (long long) rep.kv_gen_pending, limit_mib);
+        if (rep.kv_gen_pending == -1) {
+            rep.kv_gen_sent += 1; // -1 -> 0
+            rep.kv_gen_pending = rep.kv_gen_sent;
+            rep.kv_limit_mib   = limit_mib;
+        }
+        return;
+    }
+    if (rep.kv_gen_pending != -1) {
+        if (resend && rep.kv_limit_mib == limit_mib) {
+            // resend the same pending command without incrementing generation
+            SRV_INF("kv_seam: replica %s event=resize_resent gen=%lld limit_mib=%d\n",
+                    server_replica_key(name, replica_id).c_str(), (long long) rep.kv_gen_pending, limit_mib);
+            monitor->kv_resize(name, replica_id, rep.kv_gen_pending, limit_mib);
+            return;
+        }
+        if (!resend && rep.kv_limit_mib == limit_mib) {
+            return; // the same limit is already in flight
+        }
     }
     rep.kv_gen_sent += 1; // -1 -> 0
     rep.kv_gen_pending = rep.kv_gen_sent;
     rep.kv_limit_mib   = limit_mib;
+    // a new generation re-arms the seam budgets, a resend keeps the current ones
+    rep.kv_noack_n_left = kv_noack_n_budget(name);
+    rep.kv_deferred_ms  = 0;
     monitor->kv_resize(name, replica_id, rep.kv_gen_sent, limit_mib);
 }
 
@@ -1279,7 +1326,7 @@ void server_models::kv_reconcile() {
 // caller spawn. A reduction that is deferred, rejected or timed out defers the admission:
 // the previous committed caps are retained, the replica is marked degraded and the throw
 // keeps the request queued, the aggregate is never temporarily overcommitted.
-int32_t server_models::kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk) {
+int32_t server_models::kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk, int64_t queue_deadline_ms) {
     auto it = mapping.find(name);
     if (it == mapping.end()) {
         return 0;
@@ -1287,83 +1334,230 @@ int32_t server_models::kv_admit(const std::string & name, int replica_id, std::u
     if (!kv_aggregate_mode()) {
         return -1;
     }
-    // a degraded replica means an earlier reduction never landed: stop admitting this model
-    for (const auto & r : it->second.replicas) {
-        if (r.kv_degraded) {
-            throw std::runtime_error("persistent-KV budget of model '" + name + "' is degraded, admission deferred");
-        }
-    }
     auto & rep = it->second.replicas[replica_id];
-    size_t population = 0; // the new replica is LOADING already, it counts
-    for (const auto & [oname, oinst] : mapping) {
-        for (const auto & o : oinst.replicas) {
-            if (o.is_running()) {
-                population++;
-            }
-        }
-    }
-    const int32_t share = kv_share_mib(kv_budget_mib, population);
-    rep.kv_limit_mib = share; // the spawn cap equals the reserved share
-    std::vector<std::pair<std::string, int>> required;
-    for (const auto & [oname, oinst] : mapping) {
-        for (const auto & o : oinst.replicas) {
-            if (!o.is_running() || o.subproc == nullptr || (oname == name && o.id == replica_id)) {
-                continue;
-            }
-            const int32_t cur = o.kv_cap_reported ? o.kv_committed_mib : o.kv_limit_mib;
-            if (cur > share) {
-                kv_send_resize(oname, o.id, share, false);
-                required.push_back({ oname, o.id });
-            }
-        }
-    }
-    auto acked = [&](const std::string & oname, int orid) {
-        auto oit = mapping.find(oname);
-        if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
-            return true; // the replica is gone, its capacity is freed
-        }
-        const auto & o = oit->second.replicas[orid];
-        if (!o.is_running()) {
-            return true; // it exited while we waited, the reconcile recomputes the shares
-        }
-        return o.kv_cap_reported && o.kv_committed_mib <= share && o.kv_gen_pending == -1;
+    // a configured queue timeout also bounds the admission waits below
+    auto bounded = [&](int64_t ms) {
+        return queue_deadline_ms > 0 ? (std::min)(ms, queue_deadline_ms) : ms;
     };
-    const int64_t deadline = ggml_time_ms() + KV_RESIZE_ACK_TIMEOUT_MS;
-    int retries = 0;
-    int64_t last_send = ggml_time_ms();
-    while (true) {
-        bool done = true;
-        for (const auto & [oname, orid] : required) {
-            if (!acked(oname, orid)) {
-                done = false;
-                break;
+    // the conservative cap of a replica: the larger of the cap it was last told to use
+    // and the cap it reported, so an unacked reduction never looks like freed capacity
+    auto kv_cur_cap = [](const replica_t & o) {
+        return o.kv_cap_reported ? (std::max)(o.kv_committed_mib, o.kv_limit_mib) : o.kv_limit_mib;
+    };
+    const int64_t ack_base = ggml_time_ms();
+    int32_t share = 0;
+    // revalidation loop: a concurrent admission can supersede the dispatched command with
+    // a different target, and its ack then satisfies this thread's stale share check, so
+    // the share is recomputed once the wait is done and the admission redone if it moved
+    for (;;) {
+        size_t population = 0; // the new replica is LOADING already, it counts
+        for (const auto & [oname, oinst] : mapping) {
+            for (const auto & o : oinst.replicas) {
+                if (o.is_running()) {
+                    population++;
+                }
             }
         }
-        if (done) {
-            return share;
+        share = kv_share_mib(kv_budget_mib, population);
+        rep.kv_limit_mib = share; // the spawn cap equals the reserved share
+        std::vector<std::pair<std::string, int>> required;
+        std::vector<std::pair<std::string, int>> degraded_members;
+        for (auto & [oname, oinst] : mapping) {
+            for (auto & o : oinst.replicas) {
+                if (!o.is_running() || (oname == name && o.id == replica_id)) {
+                    continue;
+                }
+                if (o.subproc == nullptr) {
+                    // LOADING without a child yet: no command can reach it and the spawn
+                    // reads kv_limit_mib under this same lock, so lower it in place
+                    if (o.kv_limit_mib > share) {
+                        o.kv_limit_mib = share;
+                    }
+                    continue;
+                }
+                if (kv_cur_cap(o) > share) {
+                    kv_send_resize(oname, o.id, share, false);
+                    required.push_back({ oname, o.id });
+                    if (o.kv_degraded) {
+                        degraded_members.push_back({ oname, o.id });
+                    }
+                } else if (!o.kv_cap_reported && o.kv_gen_pending != -1) {
+                    // unreported replica with an unacked reduction in flight: kv_limit_mib
+                    // is the dispatched target, not the physical cap, so the capacity is
+                    // not known to be freed; wait for the ack instead of trusting it
+                    required.push_back({ oname, o.id });
+                } else if (o.kv_degraded) {
+                    // degraded but not in the required set: its cap is already <= share,
+                    // so the reduction was resolved but the degraded flag was not cleared
+                    // by a previous recovery path; include it to clear the flag
+                    degraded_members.push_back({ oname, o.id });
+                }
+            }
         }
-        const int64_t now = ggml_time_ms();
-        if (now >= deadline) {
+        if (!degraded_members.empty()) {
+            // a degraded member means a prior reduction never landed: resend the identical
+            // logical operation (same generation) and wait for recovery; every recovery path
+            // (applied ack, replica exit, load transition) notifies cv, so recovery is
+            // event-driven; bounded wait keeps queue timeout and cancellation working
+            auto rec_deadline = [&]() {
+                int64_t extra = 0;
+                for (const auto & [oname, orid] : degraded_members) {
+                    auto oit = mapping.find(oname);
+                    if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
+                        continue;
+                    }
+                    extra = (std::max)(extra, oit->second.replicas[orid].kv_deferred_ms);
+                }
+                return bounded(ack_base + KV_RESIZE_ACK_TIMEOUT_MS + extra);
+            };
+            int rec_retries = 0;
+            int64_t last_rec_send = ggml_time_ms();
+            while (true) {
+                bool all_recovered = true;
+                for (const auto & [oname, orid] : degraded_members) {
+                    auto oit = mapping.find(oname);
+                    if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
+                        continue; // replica gone, its capacity freed
+                    }
+                    const auto & o = oit->second.replicas[orid];
+                    if (o.is_running() && (!o.kv_cap_reported || kv_cur_cap(o) > share)) {
+                        all_recovered = false;
+                        break;
+                    }
+                }
+                if (all_recovered) {
+                    for (const auto & [oname, orid] : degraded_members) {
+                        auto oit = mapping.find(oname);
+                        if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()) {
+                            oit->second.replicas[orid].kv_degraded = false;
+                            oit->second.replicas[orid].kv_degraded_log_ms = 0;
+                        }
+                    }
+                    SRV_INF("kv_admit: model %s replica %d degraded members recovered\n", name.c_str(), replica_id);
+                    break;
+                }
+                const int64_t now = ggml_time_ms();
+                if (now >= rec_deadline()) {
+                    throw std::runtime_error("persistent-KV degraded members not recovered, admission deferred");
+                }
+                // resend the identical logical operation to trigger recovery
+                if (rec_retries < KV_RESIZE_MAX_RETRIES && now - last_rec_send >= KV_RESIZE_RETRY_MS) {
+                    rec_retries++;
+                    last_rec_send = now;
+                    for (const auto & [oname, orid] : degraded_members) {
+                        auto oit = mapping.find(oname);
+                        if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()) {
+                            auto & o = oit->second.replicas[orid];
+                            if (o.is_running() && (!o.kv_cap_reported || kv_cur_cap(o) > share)) {
+                                kv_send_resize(oname, orid, share, true); // resend same generation
+                            }
+                        }
+                    }
+                }
+                cv.wait_for(lk, std::chrono::milliseconds((std::min)(rec_deadline() - now, (int64_t) 200)));
+            }
+        }
+        auto acked = [&](const std::string & oname, int orid) {
+            auto oit = mapping.find(oname);
+            if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
+                return true; // the replica is gone, its capacity is freed
+            }
+            const auto & o = oit->second.replicas[orid];
+            if (!o.is_running()) {
+                return true; // it exited while we waited, the reconcile recomputes the shares
+            }
+            return o.kv_cap_reported && o.kv_committed_mib <= share && o.kv_gen_pending == -1;
+        };
+        // a deferred report extends the wait by what it granted, capped per generation
+        auto ack_deadline = [&]() {
+            int64_t extra = 0;
             for (const auto & [oname, orid] : required) {
                 auto oit = mapping.find(oname);
-                if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()
-                        && oit->second.replicas[orid].is_running()) {
-                    oit->second.replicas[orid].kv_degraded = true;
+                if (oit == mapping.end() || orid < 0 || orid >= (int) oit->second.replicas.size()) {
+                    continue;
                 }
+                extra = (std::max)(extra, oit->second.replicas[orid].kv_deferred_ms);
             }
-            throw std::runtime_error("persistent-KV budget reduction of model '" + name + "' was not acknowledged, admission deferred");
-        }
-        cv.wait_for(lk, std::chrono::milliseconds((std::min)(deadline - now, KV_RESIZE_RETRY_MS)));
-        // a lost command never acks: resend the in-flight ones a bounded number of times
-        if (retries < KV_RESIZE_MAX_RETRIES && ggml_time_ms() - last_send >= KV_RESIZE_RETRY_MS) {
-            retries++;
-            last_send = ggml_time_ms();
+            return bounded(ack_base + KV_RESIZE_ACK_TIMEOUT_MS + extra);
+        };
+        int retries = 0;
+        int64_t last_send = ack_base;
+        int32_t next_share = share;
+        while (true) {
+            bool done = true;
             for (const auto & [oname, orid] : required) {
                 if (!acked(oname, orid)) {
-                    kv_send_resize(oname, orid, share, true);
+                    done = false;
+                    break;
+                }
+            }
+            if (done) {
+                // the wait released the lock; a changed share means the dispatched caps
+                // are stale, redo the admission with the fresh population
+                size_t population2 = 0;
+                for (const auto & [oname, oinst] : mapping) {
+                    for (const auto & o : oinst.replicas) {
+                        if (o.is_running()) {
+                            population2++;
+                        }
+                    }
+                }
+                const int32_t share2 = kv_share_mib(kv_budget_mib, population2);
+                if (share2 == share) {
+                    for (const auto & [oname, orid] : required) {
+                        auto oit = mapping.find(oname);
+                        if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()) {
+                            oit->second.replicas[orid].kv_degraded = false;
+                        }
+                    }
+                    return share;
+                }
+                // sustained population churn must not outlive the configured deadline
+                if (ggml_time_ms() >= ack_deadline()) {
+                    throw std::runtime_error("persistent-KV budget admission churned past its deadline, admission deferred");
+                }
+                next_share = share2;
+                break;
+            }
+            const int64_t now = ggml_time_ms();
+            const int64_t deadline = ack_deadline();
+            if (now >= deadline) {
+                std::string degraded_list;
+                for (const auto & [oname, orid] : required) {
+                    auto oit = mapping.find(oname);
+                    if (oit != mapping.end() && orid >= 0 && orid < (int) oit->second.replicas.size()
+                            && oit->second.replicas[orid].is_running()) {
+                        auto & o = oit->second.replicas[orid];
+                        o.kv_degraded = true;
+                        degraded_list += (degraded_list.empty() ? "" : ", ") + server_replica_key(oname, orid);
+                        const int64_t now_ms = ggml_time_ms();
+                        if (now_ms - o.kv_degraded_log_ms >= KV_DEGRADED_LOG_INTERVAL) {
+                            o.kv_degraded_log_ms = now_ms;
+                            SRV_WRN("kv_admit: replica %s timed out, state=%s requested=%dMiB confirmed=%dMiB gen_sent=%lld gen_pending=%lld elapsed=%lldms retries=%d deferred=yes action=mark_degraded\n",
+                                    server_replica_key(oname, orid).c_str(),
+                                    o.is_running() ? "running" : "not_running",
+                                    share, o.kv_committed_mib,
+                                    (long long) o.kv_gen_sent, (long long) o.kv_gen_pending,
+                                    (long long) (now - ack_base),
+                                    retries);
+                        }
+                    }
+                }
+                throw std::runtime_error("persistent-KV budget reduction of model '" + name + "' was not acknowledged, admission deferred: " + degraded_list);
+            }
+            cv.wait_for(lk, std::chrono::milliseconds((std::min)(deadline - now, KV_RESIZE_RETRY_MS)));
+            // a lost command never acks: resend the in-flight ones a bounded number of times
+            if (retries < KV_RESIZE_MAX_RETRIES && ggml_time_ms() - last_send >= KV_RESIZE_RETRY_MS) {
+                retries++;
+                last_send = ggml_time_ms();
+                for (const auto & [oname, orid] : required) {
+                    if (!acked(oname, orid)) {
+                        kv_send_resize(oname, orid, share, true);
+                    }
                 }
             }
         }
+        share = next_share;
     }
 }
 
@@ -2457,7 +2651,7 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     // releases the reservation guard above and keeps the request queued)
     if (opts.role == SERVER_ROLE_INSTANCE) {
         try {
-            kv_admit(name, replica_id, lk);
+            kv_admit(name, replica_id, lk, opts.queue_deadline_ms);
         } catch (...) {
             // do not wedge the replica in LOADING, the deferred admission must be retryable
             rep.status = SERVER_MODEL_STATUS_UNLOADED;
@@ -3098,12 +3292,17 @@ void server_models::update_status(const std::string & name, int replica_id, cons
             rep.kv_occupancy_bytes = 0;
             rep.kv_cap_reported  = false;
             rep.kv_degraded      = false;
+            rep.kv_degraded_log_ms = 0;
+            rep.kv_noack_n_left  = 0;
+            rep.kv_deferred_ms   = 0;
+            rep.kv_reorder_stash = {};
         }
         if (to_loaded) {
             // the child runs with the spawn-time cap until the first resize ack replaces it
             rep.kv_committed_mib = rep.kv_limit_mib;
             rep.kv_cap_reported  = true;
             rep.kv_degraded      = false;
+            rep.kv_degraded_log_ms = 0;
         }
         if (!args.loaded_info.is_null()) {
             rep.loaded_info = args.loaded_info;
@@ -3441,6 +3640,9 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     const int64_t queue_timeout_ms = eff_queue_timeout > 0
             ? (int64_t) eff_queue_timeout * 1000 : 0;
     const int64_t queue_start_ms = ggml_time_ms();
+    const int64_t queue_deadline_ms = queue_timeout_ms > 0 ? queue_start_ms + queue_timeout_ms : 0;
+    load_options load_opts;
+    load_opts.queue_deadline_ms = queue_deadline_ms;
 
     try {
         bool saw_loading = false;
@@ -3565,12 +3767,12 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 std::exception_ptr denied; // permanent verdict: fail the request after the cleanup below
                 try {
                     if (rid >= 0) {
-                        load_replica(name, rid, load_options{});
+                        load_replica(name, rid, load_opts);
                         // a lost race for the slot leaves the replica UNLOADED: not a load
                         placed_id = mapping[name].replicas[rid].status == SERVER_MODEL_STATUS_UNLOADED ? -1 : rid;
                         ok = placed_id >= 0;
                     } else {
-                        placed_id = load(name);
+                        placed_id = load(name, load_opts);
                         ok = placed_id >= 0;
                     }
                     if (ok) {
@@ -3895,6 +4097,76 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
     }
 }
 
+// apply one kv-resize report; need mutex NOT held
+void server_models::handle_kv_resize_report(const std::string & name, int replica_id, int64_t generation,
+        const std::string & status, int64_t cap_mib, int64_t occupancy) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {
+        return;
+    }
+    auto & rep = it->second.replicas[replica_id];
+    // a deferred report is liveness only: it extends the active admission wait once
+    if (status == "deferred" && generation == rep.kv_gen_pending && rep.kv_gen_pending != -1) {
+        rep.kv_deferred_ms = KV_RESIZE_DEFERRED_LIVENESS_MS;
+        cv.notify_all();
+        return;
+    }
+    rep.kv_occupancy_bytes = occupancy;
+    // test seams: rewrite applied -> ignored_stale, or discard the report
+    std::string seam_status = status;
+    if (seam_status == "applied" && common_get_env("LLAMA_SERVER_DEBUG_KV_STALE") == name) {
+        seam_status = "ignored_stale";
+    }
+    if (seam_status == "applied") {
+        if (common_get_env("LLAMA_SERVER_DEBUG_KV_NO_ACK") == name ||
+                common_get_env("LLAMA_SERVER_DEBUG_KV_DISCARD") == name) {
+            SRV_INF("kv_seam: replica %s event=report_discarded gen=%lld cap_mib=%lld\n",
+                    server_replica_key(name, replica_id).c_str(), (long long) generation, (long long) cap_mib);
+            cv.notify_all();
+            return;
+        }
+        // discard the first N applied reports of this generation, then let them
+        // through; the budget is armed per generation and shared by resends
+        if (rep.kv_noack_n_left > 0) {
+            SRV_INF("kv_seam: replica %s event=report_noack_n_discarded gen=%lld remaining=%d\n",
+                    server_replica_key(name, replica_id).c_str(), (long long) rep.kv_gen_pending, rep.kv_noack_n_left - 1);
+            rep.kv_noack_n_left--;
+            cv.notify_all();
+            return;
+        }
+    }
+    if (seam_status == "applied" && generation >= rep.kv_gen_pending && rep.kv_gen_pending != -1) {
+        // a growth ack reserves the physical delta until the child's next
+        // memory report; the entry is cleared wholesale on UNLOADED
+        if (rep.kv_cap_reported && cap_mib > rep.kv_committed_mib) {
+            sched->reserve_host_delta(server_replica_key(name, replica_id),
+                    (cap_mib - (int64_t) rep.kv_committed_mib) * 1024 * 1024);
+        }
+        rep.kv_committed_mib = (int32_t) cap_mib;
+        rep.kv_cap_reported  = true;
+        rep.kv_gen_pending   = -1;
+        rep.kv_deferred_ms   = 0;
+        if (rep.kv_degraded) {
+            rep.kv_degraded      = false;
+            SRV_INF("kv_ack: replica %s recovered after ack (gen=%lld)\n",
+                    server_replica_key(name, replica_id).c_str(), (long long) generation);
+        }
+    } else if (seam_status == "ignored_stale" && generation >= rep.kv_gen_pending) {
+        // the child applied a newer generation: adopt its cap, drop the pending
+        SRV_INF("kv_seam: replica %s event=ignored_stale gen=%lld cap_mib=%lld\n",
+                server_replica_key(name, replica_id).c_str(), (long long) generation, (long long) cap_mib);
+        rep.kv_committed_mib = (int32_t) cap_mib;
+        rep.kv_cap_reported  = true;
+        rep.kv_gen_pending   = -1;
+        rep.kv_deferred_ms   = 0;
+    } else {
+        SRV_WRN("unexpected kv-resize report for %s: generation %lld status %s\n",
+                server_replica_key(name, replica_id).c_str(), (long long) generation, status.c_str());
+    }
+    cv.notify_all(); // wake the admission protocol waiting for the ack
+}
+
 void server_models::handle_child_state(const std::string & name, server_role_type role, int replica_id, const std::string & raw_input) {
     server_state state;
     json payload;
@@ -3982,32 +4254,31 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
                 const std::string status = json_value(payload, "status", std::string());
                 const int64_t cap_mib    = json_value(payload, "cap_mib", (int64_t) 0);
                 const int64_t occupancy  = json_value(payload, "occupancy_bytes", (int64_t) 0);
-                std::lock_guard<std::mutex> lk(mutex);
-                auto it = mapping.find(name);
-                if (it != mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
-                    auto & rep = it->second.replicas[replica_id];
-                    rep.kv_occupancy_bytes = occupancy;
-                    if (status == "applied" && generation == rep.kv_gen_pending) {
-                        // a growth ack reserves the physical delta until the child's next
-                        // memory report; the entry is cleared wholesale on UNLOADED
-                        if (rep.kv_cap_reported && cap_mib > rep.kv_committed_mib) {
-                            sched->reserve_host_delta(server_replica_key(name, replica_id),
-                                    (cap_mib - (int64_t) rep.kv_committed_mib) * 1024 * 1024);
-                        }
-                        rep.kv_committed_mib = (int32_t) cap_mib;
-                        rep.kv_cap_reported  = true;
-                        rep.kv_gen_pending   = -1;
-                        rep.kv_degraded      = false;
-                    } else if (status == "ignored_stale") {
-                        // the child applied a newer generation: adopt its cap, drop the pending
-                        rep.kv_committed_mib = (int32_t) cap_mib;
-                        rep.kv_cap_reported  = true;
-                        rep.kv_gen_pending   = -1;
-                    } else {
-                        SRV_WRN("unexpected kv-resize report for %s: generation %lld status %s\n",
-                                server_replica_key(name, replica_id).c_str(), (long long) generation, status.c_str());
+                // test seam: hold this report back so the next one is processed first
+                const bool reorder = common_get_env("LLAMA_SERVER_DEBUG_KV_REORDER") == name;
+                if (reorder && kv_reorder_gen_armed(generation)) {
+                    std::lock_guard<std::mutex> lk(mutex);
+                    auto sit = mapping.find(name);
+                    if (sit != mapping.end() && replica_id >= 0 && replica_id < (int) sit->second.replicas.size()) {
+                        sit->second.replicas[replica_id].kv_reorder_stash = { generation, status, cap_mib, occupancy };
                     }
-                    cv.notify_all(); // wake the admission protocol waiting for the ack
+                    break;
+                }
+                handle_kv_resize_report(name, replica_id, generation, status, cap_mib, occupancy);
+                if (reorder) {
+                    replica_t::kv_reorder_stash_t held;
+                    {
+                        std::lock_guard<std::mutex> lk(mutex);
+                        auto sit = mapping.find(name);
+                        if (sit != mapping.end() && replica_id >= 0 && replica_id < (int) sit->second.replicas.size()) {
+                            auto & srep = sit->second.replicas[replica_id];
+                            held = srep.kv_reorder_stash;
+                            srep.kv_reorder_stash = {};
+                        }
+                    }
+                    if (held.generation != -1) {
+                        handle_kv_resize_report(name, replica_id, held.generation, held.status, held.cap_mib, held.occupancy);
+                    }
                 }
             } break;
         default:

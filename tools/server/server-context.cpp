@@ -1264,6 +1264,14 @@ private:
     };
     kv_resize_request kv_resize_pending;
 
+    // edge trigger for the deferred report, one per generation, reset when the generation
+    // is applied or ignored as stale
+    int64_t kv_resize_deferred_reported_gen = -1;
+
+    // test seam: LLAMA_SERVER_DEBUG_KV_DEFERRED=<model> defers the first resize of this
+    // process once, later ones apply, so a deferred report converges to an applied ack
+    bool kv_resize_debug_deferred_done = false;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1414,13 +1422,20 @@ private:
 
         // M7: a handoff extraction reads the prompt cache, the resize waits for it like the
         // task dispatch does, the idle/tick hooks retry it
-        if (prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0) {
+        const bool debug_defer = !kv_resize_debug_deferred_done
+                && common_get_env("LLAMA_SERVER_DEBUG_KV_DEFERRED") == model_name;
+
+        if ((prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0)
+                || debug_defer) {
+            kv_resize_debug_deferred_done = debug_defer;
+            report_kv_resize_deferred(kv_resize_pending.generation);
             return false;
         }
 
         const int64_t generation = kv_resize_pending.generation;
         const int32_t limit_mib  = kv_resize_pending.limit_mib;
         kv_resize_pending.valid  = false;
+        kv_resize_deferred_reported_gen = -1;
 
         if (generation < kv_limit_generation) {
             SRV_WRN("ignoring stale prompt cache resize: generation %lld < applied %lld\n",
@@ -1447,6 +1462,21 @@ private:
 
         report_kv_resize(generation, "applied");
         return true;
+    }
+
+    // liveness report while a handoff extraction defers the resize: edge-triggered per
+    // generation, no occupancy, the states list is mutated by the writer thread meanwhile
+    void report_kv_resize_deferred(int64_t generation) {
+        if (!callback_state || generation == kv_resize_deferred_reported_gen) {
+            return;
+        }
+        kv_resize_deferred_reported_gen = generation;
+
+        callback_state(SERVER_STATE_KV_RESIZE, {
+            {"generation", generation},
+            {"status",     "deferred"},
+            {"cap_mib",    kv_limit_mib},
+        });
     }
 
     // the router tracks the occupancy: a capacity acknowledgement alone is not proof of residency

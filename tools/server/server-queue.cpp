@@ -297,9 +297,9 @@ void server_queue::run_kv_resize() {
     }
 }
 
-void server_queue::start_loop(int64_t idle_sleep_ms) {
-    time_last_task = ggml_time_ms();
-
+// register the router command handlers at construction: the stdin thread can deliver
+// commands before start_loop() runs, and they must queue up instead of being dropped
+server_queue::server_queue() {
     // router-forced sleep: the loop enters sleep at its next idle check, even when
     // autonomous idle sleep is disabled; new work cancels a pending request
     server_set_sleep_command_handler([this]() {
@@ -308,15 +308,19 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         condition_tasks.notify_all();
     });
 
-    // router-forced slot reset: handled on the loop thread, below
+    // router-forced slot reset: handled on the loop thread
     server_set_slot_reset_command_handler([this]() {
         request_slot_reset();
     });
 
-    // router-forced prompt cache resize: handled on the loop thread, below
+    // router-forced prompt cache resize: handled on the loop thread
     server_set_kv_resize_command_handler([this](int64_t generation, int32_t limit_mib) {
         request_kv_resize(generation, limit_mib);
     });
+}
+
+void server_queue::start_loop(int64_t idle_sleep_ms) {
+    time_last_task = ggml_time_ms();
 
     // spawn the worker thread used by yield_to_queue()
     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");

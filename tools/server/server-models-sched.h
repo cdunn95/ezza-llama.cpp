@@ -272,6 +272,7 @@ struct server_models_sched {
         int  n_waiters;  // requests waiting for this entry
         bool loading;    // a load is claimed: the spawn is in flight, or the child is not ready yet
         bool landed = false; // a load landed for this entry: no further slot demand
+        int64_t fail_ms = 0; // last failed attempt, the entry backs off for a short window
     };
 
     struct device_memory_t {

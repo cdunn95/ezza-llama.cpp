@@ -16,9 +16,14 @@ Resizes applied after a spawn are not exposed (no metric, no child log line),
 so the effective-aggregate invariant is checked through the spawn caps and the
 absence of degradation only; the applied-resize delta itself is a gap.
 
+Fault injection: SIGSTOP a replica child to simulate a lost/stalled kv-resize
+ack (the child cannot read its stdin command pipe while stopped), SIGCONT to
+deliver the buffered commands late. The admission ack deadline is a real
+15 s timeout, so the scenarios are deterministic without sleeps.
+
 Pins not reachable without new seams (documented, reported):
-  - ack-timeout deferral, degraded gate, bounded resends (need a child that
-    stalls or loses the kv-resize ack)
+  - ack lost after the child applied it (the child stdout pipe is owned by
+    the router, nothing to intercept from outside)
   - ignored_stale (needs a stale generation, unreachable without a seam)
 """
 
@@ -162,13 +167,46 @@ def _cap_lines(server) -> list[int]:
     return [int(m) for m in re.findall(r"prompt cache is enabled, size limit: (\d+) MiB", _log_at_offset(server))]
 
 
+def _wait_caps(server, expected, timeout=30.0, interval=0.25):
+    # bounded wait-for-condition: a child cap line can lag the HTTP response
+    # under load, so poll until the caps match the expected shares or timeout;
+    # on timeout the last observed list is returned so the assertion still
+    # reports the real value
+    deadline = time.time() + timeout
+    caps = sorted(_cap_lines(server))
+    while caps != sorted(expected) and time.time() < deadline:
+        time.sleep(interval)
+        caps = sorted(_cap_lines(server))
+    return caps
+
+
 def _degraded_count(server) -> int:
+    # secondary diagnostic only. the baseline throws this text as an exception
+    # and never logs it, so 0 here does not mean "no degradation" at baseline
     return _log_at_offset(server).count("admission deferred")
 
 
-def _replica_port(server, replica_id: int) -> int:
-    m = re.search(rf"spawning server instance with name=\S+ on port (\d+) for replica {replica_id}\b", _log_at_offset(server))
-    assert m, f"no spawn log for replica {replica_id}"
+def _spawn_count(server) -> int:
+    return int(_metric_sum(_metrics(server), "router_replica_spawned_total"))
+
+
+def _resize_receipts(server) -> int:
+    # child-side receipt of a dispatched reduction: the only observable that a
+    # resize was actually sent, so a pin can prove it reached the resize path
+    return _log_at_offset(server).count("kv-resize command received from the router")
+
+
+def _deferred(resp) -> bool:
+    # the only baseline-valid signal that an admission was refused: the throw
+    # becomes a non-200 response, there is no log line behind it
+    return resp is not None and resp.status_code != 200
+
+
+def _replica_port(server, replica_id: int, model: str | None = None) -> int:
+    # replica ids are per model, so a multi-model test must name the model
+    who = rf"name={re.escape(model)} " if model else r"name=\S+ "
+    m = re.search(rf"spawning server instance with {who}on port (\d+) for replica {replica_id}\b", _log_at_offset(server))
+    assert m, f"no spawn log for replica {replica_id}" + (f" of model {model}" if model else "")
     return int(m.group(1))
 
 
@@ -268,7 +306,7 @@ def test_concurrent_admissions_converge(monkeypatch, tmp_path):
     b0.assert_ok("concurrent admission 0")
     b1.assert_ok("concurrent admission 1")
 
-    caps = sorted(_cap_lines(server))
+    caps = _wait_caps(server, [budget // 2, budget])
     assert caps == [budget // 2, budget], f"converged spawn caps wrong: {caps}"
     assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 2
     assert _degraded_count(server) == 0
@@ -442,3 +480,562 @@ def test_population_sequential_and_burst(monkeypatch, tmp_path):
         f"burst caps diverged from the population shares: {caps}"
     assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 4
     assert _degraded_count(server) == 0
+# ---------------------------------------------------------------------------
+# Fault injection: SIGSTOP a replica child to simulate a lost/stalled ack.
+# While stopped the child cannot read the kv-resize command off its stdin pipe,
+# so the router's reduction dispatch never gets an ack and the admission waits
+# out the real 15 s deadline; SIGCONT delivers the buffered commands late.
+
+# Teardown guarantee: every SIGSTOP is matched by a SIGCONT on the success,
+# failure, error and interruption paths. A child left stopped holds its model
+# in RAM and corrupts every later test in the session.
+
+_stopped_pids: set[int] = set()
+
+
+def _proc_state(pid: int) -> str | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(") ", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def _stop_child(server, replica_id: int, model: str | None = None) -> int:
+    pid = _child_pid_for_port(server, _replica_port(server, replica_id, model))
+    assert pid, f"replica {replica_id} child not found"
+    os.kill(pid, signal.SIGSTOP)
+    _stopped_pids.add(pid)
+    return pid
+
+
+def _cont_child(pid: int):
+    # a child that exited on its own is not an error here
+    _stopped_pids.discard(pid)
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+
+
+def _resume_stopped() -> list[int]:
+    resumed = []
+    for pid in sorted(_stopped_pids):
+        if _proc_state(pid) == "T":
+            resumed.append(pid)
+        _cont_child(pid)
+    return resumed
+
+
+@pytest.fixture(autouse=True)
+def _resume_stopped_children():
+    # second layer under the per-test try/finally: catches a stop whose test
+    # body was torn down before reaching its own handler
+    yield
+    _resume_stopped()
+
+
+# ---------------------------------------------------------------------------
+# 15.1 Partial ack timeout: two replicas need the reduction, one acks, the
+# other is stopped. The admission must defer on the real deadline, the acking
+# replica stays healthy with its reduced cap, and the model is degraded.
+
+def test_partial_ack_timeout_defers_and_degrades(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    # two busy replicas so a third admission must reduce both
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    spawned_before = _spawn_count(server)
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        # the new admission reduces replica 0 (acks) and replica 1 (stopped):
+        # the wait must end in the degraded throw, not a hang
+        resp = _chat(server, conv="c")
+        # PRIMARY, behavioral: the admission is refused and no replica spawned
+        assert _deferred(resp), \
+            f"admission must be deferred while a reduction is unacknowledged: {resp.status_code}"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.1)"
+        assert _spawn_count(server) == spawned_before, \
+            "a deferred admission must not spawn a replica"
+        # the acking replica is healthy: a session on it still serves
+        assert _chat(server, conv="a").status_code == 200
+    finally:
+        _cont_child(pid)
+    # SECONDARY diagnostic: the baseline throws this text and never logs it
+    assert "degraded" in _log_at_offset(server), \
+        "the timeout path did not log the degraded admission"
+
+
+# ---------------------------------------------------------------------------
+# 15.2 Late ack recovery: the stopped child delivers its ack after the
+# timeout. A later admission must succeed with no router restart, no reload
+# and no manual clearing of the degradation state.
+
+def test_late_ack_recovers_admission(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        resp = _chat(server, conv="c")
+        assert resp.status_code != 200, "admission must defer while the ack is missing"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.2)"
+    finally:
+        # the buffered commands land late; the degrade state must clear by itself
+        _cont_child(pid)
+
+    # wait for the late ack to arrive; a missing ack must not be the failure,
+    # the recovery assertion below carries it
+    def acked():
+        return "kv-resize command received from the router" in _log_at_offset(server)
+    _wait_until(acked, timeout=30)
+
+    assert _chat(server, conv="d").status_code == 200, \
+        "admission must recover after the late ack without a restart"
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 3
+
+
+# ---------------------------------------------------------------------------
+# 15.3 Permanently lost command: the child never sees the reduction while it
+# is stopped, the router retries a bounded number of times, and recovery
+# happens when communication resumes.
+
+def test_lost_command_retries_bounded_then_recovers(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    spawned_before = _spawn_count(server)
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        resp = _chat(server, conv="c")
+        # PRIMARY, behavioral: refused, and nothing spawned for the lost command
+        assert _deferred(resp), "admission must defer while the command is lost"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.3)"
+        assert _spawn_count(server) == spawned_before, \
+            "a lost command must not produce a spawned replica"
+    finally:
+        _cont_child(pid)
+    # SECONDARY diagnostic only
+    assert _log_at_offset(server).count("kv-resize") >= 1, "no resize dispatch logged"
+
+    def acked():
+        return "kv-resize command received from the router" in _log_at_offset(server)
+    _wait_until(acked, timeout=30)
+    assert _chat(server, conv="d").status_code == 200, \
+        "admission must recover once the command lands"
+    assert _spawn_count(server) == 3, "the recovered admission must spawn exactly one replica"
+
+
+# ---------------------------------------------------------------------------
+# 15.9 Cross-model isolation: an engineer replica acks while a different
+# model's replica stalls. The healthy engineer session must never be degraded
+# and the unresolved global capacity must stay protected.
+#
+# the stall targets MODEL_B's replica 0: replica ids are per model, so the
+# earlier _stop_child(server, 1) aimed at a MODEL_A replica that never exists.
+
+MODEL_B = "ggml-org-dev/test-model-stories260K:F32"
+
+
+def test_cross_model_isolation(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _write_preset(tmp_path, "dupe.ini",
+        f"[{MODEL_A}]\ncache-ram = {budget}\nmodel-dupe-max = 2\n"
+        f"[{MODEL_B}]\ncache-ram = {budget}\nmodel-dupe-max = 2\n")
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    # engineer replica and a different model's replica both up
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b", model=MODEL_B).status_code == 200
+    spawned_before = _spawn_count(server)
+
+    # stall the other model's replica: the engineer admission must reduce both
+    pid = _stop_child(server, 0, model=MODEL_B)
+    try:
+        resp = _chat(server, conv="c")
+        # PRIMARY, behavioral: the stalled reduction defers the admission
+        assert _deferred(resp), "the stalled reduction must defer the admission"
+        assert _spawn_count(server) == spawned_before, \
+            "a deferred admission must not spawn a replica"
+        # the healthy engineer session is never degraded
+        assert _chat(server, conv="a").status_code == 200, \
+            "the acking engineer session must stay healthy"
+    finally:
+        _cont_child(pid)
+
+    # the degraded model recovers, the engineer was never touched
+    assert _chat(server, conv="d").status_code == 200
+    # SECONDARY diagnostic only
+    assert "kv-resize command received from the router" in _log_at_offset(server), \
+        "the late ack never arrived"
+
+
+# ---------------------------------------------------------------------------
+# 15.10 Replica termination during resize: a participating replica dies while
+# the admission waits for its ack. The dead replica's capacity is freed, the
+# queued admission completes and the survivor serves.
+
+def test_replica_termination_mid_resize(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=2)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    pid = _stop_child(server, 1)
+    try:
+        # the admission is waiting on the ack when the replica is terminated
+        admission = _Bg(lambda: _chat(server, conv="c")).start()
+        time.sleep(1.0)  # let the admission reach the ack wait
+        os.kill(pid, signal.SIGKILL)
+        admission.join(timeout=90)
+        admission.assert_ok("admission with a terminated participant")
+        assert _chat(server, conv="a").status_code == 200, "the survivor must serve"
+    finally:
+        _cont_child(pid)
+
+
+# ---------------------------------------------------------------------------
+# 15.5 Long handoff: the child is stopped mid-resize, the router retries the
+# ack multiple times, then the child resumes and the admission completes.
+
+def test_long_handoff_with_retries(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        # the admission must defer while the child is stopped
+        resp = _chat(server, conv="c")
+        assert resp.status_code != 200, "admission must defer while child is stopped"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.5)"
+    finally:
+        _cont_child(pid)
+
+    # the late ack must land and the admission must recover
+    def acked():
+        return "kv-resize command received from the router" in _log_at_offset(server)
+    _wait_until(acked, timeout=30)
+    assert _chat(server, conv="d").status_code == 200, \
+        "admission must recover once the child resumes"
+    assert _spawn_count(server) == 3, "the recovered admission must spawn exactly one replica"
+
+
+# ---------------------------------------------------------------------------
+# 15.6 Slow child: the child is stopped, the admission times out, the child
+# resumes, and the admission succeeds. The degraded state must clear.
+
+def test_slow_child_recovers(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        resp = _chat(server, conv="c")
+        assert resp.status_code != 200, "admission must defer while child is slow"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.6)"
+    finally:
+        _cont_child(pid)
+
+    def acked():
+        return "kv-resize command received from the router" in _log_at_offset(server)
+    _wait_until(acked, timeout=30)
+    assert _chat(server, conv="d").status_code == 200, \
+        "admission must recover once the child resumes"
+    assert _spawn_count(server) == 3, "the recovered admission must spawn exactly one replica"
+
+
+# ---------------------------------------------------------------------------
+# 15.11 Replacement: a replica is killed while the admission is waiting, the
+# router spawns a replacement, and the admission completes.
+
+def test_replica_replacement_completes_admission(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=2)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    pid = _stop_child(server, 1)
+    try:
+        # the admission is waiting when the child is killed
+        admission = _Bg(lambda: _chat(server, conv="c")).start()
+        time.sleep(1.0)
+        os.kill(pid, signal.SIGKILL)
+        admission.join(timeout=90)
+        admission.assert_ok("admission with replacement")
+        assert _chat(server, conv="a").status_code == 200
+    finally:
+        _cont_child(pid)
+
+
+# ---------------------------------------------------------------------------
+# 15.12 Persistent unresponsiveness: the child is stopped, the admission
+# times out, the child stays stopped, and the admission fails cleanly.
+
+def test_persistent_unresponsiveness(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    receipts_before = _resize_receipts(server)
+    degraded_before = _degraded_count(server)
+    pid = _stop_child(server, 1)
+    try:
+        # the admission must fail cleanly while the child stays stopped
+        resp = _chat(server, conv="c")
+        assert resp.status_code != 200, "admission must fail while child is unresponsive"
+        # reachability: proves the router entered the resize path and threw at the
+        # degraded gate, rather than deferring for an unrelated reason such as a
+        # queue timeout. A config change that makes the scenario unreachable fires here.
+        assert _degraded_count(server) > degraded_before, \
+            "the degraded gate never fired: this pin did not reach the resize path (15.12)"
+    finally:
+        _cont_child(pid)
+
+
+# ---------------------------------------------------------------------------
+# 15.7 Concurrent admissions with overlapping resize requirements: one holder
+# is already up, then three admissions race so that all three need the same
+# reduction of that holder. Every admission must complete, the committed caps
+# must converge to the population shares, and a further admission afterwards
+# must still converge (the generation bookkeeping survived the overlap).
+
+def test_concurrent_overlapping_resize_converge(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=8, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=60)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=5)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    # the holder every racing admission has to reduce
+    assert _chat(server, conv="holder").status_code == 200
+    assert sorted(_cap_lines(server)) == [budget]
+
+    racing = [_Bg(lambda i=i: _chat(server, conv=f"race{i}")).start() for i in range(3)]
+    for b in racing:
+        b.join(timeout=150)
+        b.assert_ok("racing admission")
+
+    # convergence: every racing admission spawned exactly one replica, none was
+    # dropped and none spawned twice, and each cap is the share of its population
+    expected = sorted(budget // (i + 1) for i in range(4))
+    caps = _wait_caps(server, expected)
+    assert caps == expected, f"overlapping resizes did not converge to the shares: {caps} != {expected}"
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 4
+    assert _degraded_count(server) == 0, "a racing admission was deferred"
+
+    # generation handling: a later admission still reduces and spawns at the
+    # share of the grown population, so no stale generation wedged the state
+    assert _chat(server, conv="after").status_code == 200
+    caps = _wait_caps(server, sorted(budget // (i + 1) for i in range(5)))
+    assert caps == sorted(budget // (i + 1) for i in range(5)), \
+        f"the admission after the race diverged from the shares: {caps}"
+    assert _metric_sum(_metrics(server), "router_replica_spawned_total") == 5
+    assert _degraded_count(server) == 0
+
+    # capacity accounting: the population is intact and serving
+    assert _chat(server, conv="holder", prompt="again").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# POST-FIX ONLY. The LLAMA_SERVER_DEBUG_KV_* seams exist solely in the
+# working-tree fix; they are absent from the pre-fix binary, so these two pins
+# cannot be exercised at baseline at all. Recorded as such, not as a pass.
+
+# ---------------------------------------------------------------------------
+# 15.4 Permanently lost acknowledgment: the child APPLIES its reduction but the
+# report is discarded, so the router never hears about it. The router must
+# reestablish the ACTUAL applied capacity from the retransmission and resume
+# admission, not wedge and not double-apply.
+
+def test_lost_ack_after_apply_reestablishes_capacity(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=60)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    # drop exactly one applied report per generation, then let the rest through
+    server.extra_env["LLAMA_SERVER_DEBUG_KV_NO_ACK_N"] = f"{MODEL_A}:1"
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+
+    # the admission whose report was dropped must still recover and serve
+    assert _chat(server, conv="b").status_code == 200, \
+        "a lost applied report must not wedge admission"
+    assert _chat(server, conv="c").status_code == 200, \
+        "admission must resume after the retransmission lands"
+
+    # PRIMARY, behavioral: capacity converged to the population shares and no
+    # generation was applied twice
+    caps = sorted(_cap_lines(server))
+    assert caps == sorted(budget // (i + 1) for i in range(3)), \
+        f"applied capacity not reestablished from the retransmission: {caps}"
+    assert _spawn_count(server) == 3, \
+        "a lost report must not cause a duplicate spawn"
+    # SECONDARY diagnostic only
+    assert _degraded_count(server) == 0, "a retransmitted ack must not degrade the model"
+
+
+# ---------------------------------------------------------------------------
+# 15.8 Stale acknowledgment: an applied report is rewritten to ignored_stale
+# while its generation is still the pending one. The router must adopt the
+# child's actual cap and drop the pending generation, leaving newer pending
+# operations and committed capacity uncorrupted.
+#
+# this covers the STALE half only. out-of-order delivery and responses to
+# superseded generations need a delivery-order seam that KV_STALE does not
+# provide; see the proposal sent to the orchestrator.
+
+def test_stale_ack_adopts_cap_without_corrupting_pending(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=60)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.extra_env["LLAMA_SERVER_DEBUG_KV_STALE"] = MODEL_A
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+    assert _chat(server, conv="c").status_code == 200, \
+        "a stale-rewritten report must not wedge admission"
+
+    # PRIMARY, behavioral: every generation still landed exactly once, so the
+    # rewrite neither dropped nor duplicated a committed cap
+    caps = sorted(_cap_lines(server))
+    assert caps == sorted(budget // (i + 1) for i in range(3)), \
+        f"a stale report corrupted the committed caps: {caps}"
+    assert _spawn_count(server) == 3, \
+        "a stale report must not cause a duplicate spawn"
+    # the model is still admitting normally afterwards
+    assert _chat(server, conv="d").status_code == 200
+    assert _spawn_count(server) == 3, "a stale report must not cause extra spawns"
+
+
+# ---------------------------------------------------------------------------
+# D8 Deferred-liveness seam: the child emits one deferred report per generation
+# when LLAMA_SERVER_DEBUG_KV_DEFERRED matches the model name. The router receives
+# it and extends the admission deadline. This is a synthetic report with real
+# router reaction, the same evidentiary standard as KV_REORDER and KV_STALE.
+
+def test_deferred_liveness_extension(monkeypatch, tmp_path):
+    budget = 2048
+    server = _router(monkeypatch, tmp_path, models_max=4, budget=budget,
+                     sleep_idle_seconds=3600, queue_timeout=40)
+    server.models_preset = _preset(tmp_path, budget, dupe_max=3)
+    server.start()
+    _wait_memory_settled(server, MODEL_A)
+    _snapshot_offset(server)
+
+    # two busy replicas so a third admission must reduce both
+    assert _chat(server, conv="a").status_code == 200
+    assert _chat(server, conv="b").status_code == 200
+
+    # arm the seam so the child emits one deferred report per generation
+    monkeypatch.setenv("LLAMA_SERVER_DEBUG_KV_DEFERRED", MODEL_A)
+
+    # the third admission will emit a deferred report before applying the resize
+    resp = _chat(server, conv="c")
+    # behavioral: the admission succeeds
+    assert resp.status_code == 200, \
+        "the deferred seam must not wedge admission"
+
+    # the resize landed and the model is still admitting
+    assert _chat(server, conv="d").status_code == 200

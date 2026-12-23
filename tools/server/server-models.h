@@ -161,7 +161,27 @@ struct replica_t {
     int32_t kv_committed_mib = -1;  // cap acknowledged by the child, -1 = unknown
     int64_t kv_occupancy_bytes = 0; // last reported occupancy (used bytes, not capacity)
     bool    kv_cap_reported   = false; // the child acknowledged a cap for the current assignment
-    bool    kv_degraded       = false; // an ack timed out: stop admitting this model's replicas
+    bool    kv_degraded       = false; // an ack timed out: admission re-pushes and waits for a real ack
+    int64_t kv_degraded_log_ms = 0;  // last degraded warning timestamp, for rate limiting
+    int     kv_noack_n_left    = 0;  // LLAMA_SERVER_DEBUG_KV_NO_ACK_N budget for the pending generation
+    int64_t kv_deferred_ms     = 0;  // ack-wait extension granted to the pending generation
+
+    // LLAMA_SERVER_DEBUG_KV_REORDER holds one report back, released after the next report
+    struct kv_reorder_stash_t {
+        int64_t     generation = -1; // -1 = nothing held
+        std::string status;
+        int64_t     cap_mib    = 0;
+        int64_t     occupancy  = 0;
+    } kv_reorder_stash;
+
+    // kv-resize test seams, inert when unset:
+    // LLAMA_SERVER_DEBUG_KV_DROP drops the outgoing command (lost command)
+    // LLAMA_SERVER_DEBUG_KV_DISCARD discards the applied report (lost acknowledgment)
+    // LLAMA_SERVER_DEBUG_KV_STALE rewrites applied to ignored_stale (stale path)
+    // LLAMA_SERVER_DEBUG_KV_NO_ACK discards every applied report (never acknowledges)
+    // LLAMA_SERVER_DEBUG_KV_NO_ACK_N=<name>:<n> discards the first n applied reports of a generation
+    // LLAMA_SERVER_DEBUG_KV_REORDER=<name> with LLAMA_SERVER_DEBUG_KV_REORDER_GEN=<gen> holds one
+    // report back so a later one is processed first (out-of-order acknowledgment)
 
     // a spawned model runs in the cwd and with the extra env of the request that started it
     std::string              spawn_cwd = {};
@@ -577,7 +597,10 @@ private:
     // admission ordering: reduce the existing replicas to the share of the new population
     // and wait for the applied acks; returns the reserved share, -1 in static mode,
     // throws to defer the admission when a reduction is not acknowledged
-    int32_t kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk);
+    int32_t kv_admit(const std::string & name, int replica_id, std::unique_lock<std::mutex> & lk, int64_t queue_deadline_ms);
+    // apply one kv-resize report from a child; need mutex NOT held
+    void handle_kv_resize_report(const std::string & name, int replica_id, int64_t generation,
+            const std::string & status, int64_t cap_mib, int64_t occupancy);
 
     // if true, the next get_meta() will trigger a reload of model list
     bool need_reload = false;
@@ -863,6 +886,8 @@ public:
         // the partial files the download plan writes
         std::vector<std::string>             sidecars;
         std::vector<common_download_partial> partials;
+        // absolute ms by which the admission waits must end, 0 = unlimited
+        int64_t queue_deadline_ms = 0;
     };
 
     // load and unload model instances

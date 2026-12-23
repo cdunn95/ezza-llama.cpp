@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
+static constexpr int64_t CLAIM_BACKOFF_MS = 1000; // a failed attempt backs off this long
 
 // real free host DRAM at admission time, -1 when /proc/meminfo is unreadable
 static int64_t host_free_bytes() {
@@ -346,6 +347,11 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
     if (target == nullptr || target->replica_id != replica_id) {
         return deny(target == nullptr ? "no-entry" : "entry-mismatch");
     }
+    // a failed attempt backs off: post-claim failures (port, spawn, placement) throw out
+    // of load_replica and the retry cycle would otherwise re-claim with no wait between
+    if (target->fail_ms && ggml_time_ms() - target->fail_ms < CLAIM_BACKOFF_MS) {
+        return deny("backoff");
+    }
     if (!has_capacity(lk)) {
         return deny("capacity");
     }
@@ -440,9 +446,11 @@ void server_models_sched::claim_done(std::unique_lock<std::mutex> & lk, const st
     for (auto it = queue.begin(); it != queue.end(); ++it) {
         if (it->model_id == model_id && it->replica_id == replica_id) {
             // a landed rid spawn holds the claim until tick sees the child ready or down,
-            // so later rids skip past it; a failed attempt frees it for an immediate retry
+            // so later rids skip past it; a failed attempt frees it for a retry after the
+            // backoff window
             it->landed  = it->landed || ok;
             it->loading = ok && replica_id >= 0;
+            it->fail_ms = ok ? 0 : ggml_time_ms();
             if (!ok && replica_id >= 0) {
                 // the attempt was abandoned: release the claim-time commitment, both
                 // releases are idempotent with a load guard that may have run already
@@ -1047,9 +1055,16 @@ void server_models_sched::reserve(const std::string & name, int replica_id, bool
     }
     if (track_host) {
         // the in-flight host charge: MemAvailable does not see it until the child allocates;
-        // refresh it even when the device charge already exists, the live slot count moved
+        // refresh it even when the device charge already exists, the live slot count moved.
+        // The divisor counts the replicas sharing the budget: the subject itself when it is
+        // already running, otherwise the +1 inside host_charge_of counts it
+        size_t live_slots = count_running();
+        if (replica_id >= 0 && replica_id < (int) it->second.replicas.size()
+                && it->second.replicas[replica_id].is_running()) {
+            live_slots--;
+        }
         const int64_t hcharge = host_charge_of(it->second.memory.min, it->second.meta.args,
-                models.base_params.cache_ram_mib, count_running());
+                models.base_params.cache_ram_mib, live_slots);
         if (hcharge > 0) {
             host_inflight[key] = (size_t) hcharge;
         } else {

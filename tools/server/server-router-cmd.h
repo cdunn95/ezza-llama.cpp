@@ -3,7 +3,7 @@
 #include <functional>
 
 // process-wide handler for the router-forced sleep command (CMD_ROUTER_TO_CHILD_SLEEP).
-// a child registers it at startup (server_queue::start_loop); server_role::setup()
+// a child registers it at startup (server_queue constructor); server_role::setup()
 // calls it from its stdin loop.
 void server_set_sleep_command_handler(std::function<void()> handler);
 
