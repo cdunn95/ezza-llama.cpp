@@ -6130,10 +6130,10 @@ struct server_res_generator : server_res_spipe {
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
-        // fast path in case sleeping is disabled
-        bypass_sleep |= sleep_idle_seconds < 0;
-        // wake the queue whenever it is actually sleeping, e.g. after a router-forced sleep
-        if (sleep_idle_seconds >= 0 || queue_tasks.is_sleeping()) {
+        // a bypass_sleep task does not use ctx_server, so it must not wake the queue
+        // wake whenever it is actually sleeping, e.g. after a router-forced sleep, which
+        // can happen even when the autonomous idle sleep is disabled
+        if (!bypass_sleep && (sleep_idle_seconds >= 0 || queue_tasks.is_sleeping())) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
         }
