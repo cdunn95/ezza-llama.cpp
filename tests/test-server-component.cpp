@@ -465,10 +465,15 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
         t.assert_true("broken file deleted", !fs::exists(path));
 
-        const fs::path path_last = dir / disk.get_entries().front().name;
-        fs::resize_file(path_last, fs::file_size(path_last) - 1);
-        server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
-        t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+        // front() of an empty list is undefined: gate the read so a broken index is reported
+        // here as a failed assertion instead of crashing on a standard library that does not
+        // throw on it
+        if (t.assert_true("an entry survives to be truncated", !disk.get_entries().empty())) {
+            const fs::path path_last = dir / disk.get_entries().front().name;
+            fs::resize_file(path_last, fs::file_size(path_last) - 1);
+            server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
+            t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+        }
     }
 
     {
@@ -2333,6 +2338,12 @@ static void test_router_split_reserve_per_member(testing & t) {
     std::filesystem::remove(ini);
 }
 
+// claim_done(..., false) arms a 1000 ms claim backoff (CLAIM_BACKOFF_MS in
+// server-models-sched.cpp, internal to that file): a retry inside the window is denied
+static void wait_claim_backoff() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+}
+
 // claim-time commitment (I7/W2): try_claim selects, reserves and charges in its lock hold,
 // the next admission check for another replica sees the device occupied and the charge held,
 // abandonment releases both and the accounting is stable under claim churn
@@ -2409,6 +2420,10 @@ static void test_router_claim_commitment(testing & t) {
         sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
             sched.claim_done(lk, "first", 1, false);
             sched.join(lk, "first", 1);
+            t.assert_true("the backoff holds the retry inside the window", !sched.try_claim(lk, "first", 1));
+        });
+        wait_claim_backoff();
+        sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
             t.assert_true("the claim is re-granted after churn", sched.try_claim(lk, "first", 1));
         });
     }
@@ -2418,12 +2433,18 @@ static void test_router_claim_commitment(testing & t) {
         charged = sched.admission_charged("first", 1);
     });
     t.assert_true("the release drops the charge", !charged);
+    wait_claim_backoff();
     sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
         sched.join(lk, "first", 1);
         t.assert_true("the claim is re-granted after the release", sched.try_claim(lk, "first", 1));
+        charged = sched.admission_charged("first", 1);
     });
+    t.assert_true("the re-claim restores the charge", charged);
+    // not a check of the re-claim: claim_done(false) drops the reservation but leaves the
+    // replica placed, so this holds even when the claim above was denied. Placement out of
+    // an unplaced state is covered by "the claim placed the pool replica on its device".
     auto v_first2 = models.get_view("first");
-    t.assert_true("the re-claim places the pool replica again", v_first2.has_value()
+    t.assert_true("the re-claim leaves the pool replica on its device", v_first2.has_value()
             && v_first2->replicas[1].device == "CPU");
     sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
         sched.claim_done(lk, "first", 1, false);
@@ -2827,9 +2848,9 @@ static void test_router_load_cap_staleness(testing & t) {
         fresh_denied = !sched.try_claim(lk, "stale", 1);
     });
     t.assert_true("a load within the window holds the cap", fresh_denied);
-    sched.with_admission_lock([&](std::unique_lock<std::mutex> & lk) {
-        sched.claim_done(lk, "stale", 1, false); // free the entry for the retry below
-    });
+    // no claim_done here: a denied claim never set loading and arms no backoff, the entry is
+    // already free. Calling it would arm the 1000 ms backoff and deny the retry below for the
+    // wrong reason, so the load cap would never be reached a second time.
 
     // a load past the window does not hold the cap: the retry on the kept entry is granted
     sched.load_stale_ms = -1; // any stamp is older than a negative window
