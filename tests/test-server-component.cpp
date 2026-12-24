@@ -2996,6 +2996,139 @@ static void test_router_victim_dormancy(testing & t) {
     std::filesystem::remove(ini);
 }
 
+// load watchdog: the stalled-vs-slow split is decided by what the child reports, so the
+// predicate is tested directly. a reporting load must survive any duration short of the
+// absolute bound, a silent one must be abandoned once the window closes.
+static void test_load_watchdog_predicate(testing & t) {
+    const int64_t S = SERVER_LOAD_SILENT_MS;
+    const int64_t A = SERVER_LOAD_STALE_MS;
+
+    t.assert_true("the load silence window is 5 min", S == 5 * 60 * 1000);
+    t.assert_true("the load retry bound is finite", SERVER_LOAD_MAX_RETRIES > 0);
+
+    // a load that started just now and has reported nothing yet is not judged: there is no
+    // observation to reason from, and killing here would drop a load that never got going
+    t.assert_true("an unobserved load is not expired",
+            !server_load_watchdog_expired(1000, 0, 1000, S, A));
+
+    // slow but reporting: the child keeps emitting, so the load is kept alive far past the
+    // silence window and up to the absolute bound
+    t.assert_true("a reporting load inside the absolute bound survives",
+            !server_load_watchdog_expired(1000 + A - 1, 1000 + A - 1, 1000, S, A));
+    // 4 * S is 20 min: past the 5 min silence window, still inside the 30 min absolute bound
+    t.assert_true("a reporting load well past the silence window survives",
+            !server_load_watchdog_expired(1000 + 4 * S, 1000 + 4 * S, 1000, S, A));
+
+    // the absolute bound ends it even while reporting, so a child that emits forever but
+    // never becomes ready cannot hold a waiter
+    t.assert_true("the absolute bound expires a reporting load",
+            server_load_watchdog_expired(1000 + A, 1000 + A, 1000, S, A));
+
+    // wedged: output stopped, so the silence window closes and the load is abandoned
+    t.assert_true("a load silent inside the window survives",
+            !server_load_watchdog_expired(1000 + S - 1, 1000, 1000, S, A));
+    t.assert_true("a load silent past the window is expired",
+            server_load_watchdog_expired(1000 + S, 1000, 1000, S, A));
+
+    // a late report restarts the window: progress resets the silence clock, it does not add to it
+    t.assert_true("a report after silence resets the window",
+            !server_load_watchdog_expired(2000, 2000, 1000, S, A));
+
+    // the bounds are injectable, which is what makes the decision testable without a child.
+    // a 150 ms gap is silent under a 100 ms bound but not under the default 5 min one
+    t.assert_true("the bounds are injectable",
+            server_load_watchdog_expired(450, 300, 0, 100, 1000) &&
+            !server_load_watchdog_expired(450, 400, 0, 100, 1000));
+}
+
+// the watchdog stamps the replica before it kills, so a waiter can tell a watchdog kill from
+// any other unload and retry the load instead of failing the request. the stamp is written from
+// the monitor thread, so it is only reachable from inside the class; this fixture is the
+// test-only door, matching kv_admit_test above
+struct server_models::load_watchdog_test {
+    // stamp one replica, exactly as the monitor does before terminate()
+    static void mark(server_models & m, const std::string & name, int replica_id) {
+        m.mark_load_watchdog(name, replica_id);
+    }
+    // the stamp the waiter reads to decide whether to retry the load
+    static int64_t kill_ms(const server_models & m, const std::string & name, int replica_id) {
+        auto it = m.mapping.find(name);
+        if (it == m.mapping.end() || replica_id < 0 || replica_id >= (int) it->second.replicas.size()) {
+            return -1;
+        }
+        return it->second.replicas[replica_id].load_kill_ms;
+    }
+};
+
+static void test_load_watchdog_stamp(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-load-watchdog.ini";
+    {
+        std::ofstream f(ini);
+        f << "[watchdog]\nmodel = /nonexistent/watchdog.gguf\nmodel-dupe-max = 2\n";
+    }
+
+    common_params params;
+    params.models_preset = ini.string();
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    auto stamp = [&](int rid) {
+        return server_models::load_watchdog_test::kill_ms(models, "watchdog", rid);
+    };
+
+    t.assert_true("no replica is stamped before a kill", stamp(0) == 0);
+
+    server_models::load_watchdog_test::mark(models, "watchdog", 0);
+    t.assert_true("the kill stamps replica 0", stamp(0) > 0);
+    t.assert_true("the kill leaves replica 1 alone", stamp(1) == 0);
+
+    // an out of range replica and an unknown model are ignored rather than crashing
+    server_models::load_watchdog_test::mark(models, "watchdog", 99);
+    server_models::load_watchdog_test::mark(models, "no-such-model", 0);
+    t.assert_true("an out of range stamp does not disturb replica 0", stamp(0) > 0);
+
+    std::filesystem::remove(ini);
+}
+
+// a loading report is the load's progress signal: it must keep advancing the replica's
+// activity clock, because that is what separates a slow load from a wedged one
+static void test_load_watchdog_progress_signal(testing & t) {
+    const auto ini = std::filesystem::temp_directory_path() / "test-server-component-load-progress.ini";
+    {
+        std::ofstream f(ini);
+        f << "[progress]\nmodel = /nonexistent/progress.gguf\n";
+    }
+
+    common_params params;
+    params.models_preset = ini.string();
+    char a0[] = "test-server-component";
+    char * argv[] = { a0 };
+    server_models models(params, 1, argv);
+
+    auto activity = [&]() {
+        auto v = models.get_view("progress");
+        return (v && !v->replicas.empty()) ? v->replicas[0].last_active : (int64_t) -1;
+    };
+
+    const int64_t before = activity();
+    models.update_status("progress", 0, { SERVER_MODEL_STATUS_LOADING });
+    const int64_t after_load = activity();
+    t.assert_true("a loading report advances the activity clock", after_load > before);
+
+    // a later report keeps advancing it: this is the signal the watchdog reads
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    models.update_status("progress", 0, { SERVER_MODEL_STATUS_LOADING });
+    t.assert_true("a second loading report advances it again", activity() > after_load);
+
+    // a status that is not a load must not masquerade as progress
+    const int64_t stalled = activity();
+    models.update_status("progress", 0, { SERVER_MODEL_STATUS_UNLOADED });
+    t.assert_true("a non-loading report is not progress", activity() == stalled);
+
+    std::filesystem::remove(ini);
+}
+
 static void test_router_session_key(testing & t) {
     t.assert_true("empty in, empty out", server_session_key_of("").empty());
 
@@ -4391,6 +4524,9 @@ int main(int argc, char ** argv) {
     t.test("router_load_cap",                 test_router_load_cap);
     t.test("router_load_cap_timeout",         test_router_load_cap_queue_timeout);
     t.test("router_load_cap_staleness",       test_router_load_cap_staleness);
+    t.test("load_watchdog_predicate",         test_load_watchdog_predicate);
+    t.test("load_watchdog_stamp",             test_load_watchdog_stamp);
+    t.test("load_watchdog_progress_signal",   test_load_watchdog_progress_signal);
     t.test("router_reload_preset_carryover",  test_router_reload_preset_carryover);
     t.test("router_victim_device_filter",     test_router_victim_device_filter);
     t.test("router_victim_dormancy",          test_router_victim_dormancy);

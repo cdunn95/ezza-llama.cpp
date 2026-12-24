@@ -46,6 +46,15 @@ extern char **environ;
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
 
+bool server_load_watchdog_expired(int64_t now_ms, int64_t last_progress_ms, int64_t started_ms,
+                                  int64_t silent_ms, int64_t absolute_ms) {
+    if (now_ms - started_ms >= absolute_ms) {
+        return true;
+    }
+    // no progress stamp yet means the child has not been observed at all: do not judge it
+    return last_progress_ms > 0 && now_ms - last_progress_ms >= silent_ms;
+}
+
 // note: SIGPIPE is ignored by the server
 static void request_child_cmd(server_subproc & proc, const char * cmd) {
     FILE * stdin_file = proc.sproc.stdin_file();
@@ -80,8 +89,15 @@ struct server_monitor {
         c.role = role;
         c.port = port;
         c.replica_id = replica_id;
+        const int64_t now_ms = ggml_time_ms();
+        // an instance child is watched for a load that never lands, see server_load_watchdog_expired()
+        if (role == SERVER_ROLE_INSTANCE) {
+            c.load_started_ms = now_ms;
+            c.load_deadline   = now_ms + SERVER_LOAD_STALE_MS; // absolute backstop
+        }
+        c.last_output_ms = now_ms;
         if (kill_after > 0) {
-            c.deadline = ggml_time_ms() + (int64_t) kill_after * 1000;
+            c.deadline = now_ms + (int64_t) kill_after * 1000;
         }
         if (!c.proc->has_output()) {
             SRV_ERR("failed to get stdout/stderr of child process for name=%s\n", name.c_str());
@@ -110,6 +126,11 @@ struct server_monitor {
         push({ cmd_t::KV_RESIZE, {}, name, replica_id, 0, false, generation, limit_mib });
     }
 
+    // thread-safe: the load landed, stop watching this child for a stuck load
+    void load_done(const std::string & name, int replica_id) {
+        push({ cmd_t::LOAD_DONE, {}, name, replica_id, 0, false });
+    }
+
 private:
     struct child_t {
         std::string name;
@@ -120,10 +141,13 @@ private:
         std::string buf[SERVER_SUBPROC_STREAMS]; // partial line of each pipe
         bool eof = false;     // output closed, waiting for the process to be reaped
         int64_t deadline = 0; // force-kill time in ms, 0 when no stop is pending
+        int64_t load_started_ms = 0; // load watchdog: when this child began loading
+        int64_t load_deadline = 0;   // load watchdog: earliest kill time, 0 when not watched
+        int64_t last_output_ms = 0;  // load watchdog: last byte read from this child
     };
 
     struct cmd_t {
-        enum { WATCH, STOP, SLEEP, SLOT_RESET, KV_RESIZE, QUIT } type;
+        enum { WATCH, STOP, SLEEP, SLOT_RESET, KV_RESIZE, LOAD_DONE, QUIT } type;
         child_t child;
         std::string name;
         int  replica_id = -1;
@@ -204,6 +228,15 @@ private:
                     }
                     break;
                 }
+                case cmd_t::LOAD_DONE:
+                    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                        if (it->name != cmd.name || it->replica_id != cmd.replica_id || it->role == SERVER_ROLE_MEASURE) {
+                            continue;
+                        }
+                        it->load_deadline = 0;
+                        break;
+                    }
+                    break;
                 case cmd_t::QUIT:
                     return true;
             }
@@ -232,6 +265,7 @@ private:
             if (n == 0) {
                 break;
             }
+            c.last_output_ms = ggml_time_ms();
             buf.append(chunk, (size_t) n);
             size_t start = 0;
             while (true) {
@@ -285,6 +319,12 @@ private:
                     int64_t d = std::max<int64_t>(0, c.deadline - now);
                     timeout = timeout < 0 ? d : std::min(timeout, d);
                 }
+                if (c.load_deadline) {
+                    // wake when the silence window closes or the absolute bound is reached
+                    int64_t d = std::max<int64_t>(0,
+                            std::min(c.load_deadline, c.last_output_ms + SERVER_LOAD_SILENT_MS) - now);
+                    timeout = timeout < 0 ? d : std::min(timeout, d);
+                }
             }
             std::vector<server_subproc *> procs;
             std::vector<child_t *>        owners;
@@ -309,6 +349,16 @@ private:
                     SRV_WRN("force-killing child process for name=%s after timeout\n", it->name.c_str());
                     it->proc->terminate();
                     it->deadline = 0;
+                }
+                if (it->load_deadline && !it->proc->stopped.load(std::memory_order_acquire)
+                        && server_load_watchdog_expired(now, it->last_output_ms, it->load_started_ms)) {
+                    // the child never became ready and is not working: it holds every waiter on
+                    // this model. stamp the replica first so a waiter retries the load instead of
+                    // reporting the model as not running
+                    SRV_WRN("force-killing child process for name=%s: no load progress\n", it->name.c_str());
+                    models.mark_load_watchdog(it->name, it->replica_id);
+                    it->proc->terminate();
+                    it->load_deadline = 0;
                 }
                 if (it->eof && !it->proc->is_alive()) {
                     int exit_code = it->proc->join();
@@ -2835,6 +2885,14 @@ void server_models::watch_child(const std::string & name, std::shared_ptr<server
     monitor->watch(name, std::move(proc), role, port, kill_after);
 }
 
+void server_models::mark_load_watchdog(const std::string & name, int replica_id) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end() && replica_id >= 0 && replica_id < (int) it->second.replicas.size()) {
+        it->second.replicas[replica_id].load_kill_ms = ggml_time_ms();
+    }
+}
+
 void server_models::evict_replica(const std::string & name, int replica_id, const std::string & owner_hash) {
     // persist the session state before the context goes away, then drop the binding
     if (session_store && !owner_hash.empty()) {
@@ -3303,6 +3361,8 @@ void server_models::update_status(const std::string & name, int replica_id, cons
             rep.kv_cap_reported  = true;
             rep.kv_degraded      = false;
             rep.kv_degraded_log_ms = 0;
+            // the load landed: stop watching this child for a stuck load
+            monitor->load_done(name, replica_id);
         }
         if (!args.loaded_info.is_null()) {
             rep.loaded_info = args.loaded_info;
@@ -3606,6 +3666,8 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     bool did_load = false;
     bool ready_handoff = false; // a ready replica is handed to the caller
     int  reserved_id = in_reserved_id; // replica this request holds a req_count reservation on
+    int  load_attempts = 0; // watchdog kills already answered with a fresh spawn
+    bool saw_loading = false; // a load in progress was observed while waiting
     {
         std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
@@ -3624,6 +3686,45 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     // while queued, this is also where the load happens: the head of the queue does it
     SRV_INF("waiting until model name=%s is fully loaded...\n", name.c_str());
     std::unique_lock<std::mutex> lk(mutex);
+
+    // a child the load watchdog killed never became ready and is not working, so spawning a
+    // replacement recovers the request. the attempt count bounds it: a model that is genuinely
+    // broken must fail loudly rather than respawn forever
+    auto retry_watchdog_load = [&](int rid) {
+        if (load_attempts >= SERVER_LOAD_MAX_RETRIES) {
+            return false;
+        }
+        auto mit = mapping.find(name);
+        if (mit == mapping.end()) {
+            return false;
+        }
+        const int64_t now_ms = ggml_time_ms();
+        bool killed = false;
+        for (auto & r : mit->second.replicas) {
+            if (r.load_kill_ms != 0 && now_ms - r.load_kill_ms <= 60000) {
+                r.load_kill_ms = 0;
+                killed = true;
+            }
+        }
+        if (!killed) {
+            return false;
+        }
+        load_attempts++;
+        // free the slot held for the dead child and the claim it took, so the retry goes
+        // through the same capacity and load-cap gates as any other load
+        if (reserved_id >= 0) {
+            if (mit->second.replicas[reserved_id].req_count > 0) {
+                mit->second.replicas[reserved_id].req_count--;
+            }
+            reserved_id = -1;
+        }
+        sched->claim_done(lk, name, rid, false);
+        did_load    = false;
+        saw_loading = false;
+        SRV_WRN("retrying the load of name=%s: the watchdog killed a child that never became ready\n",
+                name.c_str());
+        return true;
+    };
     auto leave_queue = [this, &queued, &lk, &name, &rid]() {
         if (queued) {
             sched->leave(lk, name, rid);
@@ -3645,7 +3746,6 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     load_opts.queue_deadline_ms = queue_deadline_ms;
 
     try {
-        bool saw_loading = false;
         while (true) {
             auto it = mapping.find(name);
             if (it == mapping.end()) {
@@ -3737,7 +3837,11 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 saw_loading = true;
             } else if (status == SERVER_MODEL_STATUS_UNLOADED) {
                 if (did_load || saw_loading) {
-                    // a spawn happened and the instance came back down
+                    // a spawn happened and the instance came back down: if the watchdog killed
+                    // it, spawn a replacement instead of failing the request
+                    if (retry_watchdog_load(rid)) {
+                        continue;
+                    }
                     if (rep && rep->is_failed()) {
                         throw std::runtime_error("model name=" + name + " failed to load");
                     }
@@ -5691,10 +5795,23 @@ server_http_proxy::server_http_proxy(
         cli->stop();
     };
 
+    // a response that started streaming and then goes quiet has a stuck generator. end it here
+    // instead of holding the replica for the whole read timeout: the proxy destructor releases
+    // req_count, which is what unblocks every request queued behind it. a response that never
+    // streamed cannot be judged this way and stays on the read timeout
+    auto last_chunk_ms = std::make_shared<std::atomic<int64_t>>(0);
+    std::function<bool()> stop = [should_stop, last_chunk_ms]() {
+        if (should_stop && should_stop()) {
+            return true;
+        }
+        const int64_t last = last_chunk_ms->load();
+        return last > 0 && ggml_time_ms() - last > SERVER_STREAM_SILENT_MS;
+    };
+
     // wire up the receive end of the pipe
-    this->next = [pipe, should_stop](std::string & out) -> bool {
+    this->next = [pipe, stop](std::string & out) -> bool {
         msg_t msg;
-        bool has_next = pipe->read(msg, should_stop);
+        bool has_next = pipe->read(msg, stop);
         if (!msg.data.empty()) {
             out = std::move(msg.data);
         }
@@ -5728,7 +5845,8 @@ server_http_proxy::server_http_proxy(
         headers_sent->store(true);
         return pipe->write(make_header_msg(response)); // send headers first
     };
-    httplib::ContentReceiverWithProgress content_receiver = [pipe](const char * data, size_t data_length, size_t, size_t) {
+    httplib::ContentReceiverWithProgress content_receiver = [pipe, last_chunk_ms](const char * data, size_t data_length, size_t, size_t) {
+        last_chunk_ms->store(ggml_time_ms());
         // send data chunks
         // returns false if pipe is closed / broken (signal to stop receiving)
         return pipe->write({{}, 0, std::string(data, data_length), ""});
@@ -5819,7 +5937,7 @@ server_http_proxy::server_http_proxy(
     // wait for the first chunk (headers)
     {
         msg_t header;
-        if (pipe->read(header, should_stop)) {
+        if (pipe->read(header, stop)) {
             SRV_DBG("%s", "received response headers\n");
             this->status  = header.status;
             this->headers = std::move(header.headers);

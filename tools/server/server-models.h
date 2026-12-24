@@ -133,6 +133,26 @@ struct server_queue_timeout_error : std::runtime_error {
     server_queue_timeout_error() : std::runtime_error("request queue timed out") {}
 };
 
+// load watchdog: a child that never reaches READY must not hold its waiter forever.
+// the split between wedged and slow comes from what the child reports, not from a guess:
+// a loading child emits a loading report at least every 200 ms and logs while it works, so
+// silence of silent_ms means it is stuck, while a report keeps a slow load alive.
+// absolute_ms backstops a child that keeps emitting output but never becomes ready.
+// both bounds are far above any legitimate load, and neither depends on the queue timeout,
+// so an unlimited queue keeps its meaning
+static constexpr int64_t SERVER_LOAD_SILENT_MS = 5 * 60 * 1000;
+static constexpr int  SERVER_LOAD_MAX_RETRIES  = 2;
+
+// pure: true when the load that started at started_ms must be abandoned
+bool server_load_watchdog_expired(int64_t now_ms, int64_t last_progress_ms, int64_t started_ms,
+                                  int64_t silent_ms = SERVER_LOAD_SILENT_MS,
+                                  int64_t absolute_ms = SERVER_LOAD_STALE_MS);
+
+// stream watchdog: a response that already started streaming and then goes quiet has a stuck
+// generator. a response that never streamed at all may legitimately stay quiet for its whole
+// duration, so only the first case is judged and non-streaming requests are not covered
+static constexpr int64_t SERVER_STREAM_SILENT_MS = 15 * 60 * 1000;
+
 // one runtime instance of a model; id is 0-based and internal, the public name lives on meta
 struct replica_t {
     int  id = 0;
@@ -147,6 +167,7 @@ struct replica_t {
     json progress = nullptr;   // load or download progress info, if any
     int  exit_code = 0; // exit code of the replica process (only valid if is_failed())
     int64_t last_exit_ms = 0; // time of the last child exit, for respawn backoff
+    int64_t load_kill_ms = 0; // time the load watchdog last killed this child, 0 = never
     int  req_count = 0; // number of active proxied requests
     bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
     std::string owner_hash; // hashed session key of the owning session, "" = unassigned
@@ -543,6 +564,9 @@ struct server_models {
     // test-only: the component test drives kv_admit on crafted replica state
     struct kv_admit_test;
     friend struct kv_admit_test;
+    // test-only: the component test stamps a replica the way the monitor does before a kill
+    struct load_watchdog_test;
+    friend struct load_watchdog_test;
 
 public:
     struct instance_t {
@@ -764,6 +788,10 @@ private:
 
     // let the monitor watch a child; kill_after > 0 force-kills it after that many seconds
     void watch_child(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after = 0);
+
+    // called by the monitor when the load watchdog kills a child that never became ready:
+    // a waiter reads the stamp and retries the load instead of failing the request
+    void mark_load_watchdog(const std::string & name, int replica_id);
 
     // called by the monitor once a child exited and was reaped
     void on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int replica_id, int exit_code);

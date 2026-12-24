@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <iterator>
+#include <stdexcept>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -113,6 +115,11 @@ void server_queue::pop_deferred_tasks(int id_slot) {
 }
 
 void server_queue::wait_until_no_sleep() {
+    // a wake is a model load, so it gets the same bound the router already applies to a load
+    // that never lands. expiry fails this one request instead of blocking the HTTP thread for
+    // the rest of the process: the teardown keeps running undisturbed, so a bound that fires
+    // too early costs a request, not the pending prompt cache
+    static constexpr int64_t WAKE_TIMEOUT_MS = 30 * 60 * 1000;
     std::unique_lock<std::mutex> lock(mutex_tasks);
     req_sleep_now = false; // a new request cancels a pending router-forced sleep
     if (sleeping) {
@@ -122,9 +129,18 @@ void server_queue::wait_until_no_sleep() {
             condition_tasks.notify_one(); // only main thread is waiting on this
         }
         QUE_DBG("%s", "waiting until no sleep\n");
-        condition_tasks.wait(lock, [&]{
-            return !sleeping;
-        });
+        const int64_t deadline = ggml_time_ms() + WAKE_TIMEOUT_MS;
+        while (sleeping) {
+            const int64_t left = deadline - ggml_time_ms();
+            if (left <= 0 || !condition_tasks.wait_for(lock, std::chrono::milliseconds(left),
+                    [&]{ return !sleeping; })) {
+                break;
+            }
+        }
+        if (sleeping) {
+            QUE_ERR("giving up waiting for the sleep teardown after %" PRId64 " ms\n", WAKE_TIMEOUT_MS);
+            throw std::runtime_error("server did not wake up in time");
+        }
     }
     n_inflight++;
 }
