@@ -774,6 +774,10 @@ void server_prompt_cache_disk::janitor(bool evict) {
         // commit, they must count against the limit or the budget is overshot
         size_t occupied = jobs_pending_size + writing_size;
         for (const auto & entry : entries) {
+            // charged in writing_size already, counting it twice would over-count
+            if (names_writing.count(entry.name) > 0) {
+                continue;
+            }
             occupied += entry.size;
         }
 
@@ -827,6 +831,10 @@ void server_prompt_cache_disk::janitor(bool evict) {
 
         size_t occupied = jobs_pending_size + writing_size;
         for (const auto & entry : entries) {
+            // charged in writing_size already, counting it twice would over-count
+            if (names_writing.count(entry.name) > 0) {
+                continue;
+            }
             occupied += entry.size;
         }
         for (const auto & file : fs::directory_iterator(dir, ec)) {
