@@ -1295,28 +1295,55 @@ private:
     int64_t t_sweep_last_ms = 0;
     std::map<int, std::pair<server_tokens::prompt_hash, size_t>> sweep_sigs; // slot id -> prompt content hash at the last sweep save
 
+    // the disk cache is rebuilt by every load_model(), the wake included, while init() runs
+    // once: each new disk object needs its own callbacks
+    //
+    // safe because every caller runs on the loop thread and the callers never run concurrently:
+    // on the initial load no other thread exists yet, on the wake path the loop thread is the
+    // only caller, so no thread is inside these callbacks while they are assigned
+    // do not move the call off the loop thread
+    void register_disk_cache_callbacks() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        // a handoff completion clears the claim gate, retry the tasks it deferred:
+        // no slot release event will come for an idle slot
+        if (server_kv_new_config(params_base)) {
+            prompt_cache->disk->handoff_done = [this] {
+                queue_tasks.pop_deferred_tasks(-1);
+            };
+        }
+
+        // a write dropped for good on a writer thread: the sweep signature of the slot that
+        // owned the state must be invalidated, the next sweep re-extracts it
+        prompt_cache->disk->write_dropped = [this](const server_tokens::prompt_hash & hash) {
+            std::lock_guard<std::mutex> lk(sweep_drop_mutex);
+            sweep_drops.push_back(hash);
+        };
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache(bool on_sleep) {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
-        if (on_sleep ? !params_base.cache_save_on_sleep : !params_base.cache_save_on_exit) {
-            return;
-        }
-
         // M7: the handoffs must be done, a worker extraction would race the sync saves
+        // and the caller frees the model right after this returns
         prompt_cache->disk->cancel_handoffs();
 
-        for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
+        if (on_sleep ? params_base.cache_save_on_sleep : params_base.cache_save_on_exit) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    slot.prompt_save(*prompt_cache);
+                }
             }
+
+            prompt_cache->flush_to_disk();
         }
 
-        prompt_cache->flush_to_disk();
-
-        // the write queue is drained before the model is freed
+        // the write queue is drained before the model is freed, whether or not the saves run
         prompt_cache->disk->drain();
     }
 
@@ -2077,6 +2104,8 @@ private:
                 }
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(disk_params);
+
+                register_disk_cache_callbacks();
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -2143,23 +2172,6 @@ private:
                 sweep_prompt_cache_to_disk();
                 apply_kv_resize();
             });
-
-            // a handoff completion clears the claim gate, retry the tasks it deferred:
-            // no slot release event will come for an idle slot
-            if (prompt_cache && prompt_cache->disk) {
-                prompt_cache->disk->handoff_done = [this] {
-                    queue_tasks.pop_deferred_tasks(-1);
-                };
-            }
-        }
-
-        // a write dropped for good on a writer thread: the sweep signature of the slot that
-        // owned the state must be invalidated, the next sweep re-extracts it
-        if (prompt_cache && prompt_cache->disk) {
-            prompt_cache->disk->write_dropped = [this](const server_tokens::prompt_hash & hash) {
-                std::lock_guard<std::mutex> lk(sweep_drop_mutex);
-                sweep_drops.push_back(hash);
-            };
         }
         queue_tasks.on_slot_reset([this](int64_t t_reset_us) {
             // the router handed the session ownership to another session: publish the
