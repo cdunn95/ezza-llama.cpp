@@ -649,6 +649,23 @@ void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk
                 + ":deficit="      + admission_mib(missing.count(d.name) ? (int64_t) missing.at(d.name) : 0);
         }
     }
+    // the loop above skips the host row, the host deficit has no device row to render on
+    if (it != models.mapping.end() && it->second.memory.min) {
+        const size_t live_slots = count_running();
+        const int64_t cache_mib = model_cache_mib(it->second.meta.args, models.base_params.cache_ram_mib);
+        // the divisor host_charge_of() uses, so the split adds up to the charge
+        const int64_t cache_bytes = cache_mib > 0 ? cache_mib * 1024 * 1024 / ((int64_t) live_slots + 1) : 0;
+        const int64_t hcharge = host_charge_of(it->second.memory.min, it->second.meta.args,
+                models.base_params.cache_ram_mib, live_slots);
+        const int64_t havail  = available("Host", server_replica_key(name, replica_id));
+        const int64_t hmargin = (int64_t) models.base_params.models_memory_margin * 1024 * 1024;
+        mem += (mem.empty() ? std::string() : std::string(" ")) + "Host"
+            + ":charge="    + admission_mib(hcharge)
+            + ":cache="     + admission_mib(cache_bytes)
+            + ":available=" + (havail == INT64_MAX ? std::string("unmeasured") : admission_mib(havail))
+            + ":margin="    + admission_mib(hmargin)
+            + ":deficit="   + admission_mib(missing.count("Host") ? (int64_t) missing.at("Host") : 0);
+    }
     const auto victim = pick_victim(lk);
     SRV_DBG("admission_failed model=%s replica=%d target_device=%s reason=%s capacity_ok=%s models_max=%d running=%zu loading=%d sleeping=%d stopping=%d memory[%s] victim=%s resolves=%s\n",
         name.c_str(), replica_id, device.c_str(), reason, has_capacity(lk) ? "yes" : "no",
