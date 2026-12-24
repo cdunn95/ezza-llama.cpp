@@ -55,6 +55,7 @@ private:
     std::function<bool(int64_t, int32_t)>     callback_kv_resize;  // args: generation, limit in MiB; false defers
     std::function<void(void)>                 callback_idle;
     std::function<void(void)>                 callback_tick;
+    std::function<int()>                      callback_handoff_count; // prompt cache handoffs in flight
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -69,6 +70,10 @@ public:
 
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);
+
+    // Defer the task when a prompt cache handoff extraction is in flight, returns whether it
+    // deferred. The count is read under mutex_tasks, see on_handoff_count()
+    bool defer_if_handoff(server_task && task);
 
     // Get the next id for creating a new task
     int get_new_id();
@@ -123,9 +128,9 @@ public:
      * Sleeping procedure (disabled if idle_sleep_ms < 0):
      * - If there is no task after idle_sleep_ms, enter sleeping state
      *   note: metrics tasks are processed as usual, but do not reset the idle timer
-     * - Call callback_sleeping_state(true)
+     * - Call callback_sleeping_state(true), not holding mutex_tasks
      * - Wait until req_stop_sleeping is set to true
-     * - Call callback_sleeping_state(false)
+     * - Call callback_sleeping_state(false), not holding mutex_tasks
      * - Exit sleeping state
      */
     void start_loop(int64_t idle_sleep_ms = -1);
@@ -167,7 +172,8 @@ public:
     // for example: register order cb0, cb1, cb2
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
     // leaving sleep: cb2(false) --> cb1(false) --> cb0(false) --> queue.sleeping = false
-    // note: caller will hold mutex_tasks while calling the callbacks
+    // note: the callbacks run without mutex_tasks. A teardown drains the disk cache, whose
+    // writer threads call back into the queue, so holding the lock here would deadlock
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
     }
@@ -178,8 +184,8 @@ public:
         callback_slot_reset = std::move(callback);
     }
 
-    // Register the function run for a router-forced prompt cache resize; the caller holds
-    // mutex_tasks, the args are the generation and the new limit in MiB
+    // Register the function run for a router-forced prompt cache resize, run without
+    // mutex_tasks; the args are the generation and the new limit in MiB
     // returning false defers the resize: it is dropped here, the caller keeps it pending and
     // retries it from its idle/tick hooks (e.g. while a handoff is in flight)
     void on_kv_resize(std::function<bool(int64_t, int32_t)> callback) {
@@ -199,10 +205,18 @@ public:
         callback_tick = std::move(callback);
     }
 
+    // Register the function returning the number of prompt cache handoffs in flight.
+    // defer_if_handoff() reads it under mutex_tasks: a completing handoff runs
+    // pop_deferred_tasks(), which needs the same lock, so it cannot slip between the check
+    // and the insert. Passing the count by value would leave that window open
+    void on_handoff_count(std::function<int()> callback) {
+        callback_handoff_count = std::move(callback);
+    }
+
 private:
     void cleanup_pending_task(int id_target);
 
-    // consume the pending resize and run the callback; caller holds mutex_tasks
+    // consume the pending resize under mutex_tasks, then run the callback without it
     void run_kv_resize();
 
     // process all pending tasks in the queue

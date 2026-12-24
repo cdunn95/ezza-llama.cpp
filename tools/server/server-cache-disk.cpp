@@ -1150,6 +1150,7 @@ void server_prompt_cache_disk::writer_loop() {
     for (;;) {
         size_t batch_size = 0;
         std::function<void()> handoff;
+        size_t n_dropped = 0;
 
         {
             std::unique_lock<std::mutex> lk(mutex);
@@ -1158,9 +1159,12 @@ void server_prompt_cache_disk::writer_loop() {
             // M7: the queued handoffs run one at a time, they gate the serving dispatch
             if (handoff_cancel) {
                 // sleep/exit: the sync save loop covers the queued handoffs
-                if (!handoffs.empty()) {
-                    n_handoffs_in_flight.fetch_sub((int) handoffs.size());
+                n_dropped = handoffs.size();
+                if (n_dropped > 0) {
+                    n_handoffs_in_flight.fetch_sub((int) n_dropped);
                     handoffs.clear();
+                    // the dispatch deferred tasks for these claims, the retry below releases them
+                    n_handoff_callbacks_in_flight++;
                     cv.notify_all();
                 }
             } else if (!handoff_busy && !handoffs.empty()) {
@@ -1173,6 +1177,20 @@ void server_prompt_cache_disk::writer_loop() {
         if (handoff) {
             run_handoff(std::move(handoff));
             continue;
+        }
+
+        // a dropped handoff never ran, but it gated the dispatch: without the retry the tasks
+        // deferred for its claim wait for an event that never comes
+        if (n_dropped > 0) {
+            n_dropped = 0;
+
+            if (handoff_done) {
+                handoff_done();
+            }
+
+            std::lock_guard<std::mutex> lk(mutex);
+            n_handoff_callbacks_in_flight--;
+            cv.notify_all();
         }
 
         {
@@ -1325,9 +1343,11 @@ void server_prompt_cache_disk::cancel_handoffs() {
         handoff_cancel = true;
     }
 
-    // the running handoffs finish, the queued ones are dropped by the writers
+    // the running handoffs and their callbacks finish, the queued ones are dropped by the writers
     std::unique_lock<std::mutex> lk(mutex);
-    cv.wait(lk, [this] { return n_handoffs_in_flight.load() == 0; });
+    cv.wait(lk, [this] {
+        return n_handoffs_in_flight.load() == 0 && n_handoff_callbacks_in_flight == 0;
+    });
 }
 
 void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
@@ -1350,9 +1370,11 @@ void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
         permits->release(slot);
     }
 
+    // the extraction is over and the claim is released, but the callback is not: a join
+    // returning here would free the model under the retry the callback triggers
     {
         std::lock_guard<std::mutex> lk(mutex);
-        handoff_busy = false;
+        n_handoff_callbacks_in_flight++;
         n_handoffs_in_flight.fetch_sub(1);
         cv.notify_all();
     }
@@ -1360,6 +1382,14 @@ void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
     // the claim gate may have deferred tasks while this handoff ran, retry them
     if (handoff_done) {
         handoff_done();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        n_handoff_callbacks_in_flight--;
+        // another writer may only start once the callback is out of the way
+        handoff_busy = false;
+        cv.notify_all();
     }
 }
 

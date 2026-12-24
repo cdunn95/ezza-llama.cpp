@@ -2214,6 +2214,10 @@ private:
             return apply_kv_resize();
         });
 
+        queue_tasks.on_handoff_count([this]() {
+            return prompt_cache && prompt_cache->disk ? prompt_cache->disk->handoffs_in_flight() : 0;
+        });
+
         metrics.init();
 
         if (params_base.cache_idle_slots) {
@@ -3675,8 +3679,7 @@ private:
 
                     // M7: a handoff extraction is in flight, defer the dispatch so the
                     // context is not mutated while the worker reads it (rev E 3.8)
-                    if (prompt_cache && prompt_cache->disk && prompt_cache->disk->handoffs_in_flight() > 0) {
-                        queue_tasks.defer(std::move(task));
+                    if (queue_tasks.defer_if_handoff(std::move(task))) {
                         break;
                     }
 

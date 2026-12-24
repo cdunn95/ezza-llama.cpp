@@ -88,6 +88,24 @@ void server_queue::defer(server_task && task) {
     condition_tasks.notify_one();
 }
 
+bool server_queue::defer_if_handoff(server_task && task) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+
+    // read under the lock: a handoff finishing runs pop_deferred_tasks(), which needs this
+    // same lock, so it cannot land between the check and the insert
+    const int n_handoffs = callback_handoff_count ? callback_handoff_count() : 0;
+    if (n_handoffs <= 0) {
+        return false;
+    }
+
+    QUE_DBG("defer task, id = %d, handoffs in flight = %d\n", task.id, n_handoffs);
+    queue_tasks_deferred.push_back(std::move(task));
+    time_last_task = ggml_time_ms();
+    req_sleep_now  = false;
+    condition_tasks.notify_one();
+    return true;
+}
+
 int server_queue::get_new_id() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     int new_id = id++;
@@ -301,13 +319,20 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 }
 
 void server_queue::run_kv_resize() {
-    // caller holds mutex_tasks
-    if (!req_kv_resize) {
-        return;
+    int64_t generation = 0;
+    int32_t limit_mib  = 0;
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!req_kv_resize) {
+            return;
+        }
+        generation    = kv_resize_generation;
+        limit_mib     = kv_resize_limit_mib;
+        req_kv_resize = false; // the request is consumed; a deferred resize is kept pending by the caller
     }
-    const int64_t generation = kv_resize_generation;
-    const int32_t limit_mib  = kv_resize_limit_mib;
-    req_kv_resize = false; // the request is consumed; a deferred resize is kept pending by the caller
+
+    // the callback updates the prompt cache, it must not run under mutex_tasks
     if (callback_kv_resize && !callback_kv_resize(generation, limit_mib)) {
         QUE_WRN("kv-resize generation %lld deferred\n", (long long) generation);
     }
@@ -376,8 +401,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     callback_slot_reset(t_slot_reset_req_us);
                 }
             }
-            run_kv_resize();
         }
+
+        run_kv_resize();
 
         // all tasks in the current loop is processed, slots data is now ready
         QUE_DBG("%s", "update slots\n");
@@ -411,11 +437,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
                 req_sleep_now = false; // the request is consumed
+
+                // the teardown drains the disk cache, whose writers call back into the queue:
+                // the lock must be down or that join deadlocks against it
+                lock.unlock();
                 // Call order cb0 -> cb1 -> cb{N}
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
                 }
-                req_stop_sleeping = false;
+                lock.lock();
+
+                // req_stop_sleeping is deliberately left as it is: a wake requested during the
+                // teardown above set the latch, clearing it here would drop that request and
+                // park the loop for the full wake timeout
+
                 // wait until we are requested to exit sleeping state; a router resize is
                 // applied on this thread, the server stays asleep
                 while (true) {
@@ -425,21 +460,32 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     if (!running || req_stop_sleeping) {
                         break;
                     }
+                    lock.unlock();
                     run_kv_resize();
+                    lock.lock();
                 }
+
                 if (!running) { // may changed during sleep
                     break; // terminate
                 }
+
                 QUE_INF("%s", "exiting sleeping state\n");
-                req_stop_sleeping = false;
-                req_sleep_now     = false; // a command repeated during sleep must not re-trigger it
+                req_sleep_now = false; // a command repeated during sleep must not re-trigger it
+
+                // the reload takes as long as the teardown did, run it without the lock too
+                lock.unlock();
                 // Call order cb{N} -> cb1 -> cb0
                 for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
                     callback_sleeping_state[i - 1](false);
                 }
+                lock.lock();
+
                 sleeping = false;
                 time_last_task = ggml_time_ms();
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
+                // consume the latch last: a wake that arrived during the reload stays latched
+                // until here, so it cannot make the next sleep entry exit at once
+                req_stop_sleeping = false;
                 break; // process new tasks
             } else {
                 // wait for new tasks or timeout for checking sleeping condition

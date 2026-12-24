@@ -155,7 +155,7 @@ struct server_prompt_cache_disk {
     std::function<void(const server_tokens::prompt_hash &)> write_dropped;
 
     // sleep/exit: refuse new handoffs, the queued ones are dropped and the sync save
-    // loop covers them, waits for the running ones to finish
+    // loop covers them, waits for the running ones and their callbacks to finish
     void cancel_handoffs();
 
 private:
@@ -261,6 +261,8 @@ private:
     std::atomic<int> n_handoffs_in_flight = 0; // claim: queued + running handoffs
     std::atomic<bool> handoff_cancel = false;  // sleep/exit, set before the drain
     bool handoff_busy = false; // a handoff is running, guarded by the mutex
+    // a handoff callback is running, guarded by the mutex
+    int n_handoff_callbacks_in_flight = 0;
     std::atomic<int> permit_slot_rr = 0;
 
     // identities with a job in flight, save() refuses to queue a duplicate so only one
