@@ -42,8 +42,8 @@ public:
     bool strict() const { return strict_; }
     int cpu(int slot) const { return slot < (int) cpus_.size() ? cpus_[slot] : -1; }
 
-    uint64_t n_acquired() const { return n_acquired_; }
-    uint64_t n_deferred() const { return n_deferred_; }
+    uint64_t n_acquired() const { return n_acquired_.load(std::memory_order_relaxed); }
+    uint64_t n_deferred() const { return n_deferred_.load(std::memory_order_relaxed); }
 
 private:
     struct impl;
@@ -52,6 +52,6 @@ private:
     std::vector<int> cpus_;
     bool strict_;
     int n_slots_;
-    uint64_t n_acquired_ = 0;
-    uint64_t n_deferred_ = 0;
+    std::atomic<uint64_t> n_acquired_{0};
+    std::atomic<uint64_t> n_deferred_{0};
 };

@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stddef.h>
 
 #include "server-common.h"
@@ -159,6 +161,7 @@ struct server_kv_permit_pool::impl {
     std::vector<int> lock_fd;
     std::vector<std::string> ticket_path;
     std::vector<uint64_t> held_ticket;
+    std::unique_ptr<std::mutex[]> mutex;
 
     uint64_t self_start = 0;
     pid_t self_pid = 0;
@@ -229,6 +232,7 @@ struct server_kv_permit_pool::impl {
         lock_fd.assign(n_slots, -1);
         ticket_path.assign(n_slots, std::string());
         held_ticket.assign(n_slots, UINT64_MAX);
+        mutex = std::make_unique<std::mutex[]>(n_slots);
         for (int i = 0; i < n_slots; i++) {
             std::string name = slot_name(i);
             // lock files are never unlinked or recreated while active
@@ -269,8 +273,8 @@ struct server_kv_permit_pool::impl {
         futex_wake(&slots[i].futex);
     }
 
-    // append a pending ticket, returns the record offset (-1 on error)
-    long long append_ticket(int i, uint64_t ticket) {
+    // ticket file helpers require mutex[i] to be held
+    long long append_ticket_locked(int i, uint64_t ticket) {
         int fd = open(ticket_path[i].c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) {
             return -1;
@@ -284,7 +288,7 @@ struct server_kv_permit_pool::impl {
     }
 
     // set the state of one ticket in place, -1 when the record is gone (compacted away)
-    long long set_ticket_state(int i, uint64_t ticket, uint32_t state) {
+    long long set_ticket_state_locked(int i, uint64_t ticket, uint32_t state) {
         int fd = open(ticket_path[i].c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             return -1;
@@ -314,7 +318,7 @@ struct server_kv_permit_pool::impl {
 
     // 1 when my ticket is the lowest live pending ticket in the slot, 0 when others are
     // ahead, -1 when my record is gone, dead tickets are pruned in place
-    int i_am_head(int i, uint64_t ticket) {
+    int i_am_head_locked(int i, uint64_t ticket) {
         int fd = open(ticket_path[i].c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             return false;
@@ -357,8 +361,8 @@ struct server_kv_permit_pool::impl {
 
     // called with the slot's flock held, rewrites the FIFO past
     // KV_TICKET_COMPACT_RECORDS records keeping live pending tickets, an appender that
-    // lost its record re-appends it when i_am_head reports it gone
-    void compact(int i) {
+    // lost its record re-appends it when the head check reports it gone
+    void compact_locked(int i) {
         int fd = open(ticket_path[i].c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             return;
@@ -395,23 +399,30 @@ struct server_kv_permit_pool::impl {
             return false;
         }
 
-        uint64_t ticket = next_ticket(i);
-        if (append_ticket(i, ticket) < 0) {
-            return false;
+        uint64_t ticket;
+        {
+            std::lock_guard<std::mutex> lk(mutex[i]);
+            ticket = next_ticket(i);
+            if (append_ticket_locked(i, ticket) < 0) {
+                return false;
+            }
         }
 
         for (;;) {
             if (shutdown_local.load(std::memory_order_acquire)) {
-                set_ticket_state(i, ticket, TICKET_PRUNED);
+                std::lock_guard<std::mutex> lk(mutex[i]);
+                set_ticket_state_locked(i, ticket, TICKET_PRUNED);
                 return false;
             }
             if (abort && abort->load(std::memory_order_relaxed)) {
-                set_ticket_state(i, ticket, TICKET_PRUNED);
+                std::lock_guard<std::mutex> lk(mutex[i]);
+                set_ticket_state_locked(i, ticket, TICKET_PRUNED);
                 return false;
             }
             uint32_t hint = __atomic_load_n(&slots[i].futex, __ATOMIC_ACQUIRE);
 
-            const int head = i_am_head(i, ticket);
+            std::unique_lock<std::mutex> lk(mutex[i]);
+            const int head = i_am_head_locked(i, ticket);
 
             if (head < 0) {
                 // my record was compacted away: the non-blocking caller retries later,
@@ -419,9 +430,10 @@ struct server_kv_permit_pool::impl {
                 if (!blocking) {
                     return false;
                 }
-                if (append_ticket(i, ticket) < 0) {
+                if (append_ticket_locked(i, ticket) < 0) {
                     return false;
                 }
+                lk.unlock();
                 continue;
             }
 
@@ -439,25 +451,27 @@ struct server_kv_permit_pool::impl {
                         }
                     }
                     // compact under the held flock so no other process rewrites the FIFO
-                    compact(i);
+                    compact_locked(i);
                     return true;
                 }
                 // head but held (lost race): abandon this ticket so it cannot block the
                 // re-append, then wait on the hint so a held slot is never busy-spun
-                set_ticket_state(i, ticket, TICKET_PRUNED);
+                set_ticket_state_locked(i, ticket, TICKET_PRUNED);
                 ticket = next_ticket(i);
-                if (append_ticket(i, ticket) < 0) {
+                if (append_ticket_locked(i, ticket) < 0) {
                     return false;
                 }
+                lk.unlock();
                 futex_wait(&slots[i].futex, hint, KV_PERMIT_BACKSTOP_US);
                 continue;
             }
 
             if (!blocking) {
-                set_ticket_state(i, ticket, TICKET_PRUNED);
+                set_ticket_state_locked(i, ticket, TICKET_PRUNED);
                 return false;
             }
 
+            lk.unlock();
             futex_wait(&slots[i].futex, hint, KV_PERMIT_BACKSTOP_US);
         }
     }
@@ -495,9 +509,9 @@ bool server_kv_permit_pool::acquire(int slot, const std::atomic<bool> * abort) {
     }
     bool r = d->do_acquire(slot, true, abort);
     if (r) {
-        n_acquired_++;
+        n_acquired_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        n_deferred_++;
+        n_deferred_.fetch_add(1, std::memory_order_relaxed);
     }
     return r;
 #else
@@ -512,9 +526,9 @@ bool server_kv_permit_pool::try_acquire(int slot, const std::atomic<bool> * abor
     }
     bool r = d->do_acquire(slot, false, abort);
     if (r) {
-        n_acquired_++;
+        n_acquired_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        n_deferred_++;
+        n_deferred_.fetch_add(1, std::memory_order_relaxed);
     }
     return r;
 #else
@@ -527,9 +541,10 @@ void server_kv_permit_pool::release(int slot) {
     if (!d || slot < 0 || slot >= n_slots_) {
         return;
     }
+    std::lock_guard<std::mutex> lk(d->mutex[slot]);
     // mark the ticket done so the next waiter is admitted
     if (d->held_ticket[slot] != UINT64_MAX) {
-        d->set_ticket_state(slot, d->held_ticket[slot], TICKET_DONE);
+        d->set_ticket_state_locked(slot, d->held_ticket[slot], TICKET_DONE);
         d->held_ticket[slot] = UINT64_MAX;
     }
     __atomic_store_n(&d->slots[slot].held_pid, 0, __ATOMIC_RELAXED);
