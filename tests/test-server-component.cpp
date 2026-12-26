@@ -34,6 +34,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <cstdio>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -4280,6 +4281,908 @@ static void test_kv_q3_crash_recovery_latency(testing & t) {
 }
 #endif
 
+#if defined(__linux__)
+
+// Naming convention for every fork test below. The three names must agree, otherwise a failure
+// cannot be traced back to the body that produced it:
+//   body     kv_body_<stem>, returns 0 or the 1-based index of the first failed check
+//   wrapper  test_kv_<stem>, passes <stem> to kv_fork_check, so a failure prints "<stem>: check N"
+//   main     t.test("kv_<stem>", test_kv_<stem>)
+// A body must not call t.assert_*(): it holds a copy of the counter, not the parent's.
+
+// the outcome of a bounded fork: the child encodes its result in the exit status only, an
+// assertion there would print into the inherited stdout copy and bump a counter copy the
+// parent never reads
+struct kv_fork_result {
+    bool timed_out    = false; // the deadline expired with the child still running
+    bool setup_failed = false; // pipe() or fork() failed, no child ever ran
+    int  last_stage   = 0;     // last stage marker the child wrote before it stopped
+    int  exit_code    = -1;    // value passed to _exit(), -1 if the child never returned one
+    int  term_signal  = 0;     // signal that killed the child, 0 if it exited normally
+};
+
+// the fork bound is deliberately short: a deadlock in a gated callback is reported in seconds
+// instead of waiting out the 30 minute wake timeout
+static const int KV_FORK_TIMEOUT_MS = 20000;
+
+// one byte on the marker pipe, written BEFORE the blocking call it precedes: on a hang the
+// last marker names the call that never returned
+static void kv_fork_stage(int fd, int stage) {
+    const char  c       = (char) stage;
+    const ssize_t ignored = write(fd, &c, 1);
+    (void) ignored;
+}
+
+// runs fn in a forked child and bounds the wait independently of the child's progress:
+// poll() on the marker pipe, waitpid(WNOHANG) against a monotonic deadline, SIGKILL, then a
+// blocking waitpid. No alarm()/setitimer(): a handler that longjmps out of a test would skip
+// testing::test()'s stack pop, and the deadline does not depend on the code under test.
+//
+// fork() here copies the process, the child keeps only the calling thread, so fn must build
+// its own objects and spawn its own threads rather than reuse anything the parent holds
+template <typename F>
+static kv_fork_result kv_fork_bounded(F fn, int timeout_ms) {
+    kv_fork_result res;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        res.setup_failed = true;
+        res.last_stage   = -1;
+        return res;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        res.setup_failed = true;
+        res.last_stage   = -2;
+        return res;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+
+        int status = 1;
+        try {
+            status = fn(pipefd[1]);
+        } catch (...) {
+            status = 1;
+        }
+
+        // _exit() runs no inherited destructors and does not flush the stdout buffer the child
+        // copied from the parent, which would otherwise be emitted a second time
+        _exit(status);
+    }
+
+    close(pipefd[1]);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    for (;;) {
+        int  status = 0;
+        const pid_t reaped = waitpid(pid, &status, WNOHANG);
+        if (reaped == pid) {
+            res.exit_code   = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            res.term_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+            break;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0); // blocking, the child is dead by now
+            // term_signal stays 0: this kill is the timeout report, not a crash in the child
+            res.timed_out = true;
+            break;
+        }
+
+        struct pollfd pfd;
+        pfd.fd      = pipefd[0];
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+
+        // pr <= 0 just means no marker yet or a signal, the deadline above bounds the loop
+        if (poll(&pfd, 1, 20) > 0) {
+            char c = 0;
+            if (read(pipefd[0], &c, 1) == 1) {
+                res.last_stage = (int) (unsigned char) c;
+            }
+        }
+    }
+
+    // drain the markers the child wrote before it exited, so a fast failure still reports where
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd      = pipefd[0];
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) <= 0) {
+            break;
+        }
+        char c = 0;
+        if (read(pipefd[0], &c, 1) != 1) {
+            break;
+        }
+        res.last_stage = (int) (unsigned char) c;
+    }
+
+    close(pipefd[0]);
+    return res;
+}
+
+// runs a check body in a forked child under the bound above. The body returns 0 when every
+// check held or the index of the first that did not; the names stay here so a failure is
+// identifiable without the child printing anything
+static void kv_fork_check(testing & t, const std::string & name,
+        const std::vector<std::string> & checks, int (*body)(int), int timeout_ms) {
+    const kv_fork_result res = kv_fork_bounded([body](int stage_fd) {
+        return body(stage_fd);
+    }, timeout_ms);
+
+    // the fork never happened: say so plainly, this is not a hang in the code under test
+    if (res.setup_failed) {
+        t.assert_true("SETUP: " + name + " could not fork, stage "
+                + std::to_string(res.last_stage), false);
+        return;
+    }
+
+    if (res.timed_out) {
+        // a hang is not a failed assertion: name it, with the last stage the child reached
+        t.assert_true("HANG: " + name + " passed " + std::to_string(timeout_ms)
+                + " ms, last stage marker " + std::to_string(res.last_stage), false);
+        return;
+    }
+
+    // a signal death is not a check index: left alone it prints as an unnamed "check -1" and
+    // reads like a broken assertion rather than a crash
+    if (res.term_signal != 0) {
+        t.assert_true("SIGNAL: " + name + " was killed by signal " + std::to_string(res.term_signal)
+                + ", last stage marker " + std::to_string(res.last_stage), false);
+        return;
+    }
+
+    const int bad = res.exit_code;
+    t.assert_true(name + ": check " + std::to_string(bad)
+            + (bad > 0 && bad <= (int) checks.size() ? " failed (" + checks[bad - 1] + ")" : std::string()),
+            bad == 0);
+}
+
+// The SIGNAL branch above is only worth having if a signal death is really reported as one:
+// unhandled it would print as an unnamed "check -1" and read like a broken assertion rather than
+// a crash. This drives the branch for real instead of reasoning about it. It validates the
+// diagnostic, not any production code.
+static int kv_body_fork_reports_signal_death(int stage_fd) {
+    (void) stage_fd;
+    raise(SIGUSR1); // no handler is installed, the default disposition ends the child
+    return 0;       // unreachable
+}
+
+static void test_kv_fork_reports_signal_death(testing & t) {
+    const kv_fork_result res = kv_fork_bounded([](int stage_fd) {
+        return kv_body_fork_reports_signal_death(stage_fd);
+    }, KV_FORK_TIMEOUT_MS);
+
+    const bool ok = !res.setup_failed && !res.timed_out
+            && res.term_signal == SIGUSR1 && res.exit_code == -1;
+
+    t.assert_true("kv_fork_reports_signal_death: expected SIGUSR1, got signal "
+            + std::to_string(res.term_signal) + ", exit " + std::to_string(res.exit_code)
+            + (res.timed_out ? ", timed out" : "")
+            + (res.setup_failed ? ", setup failed" : ""), ok);
+}
+
+// Documented gap: cancel_handoffs() not returning while a handoff callback is still running
+// cannot be tested here. The only flag a cancel sets, handoff_cancel, is private, and the
+// public queue_handoff() probe raises n_handoffs_in_flight, which unblocks even a cancel
+// waiting only on that count. Seeing "cancel returned early" requires the cancel to be inside
+// its wait, and nothing outside the class can observe that.
+//
+// What is kept is the precondition that makes the defect possible, which needs no timing:
+// run_handoff() drops the claim before it invokes handoff_done(), so the count reads 0 while
+// the callback is still running. A join that waits only on the count returns inside it.
+static int kv_body_handoff_claim_drops_before_callback(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-claim-drop-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_prompt_cache_disk disk(make_disk_params(dir.string(), "0123456789abcdef", 0));
+
+    std::atomic<bool> entered{false};
+    std::atomic<int> claim_at_entry{-1};
+
+    disk.handoff_done = [&] {
+        claim_at_entry.store(disk.handoffs_in_flight());
+        entered.store(true);
+    };
+
+    if (!disk.queue_handoff([] {})) {
+        disk.drain();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    kv_fork_stage(stage_fd, 1);
+
+    if (!kv_wait_for([&] { return entered.load(); }, 5000)) {
+        disk.drain();
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    disk.drain();
+    fs::remove_all(dir);
+
+    return claim_at_entry.load() == 0 ? 0 : 3;
+}
+
+// Documented gap: the atomicity of defer_if_handoff() - reading the handoff count and
+// inserting under one mutex_tasks critical section - cannot be tested here. Proving it needs a
+// thread parked between the read and the insert, but the count callback runs under mutex_tasks,
+// so a parked deferer also blocks pop_deferred_tasks(), which takes the same lock: the drain
+// never completes, and main cannot release the deferer without first observing that drain. An
+// expiring wait proves nothing in either direction.
+//
+// What is kept is the gate contract itself, single threaded and deterministic: a task arriving
+// while a handoff is in flight is deferred, one arriving after it clears is not.
+static int kv_body_defer_gate_contract(int stage_fd) {
+    server_queue queue;
+
+    std::atomic<int> n_handoffs{1};
+    queue.on_handoff_count([&] { return n_handoffs.load(); });
+
+    kv_fork_stage(stage_fd, 1);
+
+    server_task held_task(SERVER_TASK_TYPE_COMPLETION);
+    held_task.id = 1;
+    const bool held = queue.defer_if_handoff(std::move(held_task));
+    const size_t n_deferred = queue.queue_tasks_deferred_size();
+
+    // the handoff clears, the gate has to open again
+    n_handoffs.store(0);
+
+    server_task passed_task(SERVER_TASK_TYPE_COMPLETION);
+    passed_task.id = 2;
+    const bool passed = !queue.defer_if_handoff(std::move(passed_task));
+    const size_t n_deferred_after = queue.queue_tasks_deferred_size();
+
+    queue.terminate(); // the constructor installed global command handlers on this queue
+
+    if (!held) {
+        return 1;
+    }
+    if (n_deferred != 1) {
+        return 2;
+    }
+    if (!passed) {
+        return 3;
+    }
+    return n_deferred_after == 1 ? 0 : 4;
+}
+
+// a handoff dropped by handoff_cancel never ran, but it gated the dispatch: the writer must
+// report the drop so the tasks deferred for its claim are retried. Without the report those
+// tasks wait for an event that never comes
+static int kv_body_dropped_handoff_reports(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-drop-report-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_prompt_cache_disk disk(make_disk_params(dir.string(), "0123456789abcdef", 0));
+
+    std::atomic<int> n_callbacks{0};
+    std::atomic<bool> started{false};
+    disk.handoff_done = [&] { n_callbacks.fetch_add(1); };
+
+    std::atomic<bool> cancel_pre{false};
+
+    // the running handoff holds the writer, so nothing else can start until its body returns
+    if (!disk.queue_handoff([&] {
+            started.store(true);
+            while (!cancel_pre.load()) { std::this_thread::yield(); }
+
+            // queue_handoff() refuses once handoff_cancel is set, so this loop cannot end
+            // before the cancel landed: every handoff below is queued into a cancelling disk
+            // and the writer drops the whole batch in one go
+            kv_fork_stage(stage_fd, 2); // the spin below, if it never sees a refusal
+            while (disk.queue_handoff([] {})) {}
+        })) {
+        disk.cancel_handoffs();
+        disk.drain();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    // the batch below is only dropped if the handoff above is already RUNNING: before that the
+    // writer can drop both in one batch and report once
+    if (!kv_wait_for([&] { return started.load(); }, 5000)) {
+        cancel_pre.store(true);
+        disk.cancel_handoffs();
+        disk.drain();
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    // the handoff that takes the drop path with the batch
+    if (!disk.queue_handoff([] {})) {
+        cancel_pre.store(true);
+        disk.cancel_handoffs();
+        disk.drain();
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    std::thread canceler([&] {
+        cancel_pre.store(true);
+        disk.cancel_handoffs();
+    });
+
+    kv_fork_stage(stage_fd, 1);
+    canceler.join();
+
+    disk.drain();
+    fs::remove_all(dir);
+
+    // one for the handoff that ran, one for the dropped batch: a batch of any size reports once
+    return n_callbacks.load() == 2 ? 0 : 3;
+}
+
+// What this covers is queue dispatch plus the run_handoff() claim lifetime: a resize requested
+// on a looping queue reaches the registered callback, and that callback sees the claim held
+// while the handoff body runs and clear once the body has returned. run_kv_resize() is private,
+// so the resize is driven through request_kv_resize() and observed in the callback.
+//
+// What this does NOT cover: the production deferral gate in apply_kv_resize(). That is a private
+// member of the server context, unreachable from this TU, and the gate predicate below is this
+// test's own copy of it. Breaking the production gate would not fail this test.
+//
+// The window this documents but does not assert closed: run_handoff() drops the claim BEFORE it
+// runs handoff_done(), so handoffs_in_flight() reads 0 while that callback is still running.
+// The gap is reachable and benign; asserting either direction would pin a choice nobody made.
+static int kv_body_resize_callback_sees_claim_lifetime(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-resize-handoff-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_prompt_cache_disk disk(make_disk_params(dir.string(), "0123456789abcdef", 0));
+    server_queue queue;
+
+    std::atomic<bool> body_in{false};
+    std::atomic<bool> body_release{false};
+    std::atomic<bool> cb_in{false};
+    std::atomic<bool> cb_release{false};
+    std::atomic<int>  n_deferred{0};
+    std::atomic<bool> accepted{false};
+
+    // the loop calls this every iteration with no null check, so it must be registered
+    queue.on_update_slots([] {});
+
+    // this gate stands in for the production one; see the note above on what it does not cover
+    queue.on_kv_resize([&](int64_t, int32_t) {
+        if (disk.handoffs_in_flight() > 0) {
+            n_deferred.fetch_add(1);
+            return false;
+        }
+
+        accepted.store(true);
+        return true;
+    });
+
+    // runs after the claim is dropped, which is the gap described above
+    disk.handoff_done = [&] {
+        cb_in.store(true);
+        while (!cb_release.load()) { std::this_thread::yield(); }
+    };
+
+    std::thread loop;
+    int code = 1;
+
+    // both gates are released on every path: the writer sits in handoff_done until cb_release
+    auto finish = [&](int c) {
+        body_release.store(true);
+        cb_release.store(true);
+        queue.terminate();
+        if (loop.joinable()) {
+            loop.join();
+        }
+        disk.drain();
+        fs::remove_all(dir);
+        code = c;
+    };
+
+    if (!disk.queue_handoff([&] {
+            body_in.store(true);
+            while (!body_release.load()) { std::this_thread::yield(); }
+        })) {
+        finish(1);
+        return code;
+    }
+
+    loop = std::thread([&] { queue.start_loop(); });
+
+    // the handoff must be RUNNING before the resize arrives, enqueueing only puts it in a list
+    if (!kv_wait_for([&] { return body_in.load(); }, 5000)) {
+        finish(2);
+        return code;
+    }
+
+    kv_fork_stage(stage_fd, 1);
+    queue.request_kv_resize(1, 64);
+
+    // the claim is held, so this must be deferred rather than applied
+    if (!kv_wait_for([&] { return n_deferred.load() > 0; }, 5000)) {
+        finish(3);
+        return code;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    // the extraction finishes: run_handoff() drops the claim, then calls handoff_done()
+    body_release.store(true);
+
+    if (!kv_wait_for([&] { return cb_in.load(); }, 5000)) {
+        finish(4);
+        return code;
+    }
+
+    // release the gate BEFORE requiring the resize to complete: the retry must not be made to
+    // wait on a callback this thread is still holding
+    cb_release.store(true);
+
+    // the queue drops a rejected resize rather than keeping it pending, so the retry is driven
+    // here by hand the way production's idle and tick hooks do
+    queue.request_kv_resize(1, 64);
+
+    if (!kv_wait_for([&] { return accepted.load(); }, 5000)) {
+        finish(5);
+        return code;
+    }
+
+    finish(0);
+    return code;
+}
+
+static void test_kv_handoff_claim_drops_before_callback(testing & t) {
+    kv_fork_check(t, "handoff_claim_drops_before_callback", {
+            "queue_handoff refused, no handoff to run",
+            "the handoff callback never ran",
+            "the claim was still held when the callback ran"},
+            kv_body_handoff_claim_drops_before_callback, KV_FORK_TIMEOUT_MS);
+}
+
+static void test_kv_defer_gate_contract(testing & t) {
+    kv_fork_check(t, "defer_gate_contract", {
+            "the task was not deferred while a handoff was in flight",
+            "the deferred list did not hold exactly the deferred task",
+            "the task was deferred again after the handoff cleared",
+            "the deferred list changed while the gate was open"},
+            kv_body_defer_gate_contract, KV_FORK_TIMEOUT_MS);
+}
+
+// shutdown arriving while the sleep teardown callbacks run: the loop drops mutex_tasks for
+// them, so terminate() must be able to take it and finish inside that window
+static int kv_body_shutdown_during_teardown(int stage_fd) {
+    server_queue queue;
+
+    std::atomic<bool> teardown_entered{false};
+    std::atomic<bool> teardown_release{false};
+    std::atomic<bool> reload_called{false};
+    std::atomic<bool> terminate_returned{false};
+
+    queue.on_new_task([](server_task &&, bool) { return true; });
+    queue.on_update_slots([] {});
+
+    queue.on_sleeping_state([&](bool sleeping) {
+        if (!sleeping) {
+            reload_called.store(true);
+            return;
+        }
+        teardown_entered.store(true);
+        while (!teardown_release.load()) { std::this_thread::yield(); }
+    });
+
+    // start_loop() blocks its caller, so the loop runs here and joining it proves it exited
+    std::thread loop_thread([&] { queue.start_loop(0); });
+
+    kv_fork_stage(stage_fd, 1);
+
+    if (!kv_wait_for([&] { return teardown_entered.load(); }, 5000)) {
+        teardown_release.store(true);
+        queue.terminate();
+        loop_thread.join();
+        return 2;
+    }
+
+    std::thread terminator([&] {
+        queue.terminate();
+        terminate_returned.store(true);
+    });
+
+    // terminate() needs mutex_tasks, which the loop has dropped for the teardown. Waiting
+    // with the gate still closed keeps the observation inside that window
+    const bool terminated_during_teardown =
+            kv_wait_for([&] { return terminate_returned.load(); }, 5000);
+
+    kv_fork_stage(stage_fd, 2);
+
+    teardown_release.store(true);
+    terminator.join();
+
+    kv_fork_stage(stage_fd, 3);
+
+    // the loop must notice running == false and return, not wake and reload
+    loop_thread.join();
+
+    queue.terminate(); // the constructor installed global command handlers on this queue
+
+    if (!terminated_during_teardown) {
+        return 3;
+    }
+
+    return reload_called.load() ? 4 : 0;
+}
+
+static void test_kv_shutdown_during_teardown(testing & t) {
+    kv_fork_check(t, "shutdown_during_teardown", {
+            "setup",
+            "the loop never reached the sleep teardown",
+            "terminate() did not complete while the teardown callback was still running",
+            "the reload callback ran after shutdown, the loop did not honor it"},
+            kv_body_shutdown_during_teardown, KV_FORK_TIMEOUT_MS);
+}
+
+// The reload window runs with mutex_tasks dropped and sleeping still true: sleeping is only
+// cleared after the last reload callback returns, so neither the teardown that drained the
+// cache nor the reload that rewrites it can observe a half-torn state.
+//
+// What this does NOT cover: the ordering of the req_stop_sleeping latch. That field is private
+// with no accessor, and it is already true for the whole reload window by construction - the
+// wait above it exits only on !running || req_stop_sleeping, and the !running path skips the
+// reload. Clearing it after the teardown callbacks instead of after the reload would differ in
+// nothing observable, so this test would NOT fail on that ordering.
+//
+// Distinct from shutdown_during_teardown, which gates cb(true) to prove terminate() can take the
+// lock during teardown; this one gates cb(false) and covers the reload window.
+//
+// Bounds, all enforced outside the code under test rather than by a wait_for() expiry:
+// - the wake thread needs mutex_tasks to latch req_stop_sleeping, and the loop has dropped it
+//   for the teardown callbacks by then, so it gets in. It is joined with no timeout of its own:
+//   the wake is proven served by the join returning.
+// - is_sleeping() inside cb(false) also takes mutex_tasks. If the loop ever held it across the
+//   reload callbacks that call blocks forever, the child never exits and the fixture reports
+//   HANG with stage 4, the marker written immediately before the call.
+// A failed check still joins the wake before returning, so no path leaves a thread behind; the
+// join is bounded by the fixture killing the child, not by the wake's own timeout.
+static int kv_body_sleeping_held_through_reload(int stage_fd) {
+    server_queue queue;
+
+    std::atomic<int> n_teardown{0};
+    std::atomic<int> n_reload{0};
+    std::atomic<int> n_idle{0};
+
+    std::atomic<bool> gate_teardown{false};
+    std::atomic<bool> gate_reload{false};
+    std::atomic<bool> sleeping_in_reload{false};
+
+    queue.on_new_task([](server_task &&, bool) { return true; });
+    queue.on_update_slots([] {});
+
+    // the only callback on the not-sleeping path, so it is the positive signal that the loop is
+    // alive and choosing not to sleep, rather than merely not having been observed yet
+    queue.on_idle([&] { n_idle.fetch_add(1); });
+
+    queue.on_sleeping_state([&](bool entering) {
+        if (entering) {
+            n_teardown.fetch_add(1);
+            while (gate_teardown.load()) { std::this_thread::yield(); }
+            return;
+        }
+
+        // written before the call so a hang here names this stage, see the bound above
+        kv_fork_stage(stage_fd, 4);
+        sleeping_in_reload.store(queue.is_sleeping());
+        n_reload.fetch_add(1);
+        while (gate_reload.load()) { std::this_thread::yield(); }
+    });
+
+    // hold the server awake before the loop starts, so it cannot race into sleep first
+    queue.wait_until_no_sleep();
+
+    // start_loop() blocks its caller, so the loop runs here and joining it proves it exited
+    std::thread loop_thread([&] { queue.start_loop(0); });
+
+    kv_fork_stage(stage_fd, 1);
+
+    // arm both gates before releasing: while n_inflight > 0 the loop cannot reach either
+    // callback, so arming now cannot let a callback slip past its gate
+    gate_teardown.store(true);
+    gate_reload.store(true);
+
+    // idle_sleep_ms is 0, so the n_inflight check is the only thing keeping the loop awake
+    const bool stayed_awake = kv_wait_for([&] { return n_idle.load() > 0; }, 5000);
+    const bool slept_early  = n_teardown.load() != 0;
+
+    kv_fork_stage(stage_fd, 2);
+
+    if (!stayed_awake || slept_early) {
+        gate_teardown.store(false);
+        gate_reload.store(false);
+        queue.terminate();
+        loop_thread.join();
+        return 1;
+    }
+
+    queue.release_inflight();
+
+    if (!kv_wait_for([&] { return n_teardown.load() > 0; }, 5000)) {
+        gate_teardown.store(false);
+        gate_reload.store(false);
+        queue.terminate();
+        loop_thread.join();
+        return 2;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // latch the wake before opening the teardown gate: when cb(true) returns the loop waits on
+    // req_stop_sleeping, so a wake raised later is a race against that wait rather than a given
+    std::thread waker([&] { queue.wait_until_no_sleep(); });
+
+    gate_teardown.store(false);
+
+    if (!kv_wait_for([&] { return n_reload.load() > 0; }, 5000)) {
+        gate_reload.store(false);
+        queue.terminate();
+        loop_thread.join();
+        // exiting without clearing sleeping leaves the wake waiting out its own bound, so this
+        // path reports as a hang naming stage 3 under the fixture kill rather than as check 3.
+        // Joining anyway keeps the thread from being destroyed while joinable
+        waker.join();
+        return 3;
+    }
+
+    // terminate before opening the gate: the loop is gated inside cb(false) with the lock
+    // dropped, so this does not disturb the window, and running == false makes it exit at the
+    // next process_new_tasks() instead of re-entering should_sleep(). Leaving it to run would
+    // race the wake for n_inflight, which release_inflight() already dropped to zero
+    queue.terminate();
+
+    // is_sleeping() inside cb(false) took mutex_tasks, which only returns if the loop dropped it
+    // for the reload; sleeping is still true here, it is cleared after the last callback
+    kv_fork_stage(stage_fd, 5);
+    gate_reload.store(false);
+
+    // the join is the assertion: it returns only once the wake was served and the reload finished
+    waker.join();
+    loop_thread.join();
+
+    queue.terminate(); // the constructor installed global command handlers on this queue
+
+    return sleeping_in_reload.load() ? 0 : 4;
+}
+
+static void test_kv_sleeping_held_through_reload(testing & t) {
+    kv_fork_check(t, "sleeping_held_through_reload", {
+            "the loop slept while a request held the server awake, or never reached the awake path",
+            "the loop did not enter sleep once release_inflight() cleared the request",
+            "the reload callback never ran",
+            "sleeping was already false inside the reload callback"},
+            kv_body_sleeping_held_through_reload, KV_FORK_TIMEOUT_MS);
+}
+
+static void test_kv_dropped_handoff_reports(testing & t) {
+    kv_fork_check(t, "dropped_handoff_reports", {
+            "queue_handoff refused before the cancel landed",
+            "queue_handoff refused the batch handoff",
+            "handoff_done did not fire once for the running handoff and once for the drop",
+            "the first handoff never started, so nothing was running when the cancel landed"},
+            kv_body_dropped_handoff_reports, KV_FORK_TIMEOUT_MS);
+}
+
+static void test_kv_resize_callback_sees_claim_lifetime(testing & t) {
+    kv_fork_check(t, "resize_callback_sees_claim_lifetime", {
+            "queue_handoff refused, no handoff to hold the claim",
+            "the handoff never started, so nothing held the claim when the resize arrived",
+            "the callback did not see the claim held while the handoff body was running",
+            "handoff_done never ran after the handoff body finished",
+            "the callback still saw the claim held after the handoff body had returned"},
+            kv_body_resize_callback_sees_claim_lifetime, KV_FORK_TIMEOUT_MS);
+}
+
+// Forward guard: drives real 4-thread contention over one shared pool and records the peak
+// number of threads genuinely holding the slot at once, across the whole hold period from the
+// grant to the release. It pins single-holder behavior, it does NOT prove the allocation is
+// correctly paired: next_ticket() is already an __atomic_fetch_add, so ticket uniqueness never
+// depended on the mutex, what the lock_guard adds is that allocating a ticket and appending it
+// happen as one pair, and a contention test cannot tell a correctly paired allocation from one
+// that merely looks correct. The double-hold race is narrow, so "would reliably go red if the
+// mutex were removed" is not a claim this test can support; what it does support is that under
+// sustained contention the pool never double-holds, so a regression that made double grants
+// common would be caught.
+//
+// One pool is shared by every thread, and that is the point. lock_fd[] is opened once per slot
+// and handed to all of them, and flock() excludes across processes only: two threads flocking
+// the same fd do not exclude each other. A pool per thread, the shape test_kv_permit_fairness
+// uses, would let flock do the excluding and leave the mutex unexercised.
+//
+// Documented gap: a ticket record misaligned in the tickets file is not covered. Provoking it
+// needs compact_locked() to run, and compact_locked() is also what repairs it, so forcing the
+// condition means disabling the healer. A file_size % 32 check would only observe whichever
+// side of a compaction the test happened to land on, so the invariant is left uncovered rather
+// than asserted.
+
+// Detector helper: records that `now` threads were inside the hold window at once, raising
+// max_holders to the peak. Shared with the self-test below so that test drives the real
+// detector instead of a copy of it.
+static void kv_permit_note_holders(std::atomic<int> & max_holders, int now) {
+    int prev = max_holders.load();
+    while (now > prev && !max_holders.compare_exchange_weak(prev, now)) {}
+}
+
+static int kv_body_permit_thread_exclusivity(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-permit-exclusive-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    constexpr int n_threads   = 4;
+    // Liveness floor, not a throughput target: it asserts only that real acquisitions
+    // exercised the contention window, so the max_holders verdict below is a verdict about
+    // the run rather than a vacuous pass over a pool that granted almost nothing. Derived
+    // from the test's shape, not from a measured rate: 4 threads share one permit, so every
+    // completed cycle is contended, and one cycle per thread would show almost nothing.
+    // n_threads * 4 demands repeated cycling with margin over that. The detector's power
+    // argument lives in the self-test below, so the floor stays at the smallest number that
+    // rules out a near-dead pool, and adds no runtime: the threads run the full window anyway
+    constexpr int n_floor     = n_threads * 4;
+    constexpr int backstop_ms = 3000;
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+
+    // do_acquire() returns true without touching anything when the pool failed to initialize,
+    // and there is no accessor for that state. Without this check a dead pool would report as
+    // two holders and point at code that is fine
+    const fs::path coord = dir / ".kv-permits";
+    if (!fs::exists(coord / "table")) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    std::atomic<int>    holders{0};
+    std::atomic<int>    max_holders{0};
+    std::atomic<uint64_t> n_ok{0};
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(backstop_ms);
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_threads; i++) {
+        threads.emplace_back([&] {
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (!pool.try_acquire(0)) {
+                    continue;
+                }
+                // count across the real hold period, from the grant to the release: two threads
+                // that both got a grant are always both inside this window, so a recorded 2 is a
+                // genuine double hold. The decrement is before the release, so a correct pool
+                // never overlaps its own handover: the next grant only happens once this thread
+                // is already out of the window
+                const int now = holders.fetch_add(1) + 1;
+                kv_permit_note_holders(max_holders, now);
+                n_ok.fetch_add(1);
+                holders.fetch_sub(1);
+                pool.release(0);
+            }
+        });
+    }
+
+    // written before the joins so a thread that never returns names this stage
+    kv_fork_stage(stage_fd, 1);
+
+    for (auto & th : threads) {
+        th.join();
+    }
+
+    // two independent proofs that the pool was live and the threads really contended.
+    // n_deferred() counts only do_acquire() returning false, which never happens when the pool
+    // failed to initialize, and append_ticket_locked() is the only creator of the tickets file
+    // and sits past that same gate
+    uint64_t n_tickets = 0;
+    for (const auto & e : fs::directory_iterator(coord)) {
+        if (e.path().extension() != ".tickets") {
+            continue;
+        }
+        std::error_code ec;
+        const auto sz = fs::file_size(e.path(), ec);
+        if (!ec && sz > 0) {
+            n_tickets++;
+        }
+    }
+
+    if (pool.n_deferred() == 0 || n_tickets == 0) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    if (n_ok.load() < (uint64_t) n_floor) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    if (max_holders.load() > 1) {
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_permit_thread_exclusivity(testing & t) {
+    kv_fork_check(t, "permit_thread_exclusivity", {
+            "the pool did not initialize, the coordination table is missing",
+            "the pool never reached the append path, or no thread ever lost the race",
+            "fewer successful acquires than the liveness floor, the contention window was not exercised by real acquisitions",
+            "more than one thread held the permit at the same time"},
+            kv_body_permit_thread_exclusivity, KV_FORK_TIMEOUT_MS);
+}
+
+// Self-validation of the detector, not coverage of the permit code. The exclusivity test above
+// passes when max_holders stays at 1, which only means something if the detector can report 2
+// at all: a no-op note, an uninitialized atomic, or a comparison that never runs would all leave
+// it permanently green. This drives the same kv_permit_note_holders() with a forced overlap and
+// requires it to see it.
+//
+// What it does NOT cover: the wiring around the helper in the real test. That test's own
+// fetch_add()/fetch_sub() pair is not exercised here, only the recording.
+static int kv_body_permit_overlap_detector_selftest(int stage_fd) {
+    (void) stage_fd;
+
+    std::atomic<int> holders{0};
+    std::atomic<int> max_holders{0};
+    std::atomic<bool> a_in{false};
+    std::atomic<bool> b_in{false};
+    std::atomic<int> n_a{0};
+    std::atomic<int> n_b{0};
+
+    // neither thread may leave the window before the other has entered, so the two fetch_add()
+    // calls always overlap and the recorded pair is {1, 2} regardless of which thread the
+    // scheduler runs first. Without the second handshake one thread could finish before the
+    // other started, and the detector would correctly report 1
+    std::thread a([&] {
+        n_a.store(holders.fetch_add(1) + 1);
+        a_in.store(true);
+        while (!b_in.load()) { std::this_thread::yield(); }
+        kv_permit_note_holders(max_holders, n_a.load());
+        holders.fetch_sub(1);
+    });
+
+    std::thread b([&] {
+        n_b.store(holders.fetch_add(1) + 1);
+        b_in.store(true);
+        while (!a_in.load()) { std::this_thread::yield(); }
+        kv_permit_note_holders(max_holders, n_b.load());
+        holders.fetch_sub(1);
+    });
+
+    a.join();
+    b.join();
+
+    return max_holders.load() == 2 ? 0 : 1;
+}
+
+static void test_kv_permit_overlap_detector_selftest(testing & t) {
+    kv_fork_check(t, "permit_overlap_detector_selftest", {
+            "the detector did not record two overlapping holders"},
+            kv_body_permit_overlap_detector_selftest, KV_FORK_TIMEOUT_MS);
+}
+#endif
+
 static void test_router_tracker_death_cause(testing & t) {
     using cause_t = server_models::conv_model_tracker::ticket_death;
     server_models::conv_model_tracker tracker;
@@ -4551,6 +5454,17 @@ int main(int argc, char ** argv) {
     t.test("kv_permit_cap_children",          test_kv_permit_cap_children);
     t.test("kv_q3_wakeup_overhead",           test_kv_q3_wakeup_overhead);
     t.test("kv_q3_crash_recovery_latency",    test_kv_q3_crash_recovery_latency);
+    t.test("kv_handoff_claim_drops_before_callback", test_kv_handoff_claim_drops_before_callback);
+    t.test("kv_defer_gate_contract",           test_kv_defer_gate_contract);
+    t.test("kv_dropped_handoff_reports",       test_kv_dropped_handoff_reports);
+    // exercises the real resize plumbing with a test-supplied gate, not the production
+    // deferral predicate; see the note above kv_body_resize_callback_sees_claim_lifetime
+    t.test("kv_resize_callback_sees_claim_lifetime", test_kv_resize_callback_sees_claim_lifetime);
+    t.test("kv_shutdown_during_teardown",   test_kv_shutdown_during_teardown);
+    t.test("kv_sleeping_held_through_reload", test_kv_sleeping_held_through_reload);
+    t.test("kv_fork_reports_signal_death",  test_kv_fork_reports_signal_death);
+    t.test("kv_permit_thread_exclusivity",  test_kv_permit_thread_exclusivity);
+    t.test("kv_permit_overlap_detector_selftest", test_kv_permit_overlap_detector_selftest);
 #endif
 
     return t.summary();
