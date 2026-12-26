@@ -144,6 +144,8 @@ struct server_prompt_cache_disk {
     bool queue_handoff(std::function<void()> fn);
 
     // handoffs queued + running, the dispatch defers while it is > 0
+    // must stay a lock-free atomic read: defer_if_handoff() reads it under mutex_tasks, a lock
+    // here would nest the disk mutex under the queue lock
     int handoffs_in_flight() const { return n_handoffs_in_flight.load(); }
 
     // fires when a handoff clears its claim, the queue retries the tasks the
@@ -262,7 +264,7 @@ private:
     std::atomic<bool> handoff_cancel = false;  // sleep/exit, set before the drain
     bool handoff_busy = false; // a handoff is running, guarded by the mutex
     // a handoff callback is running, guarded by the mutex
-    int n_handoff_callbacks_in_flight = 0;
+    std::atomic<int> n_handoff_callbacks_in_flight = 0;
     std::atomic<int> permit_slot_rr = 0;
 
     // identities with a job in flight, save() refuses to queue a duplicate so only one
@@ -274,6 +276,29 @@ private:
 
     server_prompt_cache_disk_stats stats;
 };
+
+struct server_queue;
+
+// the queue-side state the disk cache callbacks act on: they call pop_deferred_tasks() on the
+// queue, and append dropped writes to sweep_drops. Held by the server context, it outlives the
+// disk cache, which is rebuilt on every load
+struct server_disk_callback_deps {
+    server_queue * queue = nullptr;
+    std::mutex * sweep_drop_mutex = nullptr;
+    std::vector<server_tokens::prompt_hash> * sweep_drops = nullptr;
+
+    // set from server_kv_new_config(): the retry is wired only when a KV_CPU_RANGE, KV_CPU_STRICT
+    // or KV_THREADS var is set, legacy configs run without it
+    bool handoff_retry = false;
+};
+
+// wires the disk cache callbacks: a handoff completion retries the tasks its claim gate
+// deferred, a write dropped for good invalidates the sweep signature of its slot so the
+// next sweep re-extracts it. A free function so the registration can be exercised
+// without a full server context
+// call it on the thread that owns the disk cache, while no writer holds a job: it assigns the
+// std::function members the writer threads read
+void server_register_disk_cache_callbacks(server_prompt_cache_disk & disk, const server_disk_callback_deps & deps);
 
 // id of everything that makes a saved state unusable when it changes
 // ctx_tgt/ctx_dft: the live contexts when available, their state layout fingerprint joins the id

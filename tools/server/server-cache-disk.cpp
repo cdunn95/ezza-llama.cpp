@@ -1182,6 +1182,9 @@ void server_prompt_cache_disk::writer_loop() {
         // a dropped handoff never ran, but it gated the dispatch: without the retry the tasks
         // deferred for its claim wait for an event that never comes
         if (n_dropped > 0) {
+            SRV_DBG("dropped %zu queued handoffs, stopping = %d, in_flight = %d, callbacks = %d\n",
+                    n_dropped, stopping.load(), n_handoffs_in_flight.load(), n_handoff_callbacks_in_flight.load());
+
             n_dropped = 0;
 
             if (handoff_done) {
@@ -1345,9 +1348,14 @@ void server_prompt_cache_disk::cancel_handoffs() {
 
     // the running handoffs and their callbacks finish, the queued ones are dropped by the writers
     std::unique_lock<std::mutex> lk(mutex);
+    SRV_DBG("waiting for handoffs, in_flight = %d, callbacks = %d, queued = %zu, stopping = %d\n",
+            n_handoffs_in_flight.load(), n_handoff_callbacks_in_flight.load(), handoffs.size(), stopping.load());
     cv.wait(lk, [this] {
         return n_handoffs_in_flight.load() == 0 && n_handoff_callbacks_in_flight == 0;
     });
+
+    // if this line never appears a handoff is stuck and the join will not return
+    SRV_DBG("%s", "handoff wait complete\n");
 }
 
 void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
@@ -1360,6 +1368,12 @@ void server_prompt_cache_disk::run_handoff(std::function<void()> fn) {
         have = acquire_permit(slot, true);
     } else {
         have = true;
+    }
+
+    if (!have) {
+        // a full pool waits, so a refusal here is a cancel, a shutdown or a ticket write fault
+        SRV_DBG("handoff deferred, permit not acquired, cancel = %d, stopping = %d, in_flight = %d, callbacks = %d\n",
+                handoff_cancel.load(), stopping.load(), n_handoffs_in_flight.load(), n_handoff_callbacks_in_flight.load());
     }
 
     if (have) {

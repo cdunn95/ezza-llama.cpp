@@ -1123,6 +1123,28 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     return true;
 }
 
+void server_register_disk_cache_callbacks(server_prompt_cache_disk & disk, const server_disk_callback_deps & deps) {
+    // a handoff completion clears the claim gate, retry the tasks it deferred:
+    // no slot release event will come for an idle slot
+    if (deps.handoff_retry) {
+        // by value: deps is a local, the pointers inside it outlive it with the context
+        disk.handoff_done = [deps] {
+            if (deps.queue) {
+                deps.queue->pop_deferred_tasks(-1);
+            }
+        };
+    }
+
+    // a write dropped for good on a writer thread: the sweep signature of the slot that
+    // owned the state must be invalidated, the next sweep re-extracts it
+    disk.write_dropped = [deps](const server_tokens::prompt_hash & hash) {
+        if (deps.sweep_drop_mutex) {
+            std::lock_guard<std::mutex> lk(*deps.sweep_drop_mutex);
+            deps.sweep_drops->push_back(hash);
+        }
+    };
+}
+
 //
 // server_context_impl (private implementation)
 //
@@ -1298,29 +1320,23 @@ private:
     // the disk cache is rebuilt by every load_model(), the wake included, while init() runs
     // once: each new disk object needs its own callbacks
     //
-    // safe because every caller runs on the loop thread and the callers never run concurrently:
-    // on the initial load no other thread exists yet, on the wake path the loop thread is the
-    // only caller, so no thread is inside these callbacks while they are assigned
+    // safe because the two callers are ordered by start_loop(), never concurrent: the initial
+    // load runs on the main thread before the loop starts, the wake runs on the loop thread.
+    // the disk object is new and its writer threads hold no jobs, so no thread is inside these
+    // callbacks while they are assigned
     // do not move the call off the loop thread
     void register_disk_cache_callbacks() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
-        // a handoff completion clears the claim gate, retry the tasks it deferred:
-        // no slot release event will come for an idle slot
-        if (server_kv_new_config(params_base)) {
-            prompt_cache->disk->handoff_done = [this] {
-                queue_tasks.pop_deferred_tasks(-1);
-            };
-        }
+        server_disk_callback_deps deps;
+        deps.queue            = &queue_tasks;
+        deps.sweep_drop_mutex = &sweep_drop_mutex;
+        deps.sweep_drops      = &sweep_drops;
+        deps.handoff_retry    = server_kv_new_config(params_base);
 
-        // a write dropped for good on a writer thread: the sweep signature of the slot that
-        // owned the state must be invalidated, the next sweep re-extracts it
-        prompt_cache->disk->write_dropped = [this](const server_tokens::prompt_hash & hash) {
-            std::lock_guard<std::mutex> lk(sweep_drop_mutex);
-            sweep_drops.push_back(hash);
-        };
+        server_register_disk_cache_callbacks(*prompt_cache->disk, deps);
     }
 
     // keeps the prompts for the next start, the idle slots included
@@ -1426,6 +1442,9 @@ private:
                         }
                     })) {
                     sweep_sigs[slot.id] = sig;
+                } else {
+                    // queue_handoff refuses only during a cancel or a drain
+                    SRV_DBG("handoff refused for slot %d, cancel or drain in progress, sweep signature not updated\n", slot.id);
                 }
 
                 continue;
@@ -2214,6 +2233,8 @@ private:
             return apply_kv_resize();
         });
 
+        // init() registers this once, but every load rebuilds the disk cache and a resize that
+        // disables the cache drops prompt_cache: resolve the pointer per call, never cache it
         queue_tasks.on_handoff_count([this]() {
             return prompt_cache && prompt_cache->disk ? prompt_cache->disk->handoffs_in_flight() : 0;
         });
