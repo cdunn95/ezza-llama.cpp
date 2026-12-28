@@ -848,6 +848,188 @@ static void test_cache_disk_writer_exclusion(testing & t) {
     fs::remove_all(dir);
 }
 
+#if defined(__linux__)
+//
+// refresh() and the physical identity of a file another replica replaced or deleted
+//
+// The merge at the end of refresh() picks one of three outcomes for a name the index already
+// holds: keep the scanned file, keep the old in-memory entry, or drop the name. Two values
+// drive it. `changed` compares the pre-scan snapshot `known` with the live entry `cur`. The
+// other compares the scanned file with the live entry. A replacement by another replica moves
+// only the scanned identity: `known` and `cur` still describe the same old file.
+//
+// These tests pin the outcome by observation. Scenario 1 requires the index to hold the new
+// physical identity after a refresh, scenario 2 requires the deleted name to be gone. A
+// refresh that puts the old entry back, or keeps a deleted name, fails them.
+//
+
+static uint64_t cache_disk_inode_of(const std::filesystem::path & path) {
+    struct stat st;
+
+    if (::stat(path.c_str(), &st) != 0) {
+        return 0;
+    }
+
+    return (uint64_t) st.st_ino;
+}
+
+static void test_cache_disk_refresh_replacement(testing & t) {
+    namespace fs = std::filesystem;
+
+    const std::string compat = "0123456789abcdef";
+    const size_t      n_tok  = 64;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-cache-disk-refresh-replace-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    // two replicas of one directory. b is there to make the sharing real, every assertion below
+    // is about a, the external change stands in for another replica rewriting a indexed file
+    server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+    server_prompt_cache_disk disk_b(make_disk_params(dir, "fedcba9876543210", 0));
+
+    auto state = make_cache_state(n_tok, 1, 1000);
+    t.assert_true("replacement, save", disk_a.save(state));
+    disk_a.flush();
+
+    // a crash here would hide the observation, so the read of front() is gated on the count
+    if (!t.assert_equal("replacement, one entry after the save", (size_t) 1, disk_a.get_entries().size())) {
+        fs::remove_all(dir);
+        return;
+    }
+
+    const std::string name = disk_a.get_entries().front().name;
+    const fs::path    path = dir / name;
+
+    // the precondition: the index holds the identity of the file that is on disk, so the
+    // comparison below is between two real physical files and not between two guesses
+    const uint64_t inode_indexed = disk_a.get_entries().front().identity.inode;
+    const uint64_t inode_on_disk = cache_disk_inode_of(path);
+
+    fprintf(stderr, "[cache_disk_refresh_replacement] name = %s, inode indexed = %llu, inode on disk = %llu, b entries = %zu\n",
+            name.c_str(), (unsigned long long) inode_indexed, (unsigned long long) inode_on_disk,
+            disk_b.get_entries().size());
+
+    t.assert_true("replacement, the file is on disk", inode_on_disk != 0);
+    t.assert_equal("replacement, the index holds the file that is on disk", inode_on_disk, inode_indexed);
+
+    // replace the file: move it away and put a new file with the same bytes at the same name.
+    // a new directory entry gets a new inode, an in-place write would keep the old one
+    const fs::path backup = dir / (name + ".bak");
+    fs::rename(path, backup);
+    t.assert_true("replacement, the old name is gone", !fs::exists(path));
+    t.assert_true("replacement, put a new file at the name", fs::copy_file(backup, path));
+    fs::remove(backup);
+
+    const uint64_t inode_replaced = cache_disk_inode_of(path);
+
+    fprintf(stderr, "[cache_disk_refresh_replacement] inode after the replacement = %llu\n",
+            (unsigned long long) inode_replaced);
+
+    // without a changed inode no replacement happened and the test would measure nothing
+    t.assert_true("replacement, the inode really changed", inode_replaced != inode_indexed);
+
+    // force the refresh: the writer runs refresh() before it writes the queued job and flush()
+    // does not return until the writer took the batch, so the probe being indexed below proves
+    // that a refresh ran over the replaced file
+    auto probe = make_cache_state(n_tok, 2, 1000);
+    t.assert_true("replacement, probe save", disk_a.save(probe));
+    disk_a.flush();
+
+    t.assert_equal("replacement, the probe is indexed", (size_t) 2, disk_a.get_entries().size());
+
+    const auto it = std::find_if(disk_a.get_entries().begin(), disk_a.get_entries().end(),
+            [&name] (const server_prompt_cache_disk_entry & e) { return e.name == name; });
+
+    fprintf(stderr, "[cache_disk_refresh_replacement] after the refresh: entries = %zu, name indexed = %d, inode in the index = %llu, size = %zu\n",
+            disk_a.get_entries().size(), (int) (it != disk_a.get_entries().end()),
+            it == disk_a.get_entries().end() ? (unsigned long long) 0 : (unsigned long long) it->identity.inode,
+            disk_a.size());
+
+    t.assert_true("replacement, the name is still indexed", it != disk_a.get_entries().end());
+
+    if (it != disk_a.get_entries().end()) {
+        // the index must hold the replacement. Keeping the old identity means the refresh put
+        // the pre-scan entry back over the file that is on disk
+        t.assert_equal("replacement, the index holds the replacement, not the old entry",
+                inode_replaced, it->identity.inode);
+    }
+
+    auto                       state_reload = make_cache_state(n_tok, 1, 1000);
+    server_prompt_cache_state  loaded;
+    const bool                 ok_load      = disk_a.load(state_reload.prompt.tokens, n_tok - 1, 100000, loaded);
+
+    fprintf(stderr, "[cache_disk_refresh_replacement] load of the replaced prompt = %d, main size = %zu\n",
+            (int) ok_load, loaded.data.main ? loaded.data.main->size() : (size_t) 0);
+
+    t.assert_true("replacement, the replaced prompt still loads", ok_load);
+
+    fs::remove_all(dir);
+}
+
+static void test_cache_disk_refresh_deletion(testing & t) {
+    namespace fs = std::filesystem;
+
+    const std::string compat = "0123456789abcdef";
+    const size_t      n_tok  = 64;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-cache-disk-refresh-delete-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+    server_prompt_cache_disk disk_b(make_disk_params(dir, "fedcba9876543210", 0));
+
+    auto state = make_cache_state(n_tok, 1, 1000);
+    t.assert_true("deletion, save", disk_a.save(state));
+    disk_a.flush();
+
+    if (!t.assert_equal("deletion, one entry before", (size_t) 1, disk_a.get_entries().size())) {
+        fs::remove_all(dir);
+        return;
+    }
+
+    const std::string name = disk_a.get_entries().front().name;
+    const fs::path    path = dir / name;
+
+    t.assert_true("deletion, the file is on disk", fs::exists(path));
+
+    fprintf(stderr, "[cache_disk_refresh_deletion] before: entries = %zu, size = %zu, b entries = %zu\n",
+            disk_a.get_entries().size(), disk_a.size(), disk_b.get_entries().size());
+
+    // another replica removes the file a has indexed
+    t.assert_true("deletion, unlink", fs::remove(path));
+
+    auto probe = make_cache_state(n_tok, 2, 1000);
+    t.assert_true("deletion, probe save", disk_a.save(probe));
+    disk_a.flush();
+
+    const auto it = std::find_if(disk_a.get_entries().begin(), disk_a.get_entries().end(),
+            [&name] (const server_prompt_cache_disk_entry & e) { return e.name == name; });
+
+    fprintf(stderr, "[cache_disk_refresh_deletion] after the refresh: entries = %zu, size = %zu, deleted name indexed = %d\n",
+            disk_a.get_entries().size(), disk_a.size(), (int) (it != disk_a.get_entries().end()));
+
+    // the count only rules out the probe sitting beside the deleted one. a failed probe write also
+    // reads 1, so is_committed() below is what names the survivor. with limit_size 0 and
+    // idle_seconds 0 the merge in refresh() is the only actor that can drop an entry
+    t.assert_equal("deletion, one entry after the probe, not two", (size_t) 1, disk_a.get_entries().size());
+    t.assert_true("deletion, the entry that is left is the probe", disk_a.is_committed(probe.prompt.tokens));
+
+    t.assert_true("deletion, the deleted name is gone from the index", it == disk_a.get_entries().end());
+
+    auto                       state_reload = make_cache_state(n_tok, 1, 1000);
+    server_prompt_cache_state  loaded;
+    const bool                 ok_load      = disk_a.load(state_reload.prompt.tokens, n_tok - 1, 100000, loaded);
+
+    fprintf(stderr, "[cache_disk_refresh_deletion] load of the deleted prompt = %d\n", (int) ok_load);
+
+    t.assert_true("deletion, the deleted prompt cannot be loaded", !ok_load);
+
+    fs::remove_all(dir);
+}
+#endif
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -7388,6 +7570,8 @@ int main(int argc, char ** argv) {
     t.test("kv_disk_suspect_keeps_valid_replacement", test_kv_disk_suspect_keeps_valid_replacement);
     t.test("kv_disk_suspect_reclaims_without_replacement", test_kv_disk_suspect_reclaims_without_replacement);
     t.test("kv_disk_refresh_keeps_newer_recency", test_kv_disk_refresh_keeps_newer_recency);
+    t.test("cache_disk_refresh_replacement",      test_cache_disk_refresh_replacement);
+    t.test("cache_disk_refresh_deletion",         test_cache_disk_refresh_deletion);
     t.test("kv_disk_restore_serialization",  test_kv_disk_restore_serialization);
     t.test("kv_lock_same_object_double_hold", test_kv_lock_same_object_double_hold);
     t.test("kv_lock_premature_unlock_crosses_process", test_kv_lock_premature_unlock_crosses_process);
