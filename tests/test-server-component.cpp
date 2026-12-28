@@ -4860,6 +4860,94 @@ static int kv_body_resize_callback_sees_claim_lifetime(int stage_fd) {
     return code;
 }
 
+// The writer must take a queued handoff up as soon as it is queued, not when its 1 s wait
+// deadline happens to expire. queue_handoff() raises the claim and notifies before it returns, so
+// handoffs_in_flight() reads 1 the instant the call returns whatever the wake predicate says: the
+// claim cannot separate "queued" from "the writer is in the body". The signal measured here is set
+// by the body itself, on the writer thread, and run_handoff() is the only caller it has.
+//
+// Where the bound comes from: the predicate, not a distribution. A predicate that tests only
+// `stopping` cannot see a queued handoff in whichever state the writer happens to be in. One that
+// has not parked yet takes the wait's deadline when it enters, a full window from there. One that
+// has parked is woken by the notify, finds the predicate false all the same, and goes back to
+// waiting on that deadline, which wait_for fixes once at entry, so the notify neither advances it
+// nor resets it. Either way the body is entered at the writer's own deadline, not when the handoff
+// is queued. A predicate that reads the queue wakes a parked writer at once and is already true
+// when an unparked writer enters, so which state the writer was in does not change the result. The
+// state is not observable from outside the class and is not asserted, and the argument does not
+// need it.
+//
+// Known limitation: nothing here asserts or measures when the handoff is queued relative to the
+// writer entering its wait, and the discrimination against a queue-blind predicate depends on that
+// being early in the window, since with a 1 s wait and a 200 ms bound a gap of roughly 800 ms or
+// more would let the old predicate pass this test too.
+//
+// What this does not cover: the dispatch stall the delay causes. defer_if_handoff() defers every
+// task while the claim is held, but the queue side is another unit and its gate is covered by
+// kv_defer_gate_contract.
+static int kv_body_handoff_pickup_latency(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    // the bound, the latency that names the writer running its window out, and the wait that
+    // bounds the search for the body. The wait is generous on purpose: a body that never arrives
+    // is reported with its number attached rather than as a bare timeout at the bound
+    const int64_t bound_us    = 200000; // the writer must be in the body within this of the call
+    const int64_t deadline_us = 900000; // at or above this the writer ran its window out
+    const int     wait_ms     = 5000;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-handoff-latency-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_prompt_cache_disk disk(make_disk_params(dir.string(), "0123456789abcdef", 0));
+
+    std::atomic<bool>     body_in{false};
+    std::atomic<uint64_t> t_body_us{0};
+
+    kv_fork_stage(stage_fd, 1);
+
+    // taken before the call, so the measurement carries queue_handoff() itself
+    const uint64_t t_queue_us = kv_now_us();
+
+    if (!disk.queue_handoff([&] {
+            // the first statement of the body: the writer entering, not the handoff finishing,
+            // run_handoff() does its permit work and its claim bookkeeping only after this
+            t_body_us.store(kv_now_us());
+            body_in.store(true);
+        })) {
+        disk.drain();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    const bool    entered    = kv_wait_for([&] { return body_in.load(); }, wait_ms);
+    const int64_t latency_us = entered ? (int64_t) (t_body_us.load() - t_queue_us) : -1;
+
+    // the child inherits a copy of the parent's stdout buffer, so the number goes to stderr
+    fprintf(stderr, "[kv_handoff_pickup_latency] entered = %d, latency = %lld us, bound = %lld us\n",
+            (int) entered, (long long) latency_us, (long long) bound_us);
+
+    disk.drain();
+    fs::remove_all(dir);
+
+    if (!entered) {
+        return 2;
+    }
+
+    // both of these fail, the split only names the cause: a rejected latency of unknown origin,
+    // or the deadline signature of a predicate that never looked at the queue
+    if (latency_us >= deadline_us) {
+        return 4;
+    }
+    if (latency_us > bound_us) {
+        return 3;
+    }
+
+    return 0;
+}
+
 static void test_kv_handoff_claim_drops_before_callback(testing & t) {
     kv_fork_check(t, "handoff_claim_drops_before_callback", {
             "queue_handoff refused, no handoff to run",
@@ -5105,6 +5193,15 @@ static void test_kv_resize_callback_sees_claim_lifetime(testing & t) {
             "handoff_done never ran after the handoff body finished",
             "the callback still saw the claim held after the handoff body had returned"},
             kv_body_resize_callback_sees_claim_lifetime, KV_FORK_TIMEOUT_MS);
+}
+
+static void test_kv_handoff_pickup_latency(testing & t) {
+    kv_fork_check(t, "handoff_pickup_latency", {
+            "queue_handoff refused the handoff",
+            "the writer never entered the handoff body within the 5000 ms wait",
+            "the writer entered the handoff body more than 200 ms after queue_handoff",
+            "the writer entered the handoff body 900 ms or more after queue_handoff, it ran its 1 s wait out"},
+            kv_body_handoff_pickup_latency, KV_FORK_TIMEOUT_MS);
 }
 
 // Forward guard: drives real 4-thread contention over one shared pool and records the peak
@@ -7279,6 +7376,8 @@ int main(int argc, char ** argv) {
     // exercises the real resize plumbing with a test-supplied gate, not the production
     // deferral predicate; see the note above kv_body_resize_callback_sees_claim_lifetime
     t.test("kv_resize_callback_sees_claim_lifetime", test_kv_resize_callback_sees_claim_lifetime);
+    // times the writer's entry into a queued handoff body against the queue_handoff() call
+    t.test("kv_handoff_pickup_latency",     test_kv_handoff_pickup_latency);
     t.test("kv_shutdown_during_teardown",   test_kv_shutdown_during_teardown);
     t.test("kv_sleeping_held_through_reload", test_kv_sleeping_held_through_reload);
     t.test("kv_fork_reports_signal_death",  test_kv_fork_reports_signal_death);

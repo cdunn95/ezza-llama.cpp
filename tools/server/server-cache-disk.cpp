@@ -1752,7 +1752,13 @@ void server_prompt_cache_disk::writer_loop() {
 
         {
             std::unique_lock<std::mutex> lk(mutex);
-            cv.wait_for(lk, std::chrono::seconds(1), [this] { return stopping.load(); });
+            // a queued handoff is the only work this writer can act on before the deadline: its
+            // claim already defers the dispatch, so it waits for nothing. A queued job is not,
+            // the idle gate holds it and a saturated permit pool defers it, waking on either
+            // would spin the loop. The 1 s deadline is what re-checks both
+            cv.wait_for(lk, std::chrono::seconds(1), [this] {
+                return stopping.load() || (!handoff_cancel && !handoff_busy && !handoffs.empty());
+            });
 
             // M7: the queued handoffs run one at a time, they gate the serving dispatch
             if (handoff_cancel) {
