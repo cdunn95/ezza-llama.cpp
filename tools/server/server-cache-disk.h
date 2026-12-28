@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // persistent prompt cache tier on disk: the states dropped from the RAM cache are saved there
@@ -29,7 +30,7 @@ struct server_prompt_cache_disk_params {
     size_t ram_mib      = 512; // staging budget of the write queue, per process
     size_t global_ram_mib = 0; // cumulative KV staging cap across replicas, 0 = off
     size_t min_tokens   = 64;  // prompts with fewer tokens are not saved
-    int    idle_seconds = 30;  // the writer waits this long after queueing a job, 0 = write immediately
+    int    idle_seconds = 30;  // the writer waits this long after the activity that preceded the job, 0 = write immediately
     int    io_threads   = 1;   // writer threads sharing one queue, 1..8
     size_t min_free_mib = 0;   // skip the write when the free disk space is below this, 0 = off
     int    ttl_seconds  = 0;   // delete files older than this, 0 = off
@@ -94,6 +95,11 @@ struct server_prompt_cache_disk_entry {
     uint32_t fp_main        = 0;
     uint32_t fp_drft        = 0;
     uint32_t fp_checkpoints = 0;
+
+    // a read of this file failed and the file was not removed: the read path holds no directory
+    // lock, so it cannot unlink safely. find() skips a suspect entry and the writer reclaims the
+    // file at its next janitor pass, under a directory lock it already holds
+    bool     suspect = false;
 };
 
 struct server_prompt_cache_disk {
@@ -173,7 +179,12 @@ private:
         std::shared_ptr<const common_state_data> drft;
         std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
-        int64_t t_queued = 0; // when save() queued the job, the writer gate is based on it
+        int64_t t_queued = 0; // when save() queued the job
+
+        // the activity stamp the writer gate compares against: the last activity before this job
+        // was queued, so a snapshot that already satisfied the idle policy is not made to wait
+        // through it a second time. 0 means no stamp, the gate then falls back to t_queued
+        int64_t t_gate = 0;
 
         // the prompt hash, for the sweep-signature invalidation of a final drop
         server_tokens::prompt_hash prompt_hash{};
@@ -196,13 +207,43 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
 
-    // a file that cannot be read is removed
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    // the classes of a failed read, the caller decides on a retry from them
+    enum class read_outcome { ok, gone, stale, broken, no_memory };
 
-    entry_list::iterator remove(entry_list::iterator it);
+    // reads the file of that name: the entry is re-found under the mutex, the bulk read runs
+    // outside it, no iterator crosses that boundary. Only a broken read marks the entry suspect, a
+    // stale one does not, the file it met is a valid newer commit. Nothing is unlinked on any path,
+    // the read path holds no directory lock
+    read_outcome read(const std::string & name, server_prompt_cache_state & state);
 
-    // marks the entry as the most recently used one
-    void touch(entry_list::iterator it);
+    // what the index holds for a file when a removal is selected. The index carries no device or
+    // inode, the size is the identity available: a file of another size is a newer commit by
+    // another process and is not ours to remove. This is not identity verification, it cannot tell
+    // a replaced file of the same size apart. It holds because the caller holds the directory lock
+    // across the check and the unlink and every cooperating writer takes that lock too
+    struct file_identity {
+        size_t size = 0;
+    };
+
+    // the result of a removal: absent means the index held no entry for that name, nothing was
+    // unlinked. already_gone means the unlink found nothing to unlink, another process removed the
+    // file first. kept means the path does not hold the file the index describes, either a newer
+    // commit by another process or no file at all, it is then left alone. failed means the unlink
+    // did not go through. Either way the index entry is erased when there was one, the next scan
+    // re-indexes what is left
+    enum class remove_result { removed, absent, already_gone, kept, failed };
+
+    // unlinks the file of that name and erases its index entry, the caller must hold the mutex
+    // and the directory lock: the directory lock is what makes the revalidation below hold, no
+    // cooperating writer can replace the file between the check and the unlink. A kept file is
+    // logged as a trace, a failed unlink is reported by the caller as one summary line per pass
+    remove_result remove(const std::string & name, const file_identity & expected);
+
+    // marks the entry of that name as the most recently used one, the caller must hold the mutex
+    void touch(const std::string & name);
+
+    // marks the entry only if its size still matches the failed read, the caller must hold the mutex
+    void mark_suspect(const std::string & name, size_t expected_size);
 
     void writer_loop();
 
@@ -218,7 +259,8 @@ private:
     // retry, final failure
     enum class write_outcome { done, retry, drop };
 
-    // budget eviction + ttl cleanup, evict = false runs the ttl pass only, stale tmp files are handled by refresh()
+    // budget eviction + ttl cleanup, evict = false runs the ttl and the suspect passes, stale tmp
+    // files are handled by refresh()
     void janitor(bool evict = true);
 
     // tmp write + fsync outside the lock, then prefix dedup + rename under the lock
@@ -238,8 +280,9 @@ private:
     // the directory mtime at the last scan, a change means another process wrote files
     std::filesystem::file_time_type dir_mtime{};
 
-    // files this process is reading, the janitor does not evict them
-    std::set<std::string> in_use;
+    // files this process is reading, reference counted: the janitor does not evict them, and a
+    // reader finishing does not drop the protection of a reader that is still active
+    std::unordered_map<std::string, int> in_use;
 
     mutable std::mutex mutex;
     std::condition_variable cv;

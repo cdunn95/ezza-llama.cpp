@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 # include <windows.h>
@@ -85,6 +87,12 @@ static bool is_file_name_tmp(const std::string & name) {
 // a tmp file older than this was left by a killed process
 static const int64_t TMP_MAX_AGE_US = 10 * 1000 * 1000;
 
+// the largest batch a writer thread takes per lock cycle. It matches the writer thread cap of
+// the constructor, std::max(1, std::min(8, params.io_threads)): with one writer thread a long
+// batch is the only thing between a queued handoff and its run. A smaller bound hands control
+// back to the loop sooner, a larger one amortizes the lock cycles over more jobs
+static const size_t WRITER_SLICE_MAX = 8;
+
 static int current_pid() {
 #ifdef _WIN32
     return _getpid();
@@ -142,6 +150,100 @@ struct server_cache_disk_crc_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// an explicit verdict that the file itself cannot be used: a bad magic or version, a header that
+// does not add up, a truncated file, tokens that do not match the name. refresh() marks a file
+// suspect on this type and on server_cache_disk_crc_error only, no other failure can mark one
+struct server_cache_disk_malformed_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// the file is not the one the index describes: the index is stale, the file itself can well be a
+// valid newer commit. read() compares against the index, so there it means the index is stale.
+// refresh() re-indexes from the directory and meets it too when the file is replaced between the
+// stat and the open, so no reader may remove a file on this verdict
+struct server_cache_disk_stale_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// holds the directory lock for the scope it lives in: no caller can return between a successful
+// acquire() and the close() that follows, whatever the path out of the scope is. release() gives
+// the lock up early, for the one place that must be free again for a call taking it itself
+class dir_lock_scope {
+    public:
+        explicit dir_lock_scope(common_file_lock & lock_) : lock(lock_), held(lock_.acquire()) {}
+
+        dir_lock_scope(common_file_lock & lock_, const std::function<bool()> & keep_waiting)
+                : lock(lock_), held(lock_.acquire(keep_waiting)) {}
+
+        ~dir_lock_scope() {
+            if (held) {
+                lock.close();
+            }
+        }
+
+        dir_lock_scope(const dir_lock_scope &) = delete;
+        dir_lock_scope & operator=(const dir_lock_scope &) = delete;
+
+        bool acquired() const {
+            return held;
+        }
+
+        void release() {
+            if (held) {
+                lock.close();
+                held = false;
+            }
+        }
+
+    private:
+        common_file_lock & lock;
+        bool held = false;
+};
+
+// holds the budget claims of one pass and gives them back when it leaves the scope: a claim that
+// is never released shrinks the shared budget of every replica until this process dies
+struct claim_list {
+    // the budget is part of the object. A list that does not know it releases nothing when it
+    // leaves and the claims it held shrink the shared budget until this process dies
+    explicit claim_list(server_kv_budget * budget_) : budget(budget_) {}
+
+    ~claim_list() {
+        if (budget) {
+            for (const auto & c : claims) {
+                budget->release(c);
+            }
+        }
+    }
+
+    void push(server_kv_budget::claim c) {
+        claims.push_back(c);
+    }
+
+    void reserve(size_t n) {
+        claims.reserve(n);
+    }
+
+    // reads a claim without giving up ownership, the list keeps it until take()
+    const server_kv_budget::claim & peek(size_t i) const {
+        return claims[i];
+    }
+
+    // hands the claim over, the list does not release it any more. It cannot throw, so a handover
+    // leaves the claim owned by exactly one container at every instant
+    server_kv_budget::claim take(size_t i) noexcept {
+        server_kv_budget::claim res = claims[i];
+        claims[i] = server_kv_budget::claim();
+        return res;
+    }
+
+    claim_list(const claim_list &) = delete;
+    claim_list & operator=(const claim_list &) = delete;
+
+    private:
+        std::vector<server_kv_budget::claim> claims;
+        server_kv_budget * budget = nullptr;
+};
+
 static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
     static const char hex[] = "0123456789abcdef";
 
@@ -170,7 +272,7 @@ static server_cache_disk_checkpoint make_ckpt_header(const common_prompt_checkpo
 static void read_bytes(std::ifstream & in, void * data, size_t size) {
     in.read((char *) data, size);
     if (!in.good()) {
-        throw std::runtime_error("unexpected end of file");
+        throw server_cache_disk_malformed_error("unexpected end of file");
     }
 }
 
@@ -192,14 +294,34 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     server_cache_disk_header header;
     read_bytes(in, &header, sizeof(header));
 
+    // the length of the file this stream was opened on. The header is read from these bytes, so a
+    // header that does not add up against it is a defect of the file. One that only disagrees with
+    // the size the caller measured is a measurement that went stale: the file was replaced between
+    // that measurement and this open, and the replacement is valid
+    const auto pos = in.tellg();
+    in.seekg(0, std::ios::end);
+    const std::streamoff size_stream = in.tellg();
+    in.seekg(pos);
+
     if (header.magic != server_cache_disk_header().magic || header.version != server_cache_disk_header().version) {
-        throw std::runtime_error("unsupported file version");
+        throw server_cache_disk_malformed_error("unsupported file version");
     }
 
     const uint64_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
 
-    if (header.size_tokens % sizeof(llama_token) != 0 || size_file != entry.size) {
-        throw std::runtime_error("invalid header");
+    if (header.size_tokens % sizeof(llama_token) != 0) {
+        throw server_cache_disk_malformed_error("invalid header");
+    }
+
+    if (size_file != entry.size) {
+        // the file adds up against itself, so only the caller's measurement is out of date. That is
+        // no verdict on the file and nothing may be removed on it. When the length cannot be
+        // measured there is no verdict either
+        if (size_stream < 0 || (uint64_t) size_stream == size_file) {
+            throw server_cache_disk_stale_error("the file is not the size the caller measured");
+        }
+
+        throw server_cache_disk_malformed_error("the header does not add up against the file");
     }
 
     llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
@@ -210,10 +332,16 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         throw server_cache_disk_crc_error("crc mismatch in tokens");
     }
 
-    entry.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+    try {
+        entry.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+    } catch (const std::bad_alloc &) {
+        throw;
+    } catch (const std::exception & e) {
+        throw server_cache_disk_malformed_error(e.what());
+    }
 
     if (entry.tokens.size() != header.n_tokens || make_name(compat, entry.tokens.get_hash()) != entry.name) {
-        throw std::runtime_error("the tokens do not match the file name");
+        throw server_cache_disk_malformed_error("the tokens do not match the file name");
     }
 
     // index the fingerprint CRCs: a cross-process dedup can then skip an identical rewrite
@@ -229,12 +357,17 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 server_prompt_cache_disk::server_prompt_cache_disk(const server_prompt_cache_disk_params & params)
         : params(params), dir(params.dir), compat(params.compat), limit_size(params.limit_size),
           ram_budget(1024ull*1024ull*params.ram_mib), lock((this->dir / ".lock").string()) {
-    // the startup snapshot is taken under the lock for a consistent view
-    if (!lock.acquire()) {
-        SRV_WRN("%s", "failed to lock the disk prompt cache directory, do not share it with another server\n");
-    } else {
-        refresh();
-        lock.close();
+    {
+        // the guard closes the lock at the end of this block, the rest of the constructor runs
+        // without it: it must not be held across the setup below
+        dir_lock_scope dir_lock(lock);
+
+        // the startup snapshot is taken under the lock for a consistent view
+        if (!dir_lock.acquired()) {
+            SRV_WRN("%s", "failed to lock the disk prompt cache directory, do not share it with another server\n");
+        } else {
+            refresh();
+        }
     }
 
     t_last_activity = ggml_time_us();
@@ -275,6 +408,14 @@ void server_prompt_cache_disk::refresh() {
     entries.clear();
 
     std::error_code ec;
+
+    // the marker is taken before the scan, replacing the one that was taken after it, so it costs
+    // no extra syscall. A file this pass skips was replaced while the scan ran, so the directory
+    // moved on after this stamp and the next refresh_if_dir_changed() scans again. Stamping it
+    // after the scan records the skipped file as seen and leaves it invisible for as long as the
+    // directory stays still
+    const auto t_scan = fs::last_write_time(dir, ec);
+
     for (const auto & file : fs::directory_iterator(dir, ec)) {
         if (!file.is_regular_file(ec)) {
             continue;
@@ -305,8 +446,9 @@ void server_prompt_cache_disk::refresh() {
                 return cur.name == entry.name && cur.size == entry.size;
             });
 
-            if (it != known.end()) {
-                // the header of a known file is not read again
+            // a suspect may name a valid replacement of the same size, so reread it before reclamation
+            if (it != known.end() && !it->suspect) {
+                // the header of a known, validated file is not read again
                 entry.tokens = std::move(it->tokens);
                 entry.t_used = it->t_used; // the in-memory recency wins over the mtime
                 entry.fp_valid       = it->fp_valid;
@@ -314,19 +456,33 @@ void server_prompt_cache_disk::refresh() {
                 entry.fp_main        = it->fp_main;
                 entry.fp_drft        = it->fp_drft;
                 entry.fp_checkpoints = it->fp_checkpoints;
+
                 known.erase(it);
             } else {
                 try {
                     std::ifstream in(file.path(), std::ios::binary);
                     read_header(in, compat, params.has_mtmd, entry);
                 } catch (const server_cache_disk_crc_error & e) {
-                    SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
+                    SRV_WRN("'%s': %s, marking it suspect, the writer reclaims it\n", name.c_str(), e.what());
                     stats.n_crc_errors++;
-                    fs::remove(file.path(), ec);
+                    entry.tokens = server_tokens();
+                    entry.suspect = true;
+                    entries.push_back(std::move(entry));
+                    continue;
+                } catch (const server_cache_disk_malformed_error & e) {
+                    // an explicit verdict on the file, it cannot be used again
+                    SRV_WRN("'%s': %s, marking it suspect, the writer reclaims it\n", name.c_str(), e.what());
+                    entry.tokens = server_tokens();
+                    entry.suspect = true;
+                    entries.push_back(std::move(entry));
                     continue;
                 } catch (const std::exception & e) {
-                    SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-                    fs::remove(file.path(), ec);
+                    // no verdict on the file: it adds up against itself but not against the size
+                    // taken before it was opened, so it was replaced under us, or its length could
+                    // not be read at all. Nothing is removed here, the entry is not pushed so it
+                    // is not offered, and the marker taken before this pass leaves the file for
+                    // the next one to read
+                    SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
                     continue;
                 }
             }
@@ -339,7 +495,7 @@ void server_prompt_cache_disk::refresh() {
         return a.t_used < b.t_used;
     });
 
-    dir_mtime = fs::last_write_time(dir, ec);
+    dir_mtime = t_scan;
 }
 
 // the directory changed since the last scan, another process committed or removed files
@@ -375,22 +531,64 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
     return res;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(entry_list::iterator it) {
+server_prompt_cache_disk::remove_result server_prompt_cache_disk::remove(const std::string & name, const file_identity & expected) {
     std::error_code ec;
-    fs::remove(dir / it->name, ec);
 
-    return entries.erase(it);
+    const auto it = std::find_if(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name; });
+    if (it == entries.end()) {
+        return remove_result::absent; // nothing to erase, nothing to unlink
+    }
+
+    // the index carries no device or inode, the size is the identity available to a removal: a
+    // file of another size is a newer commit by another process, it is not ours to remove
+    const auto actual = fs::file_size(dir / name, ec);
+    if (ec || actual != expected.size) {
+        SRV_TRC(" - keeping '%s', the file on disk is not the one the index describes\n", name.c_str());
+
+        entries.erase(it);
+        return remove_result::kept;
+    }
+
+    fs::remove(dir / name, ec);
+    entries.erase(it);
+
+    if (ec) {
+        // a file another process removed first is not an error, and not an eviction either, nothing
+        // was unlinked. The caller reports the rest as one summary line per pass, a read-only
+        // directory would otherwise log every victim
+        if (ec == std::errc::no_such_file_or_directory) {
+            return remove_result::already_gone;
+        }
+
+        return remove_result::failed;
+    }
+
+    return remove_result::removed;
 }
 
-void server_prompt_cache_disk::touch(entry_list::iterator it) {
+void server_prompt_cache_disk::touch(const std::string & name) {
+    const auto it = std::find_if(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name; });
+    if (it == entries.end()) {
+        return;
+    }
+
     // the mtime is the recency signal other processes and restarts see: promote the entry
     // there too, otherwise a restore is invisible globally and the LRU order drifts
     const auto t_now = fs::file_time_type::clock::now();
     std::error_code ec;
-    fs::last_write_time(dir / it->name, t_now, ec);
+    fs::last_write_time(dir / name, t_now, ec);
     it->t_used = t_now;
 
     entries.splice(entries.end(), entries, it);
+}
+
+void server_prompt_cache_disk::mark_suspect(const std::string & name, size_t expected_size) {
+    const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto & e) {
+        return e.name == name && e.size == expected_size;
+    });
+    if (it != entries.end()) {
+        it->suspect = true;
+    }
 }
 
 // tool calls can put the last user message several tasks back
@@ -497,71 +695,111 @@ bool server_prompt_cache_disk::save(server_prompt_cache_state & state) {
     job.main = state.data.main;
     job.drft = state.data.drft;
 
-    std::lock_guard<std::mutex> lk(mutex);
-
-    if (stopping) {
-        return false;
-    }
-
-    // one job per identity at a time: a pending duplicate is replaced by the newer state,
-    // a duplicate whose job is in flight is dropped, two renames of the same name can
-    // then never race and publish divergent content
-    if (names_writing.count(job.name) > 0) {
-        stats.n_writes_dropped++;
-        return false;
-    }
-
-    // the writing batch counts against the budget too, a job that does not fit beside it
-    // is dropped and the caller keeps the state
-    if (writing_size + job.size_file > ram_budget) {
-        stats.n_writes_dropped++;
-        return false;
-    }
-
-    // the global budget is additional: claim this job's MiB against the shared table,
-    // fail-fast, a denied job is dropped and the caller keeps the state
+    // the global budget is additional: claim this job's MiB against the shared table, fail-fast,
+    // a denied job is dropped and the caller keeps the state.
+    //
+    // The claim runs before the cache mutex: the budget takes a blocking flock on its table, so
+    // holding the cache mutex across it would stall every reader, writer and janitor of this
+    // process for as long as the lock takes. That is unbounded latency and cache-wide
+    // head-of-line blocking. NOT a deadlock. NOT a lock-order inversion.
+    server_kv_budget::claim budget_claim;
     if (budget) {
         const size_t job_mib = (job.size_file + (1024ull*1024ull) - 1) / (1024ull*1024ull);
-        job.budget_claim = budget->try_acquire(job_mib);
-        if (job.budget_claim.seq == 0) {
+        budget_claim = budget->try_acquire(job_mib);
+
+        if (budget_claim.seq == 0) {
+            std::lock_guard<std::mutex> lk(mutex);
             stats.n_writes_dropped++;
             return false;
         }
     }
 
-    for (auto it = jobs_pending.begin(); it != jobs_pending.end();) {
-        if (it->name == job.name) {
-            jobs_pending_size -= it->size_file;
-            if (budget) {
-                budget->release(it->budget_claim);
+    // the claim belongs to the queued job, this gives it back on every path that does not queue
+    struct claim_release {
+        server_kv_budget * budget = nullptr;
+        server_kv_budget::claim claim;
+        bool owned = true;
+
+        ~claim_release() {
+            if (owned && budget) {
+                budget->release(claim);
             }
-            it = jobs_pending.erase(it);
-        } else {
-            ++it;
         }
-    }
+    } claim_release { budget.get(), budget_claim };
 
-    // the queue is bounded with the writing batch, the oldest jobs are dropped to make
-    // room: they are re-derivable
-    while (!jobs_pending.empty() && jobs_pending_size + writing_size + job.size_file > ram_budget) {
-        SRV_TRC(" - write queue is full, dropping the oldest job '%s'\n", jobs_pending.front().name.c_str());
-        jobs_pending_size -= jobs_pending.front().size_file;
-        if (budget) {
-            budget->release(jobs_pending.front().budget_claim);
-        }
-        // a deferred job can sit here with its name in names_writing, free the identity with it
-        names_writing.erase(jobs_pending.front().name);
-        jobs_pending.pop_front();
-        stats.n_writes_dropped++;
-    }
-
-    job.t_queued = ggml_time_us();
+    // the claims of the jobs this save() pushes out are released when this function leaves, same
+    // reason as the claim above: after the mutex is dropped. The list gives them back on every
+    // path, an early return or a throwing one alike. Every exit of the block below that does not
+    // queue the job returns before the first push, so nothing collected here is left behind
+    claim_list claims_out(budget.get());
 
     const std::string job_name = job.name; // the job is moved below, the trace needs the name
-    jobs_pending_size += job.size_file;
-    jobs_pending.push_back(std::move(job));
-    t_last_activity = ggml_time_us();
-    cv.notify_all();
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        if (stopping) {
+            return false;
+        }
+
+        // one job per identity at a time: a pending duplicate is replaced by the newer state,
+        // a duplicate whose job is in flight is dropped, two renames of the same name can
+        // then never race and publish divergent content
+        if (names_writing.count(job.name) > 0) {
+            stats.n_writes_dropped++;
+            return false;
+        }
+
+        // the writing batch counts against the budget too, a job that does not fit beside it
+        // is dropped and the caller keeps the state
+        if (writing_size + job.size_file > ram_budget) {
+            stats.n_writes_dropped++;
+            return false;
+        }
+
+        for (auto it = jobs_pending.begin(); it != jobs_pending.end();) {
+            if (it->name == job.name) {
+                // the claim is collected before the counter moves: a push that throws then leaves
+                // the job queued and its bytes counted, which agrees, instead of the reverse
+                if (budget) {
+                    claims_out.push(it->budget_claim);
+                }
+                jobs_pending_size -= it->size_file;
+                it = jobs_pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // the queue is bounded with the writing batch, the oldest jobs are dropped to make
+        // room: they are re-derivable
+        while (!jobs_pending.empty() && jobs_pending_size + writing_size + job.size_file > ram_budget) {
+            SRV_TRC(" - write queue is full, dropping the oldest job '%s'\n", jobs_pending.front().name.c_str());
+            // the claim is collected before the counter moves, same reason as above
+            if (budget) {
+                claims_out.push(jobs_pending.front().budget_claim);
+            }
+            jobs_pending_size -= jobs_pending.front().size_file;
+            // a deferred job can sit here with its name in names_writing, free the identity with it
+            names_writing.erase(jobs_pending.front().name);
+            jobs_pending.pop_front();
+            stats.n_writes_dropped++;
+        }
+
+        job.budget_claim = budget_claim;
+        job.t_queued     = ggml_time_us();
+
+        // the gate the writer compares against: the activity that preceded this job, read before
+        // this save() stamps t_last_activity below
+        job.t_gate = t_last_activity;
+
+        jobs_pending_size += job.size_file;
+        jobs_pending.push_back(std::move(job));
+        t_last_activity = ggml_time_us();
+        cv.notify_all();
+
+        claim_release.owned = false; // the queued job owns the claim now
+    }
 
     if (server_kv_trace()) {
         SRV_DBG("__KV_TRACE__ save queued '%s' us=%lld\n", job_name.c_str(), (long long) (ggml_time_us() - t_save0));
@@ -586,6 +824,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             continue;
         }
 
+        // a file a read could not validate is not offered: the read path unlinks nothing, so
+        // without this the same broken file would be selected and fail again
+        if (it->suspect) {
+            continue;
+        }
+
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
         // don't trash large prompts
@@ -593,7 +837,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             continue;
         }
 
-        if (n_prefix_cur > n_prefix_best) {
+        // a longer entry wins an equal prefix: a crash between a publication and the prefix
+        // removal leaves both indexed, the longer one is the newer commit
+        const bool better = n_prefix_cur > n_prefix_best ||
+                (n_prefix_cur == n_prefix_best && it_best != entries.end() && n_cur > it_best->tokens.size());
+
+        if (better) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -617,61 +866,116 @@ bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state) {
-    // the read path takes no directory lock, the index lock is enough: the files are immutable
-    std::lock_guard<std::mutex> lk(mutex);
+    // the read path takes no directory lock: it selects the name under the mutex, reads the file
+    // outside it and revalidates by name. Two passes at most, the second one re-indexes when the
+    // first read found the index behind the directory
+    bool reindex = false;
 
-    auto it = find(tokens, n_prefix_min, n_tokens_max);
-    if (it == entries.end()) {
-        // a write-idle replica must see the files the other replicas committed
-        refresh_if_dir_changed();
+    for (int attempt = 0; attempt < 2; attempt++) {
+        std::string name;
 
-        it = find(tokens, n_prefix_min, n_tokens_max);
-        if (it == entries.end()) {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+
+            if (reindex) {
+                // the index is behind the directory, a full scan picks up what changed
+                refresh();
+            }
+
+            auto it = find(tokens, n_prefix_min, n_tokens_max);
+            if (it == entries.end()) {
+                if (attempt == 0) {
+                    // a write-idle replica must see the files the other replicas committed
+                    refresh_if_dir_changed();
+
+                    it = find(tokens, n_prefix_min, n_tokens_max);
+                    if (it == entries.end()) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+
+            SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
+
+            name = it->name;
+        }
+
+        const auto outcome = read(name, state);
+
+        if (outcome == read_outcome::ok) {
+            return true;
+        }
+
+        // an allocation failure is not worth a second pass, the file is intact
+        if (outcome == read_outcome::no_memory) {
             return false;
         }
+
+        // gone and stale mean the index is behind the directory, the second pass re-indexes.
+        // broken means the entry is suspect now: find() skips it, so the second pass can only
+        // reach a different match
+        reindex = outcome == read_outcome::gone || outcome == read_outcome::stale;
     }
 
-    SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
-
-    if (read(it, state)) {
-        return true;
-    }
-
-    // the file was broken and removed, another match may still be there
-    refresh();
-
-    it = find(tokens, n_prefix_min, n_tokens_max);
-    if (it == entries.end()) {
-        return false;
-    }
-
-    return read(it, state);
+    return false;
 }
 
-bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
+server_prompt_cache_disk::read_outcome server_prompt_cache_disk::read(const std::string & name, server_prompt_cache_state & state) {
     server_prompt_cache_state res;
 
-    const std::string name = it->name;
-
-    in_use.insert(name);
-    struct in_use_guard {
-        std::set<std::string> & in_use;
-        const std::string & name;
-        ~in_use_guard() { in_use.erase(name); }
-    } in_use_guard { in_use, name };
-
     const int64_t t_start = ggml_time_us();
+
+    // the claim and the identity the index holds for the file are taken under one short lock:
+    // nothing else may erase the entry or change its size between the two. The bulk read then runs
+    // with the mutex released, no iterator crosses that boundary
+    size_t   size_indexed = 0;
+    size_t   n_tokens     = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        const auto it = std::find_if(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name; });
+        if (it == entries.end()) {
+            // erased or replaced between the selection in load() and the claim here
+            return read_outcome::gone;
+        }
+
+        size_indexed = it->size;
+        n_tokens     = it->tokens.size();
+
+        in_use[name]++;
+    }
+
+    // the name is referenced, not copied: a copy that threw here would leave the claim above
+    // held for the life of the process, and the janitor would never evict that file
+    struct in_use_guard {
+        server_prompt_cache_disk * self;
+        const std::string & name;
+        ~in_use_guard() {
+            std::lock_guard<std::mutex> lk(self->mutex);
+            const auto it = self->in_use.find(name);
+            if (it != self->in_use.end() && --(it->second) <= 0) {
+                self->in_use.erase(it);
+            }
+        }
+    } in_use_guard { this, name };
+
+    auto outcome = read_outcome::broken;
+    bool     is_crc = false;
+    std::string reason;
 
     try {
         std::ifstream in(dir / name, std::ios::binary);
         if (!in.is_open()) {
             SRV_TRC(" - '%s' is gone\n", name.c_str());
-            return false;
+            return read_outcome::gone;
         }
 
         server_prompt_cache_disk_entry cur;
         cur.name = name;
-        cur.size = it->size;
+        cur.size = size_indexed;
         const auto header = read_header(in, compat, params.has_mtmd, cur);
 
         res.prompt.tokens = std::move(cur.tokens);
@@ -728,31 +1032,63 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         if (size_checkpoints != header.size_checkpoints || crc_checkpoints != header.crc_checkpoints) {
             throw server_cache_disk_crc_error("crc mismatch in checkpoints");
         }
+
+        // the only path that produces ok: the file was read whole and every crc matched
+        outcome = read_outcome::ok;
+    } catch (const server_cache_disk_stale_error & e) {
+        // the index holds an old size, the file itself is a valid newer commit: another process
+        // replaced it while this replica was reading. Nothing is wrong with the file
+        outcome = read_outcome::stale;
+        reason  = e.what();
     } catch (const server_cache_disk_crc_error & e) {
-        SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-        stats.n_crc_errors++;
-        remove(it);
-        return false;
+        outcome = read_outcome::broken;
+        is_crc  = true;
+        reason  = e.what();
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", name.c_str(), e.what());
-        return false;
+        return read_outcome::no_memory;
     } catch (const std::exception & e) {
-        SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-        remove(it);
-        return false;
+        outcome = read_outcome::broken;
+        reason  = e.what();
     }
 
-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), name.c_str());
+    // the read path holds no directory lock, so it cannot unlink: a file another process is
+    // replacing could be removed here under a live writer. The matching entry is marked suspect
+    // instead, find() stops offering it and a writer reclaims the file at its next janitor pass
+    // a successful read skips this and falls through to the success path below
+    if (outcome != read_outcome::ok) {
+        std::lock_guard<std::mutex> lk(mutex);
 
-    stats.n_loads++;
-    stats.size_loaded += it->size;
-    stats.t_load      += ggml_time_us() - t_start;
+        if (outcome == read_outcome::stale) {
+            SRV_TRC("'%s': %s\n", name.c_str(), reason.c_str());
+        } else {
+            SRV_WRN("'%s': %s\n", name.c_str(), reason.c_str());
 
-    touch(it);
+            if (is_crc) {
+                stats.n_crc_errors++;
+            }
+
+            mark_suspect(name, size_indexed);
+        }
+
+        return outcome;
+    }
+
+    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", n_tokens, size_indexed / (1024.0 * 1024.0), name.c_str());
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        stats.n_loads++;
+        stats.size_loaded += size_indexed;
+        stats.t_load      += ggml_time_us() - t_start;
+
+        touch(name);
+    }
 
     state = std::move(res);
 
-    return true;
+    return read_outcome::ok;
 }
 
 void server_prompt_cache_disk::janitor(bool evict) {
@@ -766,6 +1102,11 @@ void server_prompt_cache_disk::janitor(bool evict) {
     // the in-memory index stands in for a directory scan, it is refreshed at the start of each batch
     std::vector<victim> victims_evict;
     std::vector<victim> victims_ttl;
+
+    // a file a read could not validate: the read path holds no directory lock so it only marks it,
+    // this pass reclaims it. Collected in both passes, or the early return below would skip a pass
+    // that has nothing else to do and the file would stay until the next eviction
+    std::vector<victim> victims_suspect;
 
     {
         std::lock_guard<std::mutex> lk(mutex);
@@ -799,18 +1140,27 @@ void server_prompt_cache_disk::janitor(bool evict) {
             const auto t_thold = fs::file_time_type::clock::now() - std::chrono::seconds(params.ttl_seconds);
 
             for (const auto & entry : entries) {
-                if (entry.t_used < t_thold) {
+                if (entry.t_used < t_thold && in_use.count(entry.name) == 0) {
                     victims_ttl.push_back({ entry.name, entry.size });
                 }
             }
         }
+
+        for (const auto & entry : entries) {
+            if (entry.suspect && in_use.count(entry.name) == 0) {
+                victims_suspect.push_back({ entry.name, entry.size });
+            }
+        }
     }
 
-    if (victims_evict.empty() && victims_ttl.empty()) {
+    if (victims_evict.empty() && victims_ttl.empty() && victims_suspect.empty()) {
         return;
     }
 
-    if (!lock.acquire([&] { return !stopping; })) {
+    // the guard closes the lock when this function returns, whatever the path out of it is
+    dir_lock_scope dir_lock(lock, [&] { return !stopping; });
+
+    if (!dir_lock.acquired()) {
         static bool warned = false;
         if (!warned) {
             warned = true;
@@ -828,6 +1178,7 @@ void server_prompt_cache_disk::janitor(bool evict) {
 
         victims_evict.clear();
         victims_ttl.clear();
+        victims_suspect.clear();
 
         size_t occupied = jobs_pending_size + writing_size;
         for (const auto & entry : entries) {
@@ -889,35 +1240,61 @@ void server_prompt_cache_disk::janitor(bool evict) {
             const auto t_thold = fs::file_time_type::clock::now() - std::chrono::seconds(params.ttl_seconds);
 
             for (const auto & entry : entries) {
-                if (entry.t_used < t_thold) {
+                if (entry.t_used < t_thold && in_use.count(entry.name) == 0) {
                     victims_ttl.push_back({ entry.name, entry.size });
                 }
             }
         }
-    }
 
-    for (const auto & v : victims_evict) {
-        fs::remove(dir / v.name, ec); // a concurrent eviction of the same file is benign
-    }
+        for (const auto & entry : entries) {
+            if (entry.suspect && in_use.count(entry.name) == 0) {
+                victims_suspect.push_back({ entry.name, entry.size });
+            }
+        }
 
-    for (const auto & v : victims_ttl) {
-        fs::remove(dir / v.name, ec);
-    }
+        // the removals run here, under the directory lock and the index mutex: the unlink and the
+        // index erase are one step, so no thread can see a file that is gone but still indexed,
+        // and no cooperating writer can replace a file between the revalidation and the unlink
+        size_t n_kept   = 0; // the indexed file is not there, replaced or gone, not ours to remove
+        size_t n_failed = 0;
 
-    lock.close();
+        for (const auto & v : victims_evict) {
+            switch (remove(v.name, file_identity{ v.size })) {
+                case remove_result::removed:      stats.n_evictions++; break;
+                case remove_result::absent:       break;
+                case remove_result::already_gone: break;
+                case remove_result::kept:         n_kept++;             break;
+                case remove_result::failed:       n_failed++;           break;
+            }
+        }
 
-    std::lock_guard<std::mutex> lk(mutex);
+        for (const auto & v : victims_ttl) {
+            switch (remove(v.name, file_identity{ v.size })) {
+                case remove_result::removed:      break;
+                case remove_result::already_gone: break;
+                case remove_result::absent:       break;
+                case remove_result::kept:         n_kept++;   break;
+                case remove_result::failed:       n_failed++; break;
+            }
+        }
 
-    for (const auto & v : victims_evict) {
-        entries.remove_if([&v](const auto & e) { return e.name == v.name; });
-    }
+        for (const auto & v : victims_suspect) {
+            SRV_TRC(" - reclaiming '%s' (size = %.3f MiB)\n", v.name.c_str(), v.size / (1024.0 * 1024.0));
 
-    for (const auto & v : victims_ttl) {
-        entries.remove_if([&v](const auto & e) { return e.name == v.name; });
-    }
+            switch (remove(v.name, file_identity{ v.size })) {
+                case remove_result::removed:      break;
+                case remove_result::already_gone: break;
+                case remove_result::absent:       break;
+                case remove_result::kept:         n_kept++;   break;
+                case remove_result::failed:       n_failed++; break;
+            }
+        }
 
-    if (!victims_evict.empty()) {
-        stats.n_evictions += victims_evict.size();
+        // one line per pass, a read-only directory would otherwise log every victim
+        if (n_failed > 0) {
+            SRV_WRN("the janitor could not remove %zu of %zu files\n", n_failed,
+                    victims_evict.size() + victims_ttl.size() + victims_suspect.size());
+        }
     }
 }
 
@@ -974,7 +1351,7 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
     {
         std::lock_guard<std::mutex> lk(mutex);
         for (const auto & e : entries) {
-            if (e.name == job.name && e.fp_valid && e.size == job.size_file
+            if (e.name == job.name && !e.suspect && e.fp_valid && e.size == job.size_file
                     && e.fp_tokens      == job.header.crc_tokens
                     && e.fp_main        == job.header.crc_main
                     && e.fp_drft        == job.header.crc_drft
@@ -1070,7 +1447,12 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
 
     // the directory lock is held only for the prefix dedup and the rename
     const int64_t t_lock0 = server_kv_trace() ? ggml_time_us() : 0;
-    if (!lock.acquire([&] { return !stopping; })) {
+
+    // the guard closes the lock on every path out of this function. release() below hands it over
+    // at the two points where it must be free, the janitor takes the same lock
+    dir_lock_scope dir_lock(lock, [&] { return !stopping; });
+
+    if (!dir_lock.acquired()) {
         static bool warned = false;
         if (!warned) {
             warned = true;
@@ -1083,29 +1465,35 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
         return write_outcome::retry;
     }
 
+    // the victims are collected by name under the mutex, no iterator leaves this block: the
+    // prefix scan is cheap, the removals below run with the mutex reacquired
+    std::vector<std::pair<std::string, size_t>> prefix_victims;
+
     {
         std::lock_guard<std::mutex> lk(mutex);
 
         // the saved prompt replaces the prompts that are its strict prefixes
-        for (auto it = entries.begin(); it != entries.end();) {
-            const size_t n_cur = it->tokens.size();
-            if (0 < n_cur && n_cur < job_tokens.size() && job_tokens.get_common_prefix(it->tokens) == n_cur) {
-                SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
-                it = remove(it);
-            } else {
-                ++it;
+        for (const auto & e : entries) {
+            const size_t n_cur = e.tokens.size();
+            if (0 < n_cur && n_cur < job_tokens.size() && job_tokens.get_common_prefix(e.tokens) == n_cur) {
+                SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, e.name.c_str());
+                prefix_victims.emplace_back(e.name, e.size);
             }
         }
     }
+
+    // the commit comes first: the state is visible before anything is removed, a rename that
+    // fails must not have dropped the prefix files. The cache mutex is free across it
+    fs::rename(path_tmp, path, ec);
 
     if (server_kv_trace()) {
         SRV_DBG("__KV_TRACE__ dir lock us=%lld\n", (long long) (ggml_time_us() - t_lock0));
     }
 
-    fs::rename(path_tmp, path, ec);
-    lock.close();
-
     if (ec) {
+        // the lock is released before the failure is reported, no caller has to wait for it
+        dir_lock.release();
+
         SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
         fs::remove(path_tmp, ec);
 
@@ -1113,6 +1501,30 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
         stats.n_writes_dropped++;
         return write_outcome::retry;
     }
+
+    // the directory lock is still held, so the size check inside remove() cannot be beaten by a
+    // cooperating writer: a victim replaced in the meantime is kept and only unindexed
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        size_t n_failed = 0;
+
+        for (const auto & v : prefix_victims) {
+            if (remove(v.first, file_identity{ v.second }) == remove_result::failed) {
+                n_failed++;
+            }
+        }
+
+        // one line per pass, as in the janitor: a read-only directory would otherwise log
+        // every victim
+        if (n_failed > 0) {
+            SRV_WRN("could not remove %zu of %zu obsolete prompts of '%s'\n", n_failed,
+                    prefix_victims.size(), job.name.c_str());
+        }
+    }
+
+    // the janitor takes the same lock, it must be free by now
+    dir_lock.release();
 
     // the state is committed, the eviction of the older entries is safe now
     janitor();
@@ -1211,20 +1623,38 @@ void server_prompt_cache_disk::writer_loop() {
                     continue;
                 }
 
-                // the batch is written idle_seconds after the oldest job was queued,
-                // sustained load must not starve the writer
-                if (params.idle_seconds > 0 && ggml_time_us() - jobs_pending.front().t_queued < int64_t(params.idle_seconds)*1000000) {
+                // the batch is written idle_seconds after the last activity that preceded the
+                // oldest job, sustained load must not starve the writer
+                const int64_t t_gate = jobs_pending.front().t_gate != 0 ?
+                        jobs_pending.front().t_gate : jobs_pending.front().t_queued;
+
+                if (params.idle_seconds > 0 && ggml_time_us() - t_gate < int64_t(params.idle_seconds)*1000000) {
                     continue;
                 }
             }
 
-            jobs.swap(jobs_pending);
-            jobs_pending_size = 0; // the swapped-out jobs are no longer pending
+            // only a slice of the queue is taken: the jobs behind it stay pending and keep their
+            // order, so the gate below still sees the oldest job of the queue
+            size_t n_sliced   = 0;
+            size_t slice_size = 0;
+
+            auto jt_slice_end = jobs_pending.begin();
+            while (jt_slice_end != jobs_pending.end() && n_sliced < WRITER_SLICE_MAX) {
+                slice_size += jt_slice_end->size_file;
+                n_sliced++;
+                ++jt_slice_end;
+            }
+
+            jobs.splice(jobs.end(), jobs_pending, jobs_pending.begin(), jt_slice_end);
+
             for (const auto & j : jobs) {
-                batch_size += j.size_file; // their tmp files occupy the disk while writing
                 names_writing.insert(j.name);
             }
-            writing_size += batch_size;
+
+            // the slice left the queue, its tmp files occupy the disk while writing
+            batch_size        = slice_size;
+            jobs_pending_size -= slice_size;
+            writing_size      += batch_size;
             n_writing++;
 
             if (server_kv_trace() && !jobs.empty()) {
@@ -1275,6 +1705,20 @@ void server_prompt_cache_disk::writer_loop() {
             }
         }
 
+        // the claims of the retried jobs are re-acquired before the lock: the budget takes a
+        // blocking flock on its table, holding the cache mutex across it would stall every
+        // reader and writer of this process
+        claim_list retry_claims(budget.get());
+
+        if (budget) {
+            retry_claims.reserve(retry_jobs.size());
+
+            for (const auto & jt : retry_jobs) {
+                const size_t job_mib = (jt->size_file + (1024ull*1024ull) - 1) / (1024ull*1024ull);
+                retry_claims.push(budget->try_acquire(job_mib));
+            }
+        }
+
         {
             std::lock_guard<std::mutex> lk(mutex);
             // it is the first unwritten job: the written ones leave names_writing, the
@@ -1282,15 +1726,15 @@ void server_prompt_cache_disk::writer_loop() {
             for (auto jt = jobs.begin(); jt != it; ++jt) {
                 names_writing.erase(jt->name);
             }
-            // a retried job goes back to the queue, its claim is re-acquired, a denied one is dropped
-            for (auto jt : retry_jobs) {
+            // a retried job goes back to the queue with the claim re-acquired above, a denied one
+            // is dropped
+            for (size_t i = 0; i < retry_jobs.size(); i++) {
+                auto jt = retry_jobs[i];
                 const auto prompt_hash = jt->prompt_hash;
                 bool dropped = false;
 
                 if (budget) {
-                    const size_t job_mib = (jt->size_file + (1024ull*1024ull) - 1) / (1024ull*1024ull);
-                    jt->budget_claim = budget->try_acquire(job_mib);
-                    dropped = jt->budget_claim.seq == 0;
+                    dropped = retry_claims.peek(i).seq == 0;
                 }
 
                 if (dropped) {
@@ -1298,9 +1742,19 @@ void server_prompt_cache_disk::writer_loop() {
                     if (write_dropped) {
                         write_dropped(prompt_hash);
                     }
+                    // the claim stays in the list, its destructor gives it back
                 } else {
                     jobs_pending_size += jt->size_file;
                     jobs_pending.push_front(std::move(*jt));
+
+                    // the claim changes hands only once the job is queued, and it is written into
+                    // the queued job and not into the moved-from one jt still points at: a push
+                    // that throws leaves the list the owner and its destructor gives the claim
+                    // back, a job has no releasing destructor of its own. take() cannot throw, so
+                    // there is no instant at which neither container owns the claim
+                    if (budget) {
+                        jobs_pending.front().budget_claim = retry_claims.take(i);
+                    }
                 }
 
                 jobs.erase(jt);
@@ -1459,7 +1913,7 @@ bool server_prompt_cache_disk::is_idle(int idle_seconds) const {
 bool server_prompt_cache_disk::is_committed(const server_tokens & tokens) const {
     std::lock_guard<std::mutex> lk(mutex);
     const std::string name = make_name(compat, tokens.get_hash());
-    return std::any_of(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name; });
+    return std::any_of(entries.begin(), entries.end(), [&name](const auto & e) { return e.name == name && !e.suspect; });
 }
 
 void server_prompt_cache_disk::drain() {

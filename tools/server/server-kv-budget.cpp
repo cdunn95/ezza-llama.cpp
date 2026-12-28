@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "server-common.h"
 
@@ -132,6 +133,11 @@ struct server_kv_budget::impl {
     bool blocked = false;      // the mechanism is inaccessible, fail closed
     bool flock_warned = false; // logged once, claims keep retrying
 
+    // serializes the threads of this process around the table. flock binds to the open file
+    // description, so two threads sharing lock_fd both "hold" it and the first one to unlock
+    // exposes the other one in the middle of its update
+    std::mutex mtx;
+
     std::atomic<uint64_t> next_seq{0};
 
     uint64_t effective_cap() const {
@@ -239,7 +245,7 @@ server_kv_budget::~server_kv_budget() {
     delete d;
 }
 
-void server_kv_budget::cleanup() {
+void server_kv_budget::cleanup_locked() {
 #if defined(__linux__)
     if (!d->ok || d->lock_fd < 0) {
         return;
@@ -259,6 +265,13 @@ void server_kv_budget::cleanup() {
     }
     flock(d->lock_fd, LOCK_UN);
 #else
+#endif
+}
+
+void server_kv_budget::cleanup() {
+#if defined(__linux__)
+    std::lock_guard<std::mutex> lk(d->mtx);
+    cleanup_locked();
 #endif
 }
 
@@ -285,7 +298,12 @@ server_kv_budget::claim server_kv_budget::try_acquire(size_t mib) {
     if (mib == 0) {
         return claim{0};
     }
-    cleanup();
+
+    // one critical section for the sweep, the lock and the table update: the flock alone does
+    // not exclude the sibling threads of this process
+    std::lock_guard<std::mutex> lk(d->mtx);
+
+    cleanup_locked();
     if (flock(d->lock_fd, LOCK_EX) != 0) {
         // fail closed for this claim, the next one retries the lock
         if (!d->flock_warned) {
@@ -336,6 +354,9 @@ void server_kv_budget::release(server_kv_budget::claim c) {
     if (!d->ok || d->lock_fd < 0) {
         return;
     }
+
+    std::lock_guard<std::mutex> lk(d->mtx);
+
     if (flock(d->lock_fd, LOCK_EX) != 0) {
         return;
     }

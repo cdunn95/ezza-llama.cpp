@@ -559,7 +559,16 @@ struct server_slot_stats {
 struct server_prompt_cache_disk_stats {
     uint64_t n_saves      = 0; // files written
     uint64_t n_loads      = 0; // files read
-    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+    // files unlinked to stay under the size limit. Counted only for a file the evict pass really
+    // unlinked: a victim absent from the index, already gone from disk when the unlink ran,
+    // replaced by another process, or failing to unlink is not counted, and neither is a removal
+    // from the TTL or the suspect pass.
+    //
+    // prompt_cache_disk_evictions_total CHANGED MEANING here. It used to count every file the evict
+    // pass selected, whether the unlink worked or not, so the same run now reports a LOWER number
+    // whenever any victim is absent, already gone, kept or fails. A dashboard, an alert threshold
+    // or a test carrying the old number reads a regression that is not one.
+    uint64_t n_evictions  = 0;
 
     uint64_t n_skips_lora       = 0;
     uint64_t n_skips_min_tokens = 0;

@@ -12,9 +12,11 @@
 // All children share one cap through a fixed-slot claim table on the cache
 // SSD, flock is the sole authority, MiB granularity. Mirrors server_kv_permit_pool.
 //
-// Fail-fast: try_acquire never blocks the inference thread, it returns an
-// invalid claim when the cumulative budget is exhausted and the caller drops
-// the job.
+// An exhausted cap fails at once: try_acquire returns an invalid claim and the
+// caller drops the job, it never waits for room. It does wait for the table
+// though, the claim is taken under a blocking flock, so a slow filesystem or a
+// replica holding the lock delays the call. Callers must not hold another lock
+// across it.
 //
 // The cap is router-owned: the router writes it (with a generation number)
 // through server_kv_budget_write_cap at registration/reload, children only
@@ -42,7 +44,8 @@ public:
         uint64_t seq = 0;
     };
 
-    // non-blocking: succeeds when the sum of live claims + mib <= total_mib.
+    // succeeds when the sum of live claims + mib <= total_mib, it blocks on the
+    // table lock described above.
     // Sweeps claims of dead processes first. Returns an invalid claim when
     // the budget is exhausted or mib == 0.
     claim try_acquire(size_t mib);
@@ -64,6 +67,9 @@ public:
 private:
     struct impl;
     impl * d;
+
+    // cleanup() with mtx held, try_acquire() runs it inside its own critical section
+    void cleanup_locked();
 
     uint64_t n_acquired_ = 0;
     uint64_t n_denied_   = 0;

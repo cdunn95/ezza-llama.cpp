@@ -32,11 +32,13 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <cerrno>
 #include <fcntl.h>
 #include <cstdio>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -406,12 +408,18 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("draft state", loaded.data.drft && *loaded.data.drft == *state.data.drft);
         t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
 
-        const auto & ckpt     = *loaded.prompt.checkpoints.front();
-        const auto & ckpt_ref = *state.prompt.checkpoints.front();
-        t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
-        t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
-        t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
-        t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+        // a load that did not happen leaves checkpoints empty and front() of an empty list is
+        // undefined: gate the read so the load that was expected and did not happen is reported
+        // as a failed assertion instead of dereferencing garbage
+        if (t.assert_true("a load was expected and did not happen, no checkpoint to read",
+                !loaded.prompt.checkpoints.empty())) {
+            const auto & ckpt     = *loaded.prompt.checkpoints.front();
+            const auto & ckpt_ref = *state.prompt.checkpoints.front();
+            t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
+            t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
+            t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
+            t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+        }
 
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
@@ -639,8 +647,14 @@ static void test_cache_disk_shared_ownership(testing & t) {
     t.assert_true("size intact", loaded.data.main && loaded.data.main->size() == 4096);
 
     bool bytes_ok = true;
-    for (const uint8_t b : *loaded.data.main) {
-        bytes_ok = bytes_ok && b == 9;
+    // a load that did not happen leaves data.main null and reading through it is undefined: gate
+    // the read so the load that was expected and did not happen is reported as a failed assertion
+    // instead of dereferencing a null pointer
+    if (t.assert_true("a load was expected and did not happen, no state to read",
+            loaded.data.main != nullptr)) {
+        for (const uint8_t b : *loaded.data.main) {
+            bytes_ok = bytes_ok && b == 9;
+        }
     }
     t.assert_true("bytes intact", bytes_ok);
 
@@ -5181,6 +5195,1036 @@ static void test_kv_permit_overlap_detector_selftest(testing & t) {
             "the detector did not record two overlapping holders"},
             kv_body_permit_overlap_detector_selftest, KV_FORK_TIMEOUT_MS);
 }
+
+//
+// Red-first regression, DEFECT 2: a stale index size makes a failed load unlink a valid file
+//
+// remove() unlinks dir / it->name with no identity check, and make_name() hashes the prompt only,
+// so two instances over one directory can leave an index entry whose size no longer matches the
+// file under that name:
+//
+//   1. a saves a small state and flushes it, the file lands under the name N
+//   2. b is constructed, its ctor refresh() indexes N at the small size
+//   3. a saves a larger state for the same prompt tokens: the dedup gate in write_job_to_disk()
+//      fails on e.size == job.size_file, so the new state is written to N.tmp and renamed over N
+//   4. b loads that prompt. find() hits on the RAM tokens, so the refresh at the top of load() is
+//      skipped, and read() copies the stale it->size into cur.size before read_header() computes
+//      the size the new header implies. The two differ and read_header() throws "invalid header"
+//   5. the generic catch in read() calls remove(it), which unlinks the fresh valid file
+//
+// The checks below do not depend on how the defect is fixed. They only require that a load which
+// could not use a file leaves that file in place, and that a third instance can still read it.
+// The return value of load() is deliberately not asserted: dropping the unlink and refreshing the
+// index before retrying are both valid fixes and they disagree on what load() should return.
+//
+static int kv_body_disk_stale_unlink_removes_valid_file(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-stale-unlink-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    // every state below carries the same token count and differs only in "last", so all of them
+    // map to the one file name and the prefix removal in write_job_to_disk() never fires
+    const size_t n_tok = 64;
+
+    struct entry_snap {
+        std::string name;
+        size_t      size = 0;
+    };
+
+    const auto snapshot = [](const server_prompt_cache_disk & d) {
+        std::vector<entry_snap> res;
+        for (const auto & e : d.get_entries()) {
+            res.push_back(entry_snap{ e.name, e.size });
+        }
+        return res;
+    };
+
+    const auto count_files = [&dir] () {
+        size_t n = 0;
+        for (const auto & de : fs::directory_iterator(dir)) {
+            if (de.path().extension() == ".cache") {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    kv_fork_stage(stage_fd, 1);
+
+    server_prompt_cache_disk disk_a(make_disk_params(dir, "0123456789abcdef", 0));
+
+    // a's writer runs on its own thread, so every mutation is flushed before the next instance
+    // reads the directory
+    if (!disk_a.save(make_cache_state(n_tok, 1, 1000))) {
+        fs::remove_all(dir);
+        return 1;
+    }
+    disk_a.flush();
+
+    kv_fork_stage(stage_fd, 2);
+
+    // b indexes the file while it is still the small one
+    server_prompt_cache_disk disk_b(make_disk_params(dir, "0123456789abcdef", 0));
+
+    kv_fork_stage(stage_fd, 3);
+
+    // a replaces the same name with a larger state for the same tokens
+    if (!disk_a.save(make_cache_state(n_tok, 1, 40000))) {
+        fs::remove_all(dir);
+        return 2;
+    }
+    disk_a.flush();
+
+    const std::vector<entry_snap> snap_a = snapshot(disk_a);
+    const std::vector<entry_snap> snap_b = snapshot(disk_b);
+
+    if (snap_a.size() != (size_t) 1 || snap_b.size() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    std::error_code ec;
+    const size_t real = fs::file_size(dir / snap_b[0].name, ec);
+    if (ec) {
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    // the precondition of the defect: b's index disagrees with the file, a's does not
+    if (snap_a[0].name != snap_b[0].name || snap_a[0].size != real || snap_b[0].size == real) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    const std::string name  = snap_b[0].name;
+    const size_t      stale = snap_b[0].size;
+
+    kv_fork_stage(stage_fd, 6);
+
+    // the load hits the index, skips the refresh and reads the file with the stale size
+    const auto state = make_cache_state(n_tok, 1, 40000);
+    server_prompt_cache_state loaded;
+    const bool hit = disk_b.load(state.prompt.tokens, 0, 100000, loaded);
+
+    fprintf(stderr, "[kv_disk_stale_unlink] name = %s, b indexed %llu bytes, file is %llu bytes, "
+            "load = %d, cache files left = %zu\n", name.c_str(),
+            (unsigned long long) stale, (unsigned long long) real, (int) hit, count_files());
+
+    // a load that could not use the file must not delete it
+    if (!fs::exists(dir / name)) {
+        fs::remove_all(dir);
+        return 6;
+    }
+
+    if (count_files() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 7;
+    }
+
+    // and a third instance must still restore from it: this is what a running server loses when
+    // the file is gone
+    server_prompt_cache_disk disk_c(make_disk_params(dir, "0123456789abcdef", 0));
+
+    if (disk_c.get_entries().size() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 8;
+    }
+
+    server_prompt_cache_state loaded_c;
+    if (!disk_c.load(state.prompt.tokens, 0, 100000, loaded_c)) {
+        fs::remove_all(dir);
+        return 9;
+    }
+
+    if (loaded_c.prompt.tokens.get_common_prefix(state.prompt.tokens) != n_tok
+            || !loaded_c.data.main || loaded_c.data.main->size() != (size_t) 40000) {
+        fs::remove_all(dir);
+        return 10;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_stale_unlink_removes_valid_file(testing & t) {
+    kv_fork_check(t, "disk_stale_unlink_removes_valid_file", {
+            "the small state was not saved",
+            "the larger state was not saved",
+            "the two instances did not both index exactly one entry",
+            "the cache file could not be sized",
+            "the stale index precondition did not hold, b and the file agree",
+            "the failed load deleted the valid cache file",
+            "the directory no longer holds exactly one cache file",
+            "a fresh instance did not see the surviving file",
+            "a fresh instance could not load the surviving file",
+            "the state a fresh instance loaded is not the one that was saved"},
+            kv_body_disk_stale_unlink_removes_valid_file, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// Red-first regression, DEFECT 3: the dedup gate decides from the index, not from the file
+//
+// The gate in write_job_to_disk() skips a write when the index holds an entry of the same name and
+// the same size whose fingerprints match the job, and refresh() copies those fingerprints from the
+// previous scan on a name and size match without reading the file. A second replica that commits
+// different content under the same name and the same size is then invisible to the first one:
+//
+//   1. a saves the state A for a prompt and flushes it, the file lands under the name N holding A
+//   2. b, a second instance over the same directory, indexes N while it holds A and then saves the
+//      state B: the same tokens, so the same name, and the same payload size, so the same file
+//      size, only the bytes of the main section differ. b's gate compares against the crc_main of
+//      A, which differs, so B is written and N now holds B
+//   3. a saves A again. The writer refreshes the index before the gate, refresh() finds the entry
+//      of N by name and size and inherits the fingerprints of A without reading the file, and the
+//      gate matches on every field it compares, so the write is skipped and N keeps holding B
+//
+// The checks read the file itself and never go through load(): what the gate decides must not
+// depend on how a reader interprets the file, and the read path is not part of this defect. The
+// write counters are reported but not asserted, a correct fix may take any route as long as the
+// file ends up holding the state the caller saved last.
+//
+static int kv_body_disk_dedup_gate_ignores_replaced_file(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-dedup-replace-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat   = "0123456789abcdef";
+    const size_t      n_tok     = 64;
+    const size_t      size_main = 1000;
+
+    // the two states differ only in the bytes of the main section: the same tokens map to the one
+    // file name and the one payload size maps to the one file size
+    const auto make_state = [n_tok, size_main] (uint8_t fill) {
+        auto res = make_cache_state(n_tok, 1, size_main);
+        res.data.main = std::make_shared<common_state_data>(size_main, fill);
+        return res;
+    };
+
+    struct sections {
+        server_cache_disk_header header;
+        std::vector<uint8_t>     tokens;
+        std::vector<uint8_t>     main;
+        std::vector<uint8_t>     drft;
+        bool                     ok = false;
+    };
+
+    // reads the file the way the writer laid it out: header, tokens, state, draft state
+    const auto read_sections = [&dir] (const std::string & name) {
+        sections res;
+
+        std::ifstream in(dir / name, std::ios::binary);
+        if (!in.is_open()) {
+            return res;
+        }
+
+        in.read((char *) &res.header, sizeof(res.header));
+        if (!in || res.header.magic != server_cache_disk_header().magic
+                || res.header.version != server_cache_disk_header().version) {
+            return res;
+        }
+
+        const auto take = [&in] (std::vector<uint8_t> & dst, uint64_t size) {
+            dst.assign((size_t) size, 0);
+            in.read((char *) dst.data(), dst.size());
+        };
+
+        take(res.tokens, res.header.size_tokens);
+        take(res.main,   res.header.size_main);
+        take(res.drft,   res.header.size_drft);
+        res.ok = (bool) in;
+
+        return res;
+    };
+
+    // crc-32 over one section, the value the writer stores in the header
+    const auto crc32 = [] (const void * data, size_t len) {
+        const uint8_t * p   = (const uint8_t *) data;
+        uint32_t        crc = 0xffffffffu;
+
+        for (size_t i = 0; i < len; i++) {
+            crc ^= p[i];
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+            }
+        }
+
+        return ~crc;
+    };
+
+    const auto count_files = [&dir] () {
+        size_t n = 0;
+        for (const auto & de : fs::directory_iterator(dir)) {
+            if (de.path().extension() == ".cache") {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    // the helper is checked against the published value first, so a crc mismatch below cannot be
+    // blamed on the helper
+    if (crc32("123456789", 9) != 0xcbf43926u) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    kv_fork_stage(stage_fd, 1);
+
+    server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+
+    auto state_a = make_state(1);
+
+    if (!disk_a.save(state_a)) {
+        fs::remove_all(dir);
+        return 2;
+    }
+    disk_a.flush();
+
+    if (count_files() != (size_t) 1 || disk_a.get_entries().size() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    const std::string name = disk_a.get_entries().front().name;
+    const sections    sec_a = read_sections(name);
+
+    std::error_code ec;
+    const size_t    size_a = fs::file_size(dir / name, ec);
+
+    const std::vector<uint8_t> payload_a(state_a.data.main->begin(), state_a.data.main->end());
+
+    if (ec || size_a == 0 || !sec_a.ok || sec_a.main != payload_a) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    // b indexes the file while it holds A, then commits B under the same name and the same size
+    server_prompt_cache_disk disk_b(make_disk_params(dir, compat, 0));
+
+    auto state_b = make_state(0xa5);
+
+    if (!disk_b.save(state_b)) {
+        fs::remove_all(dir);
+        return 4;
+    }
+    disk_b.flush();
+
+    if (count_files() != (size_t) 1 || disk_b.get_entries().size() != (size_t) 1
+            || disk_b.get_entries().front().name != name) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    const size_t size_b = fs::file_size(dir / name, ec);
+
+    if (ec || size_b != size_a) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    const sections sec_b = read_sections(name);
+
+    if (!sec_b.ok) {
+        fs::remove_all(dir);
+        return 6;
+    }
+
+    const std::vector<uint8_t> payload_b(state_b.data.main->begin(), state_b.data.main->end());
+
+    // the replacement differs from A only in the main section, everything the tokens and the
+    // checkpoints hash to is the same
+    if (sec_b.tokens != sec_a.tokens || sec_b.header.size_tokens != sec_a.header.size_tokens
+            || sec_b.header.crc_tokens != sec_a.header.crc_tokens
+            || sec_b.header.crc_checkpoints != sec_a.header.crc_checkpoints
+            || sec_b.main == payload_a) {
+        fs::remove_all(dir);
+        return 7;
+    }
+
+    if (sec_b.main != payload_b) {
+        fs::remove_all(dir);
+        return 8;
+    }
+
+    // the header of the replacement is self consistent, scanning it cannot fail on a crc
+    if (crc32(sec_b.tokens.data(), sec_b.tokens.size()) != sec_b.header.crc_tokens
+            || crc32(sec_b.main.data(), sec_b.main.size()) != sec_b.header.crc_main
+            || crc32(sec_b.drft.data(), sec_b.drft.size()) != sec_b.header.crc_drft) {
+        fs::remove_all(dir);
+        return 9;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // a saves the state it already has, the gate decides from the index and not from the file
+    if (!disk_a.save(state_a)) {
+        fs::remove_all(dir);
+        return 10;
+    }
+    disk_a.flush();
+
+    const sections sec_c = read_sections(name);
+
+    fprintf(stderr, "[kv_disk_dedup_gate] name = %s, saves = %llu, dedup = %llu, file holds a = %d\n",
+            name.c_str(), (unsigned long long) disk_a.get_stats().n_saves,
+            (unsigned long long) disk_a.get_stats().n_writes_dedup,
+            (int) (sec_c.ok && sec_c.main == payload_a));
+
+    // the file must hold the state the caller saved last
+    if (!sec_c.ok || sec_c.main != payload_a) {
+        fs::remove_all(dir);
+        return 11;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_dedup_gate_ignores_replaced_file(testing & t) {
+    kv_fork_check(t, "disk_dedup_gate_ignores_replaced_file", {
+            "the crc helper does not match the published value",
+            "the state a saved was not accepted",
+            "the first save did not leave one readable file holding the state a saved",
+            "the state b saved was not accepted",
+            "the replacement did not land under the same name and the same size",
+            "the replacement file could not be read back",
+            "the replacement differs from the original outside the main section",
+            "the replacement file does not hold the state b saved",
+            "the header of the replacement does not match the bytes in the file",
+            "the re-save was dropped before it reached the writer",
+            "the re-saved state was deduplicated away, the file still holds the replaced content"},
+            kv_body_disk_dedup_gate_ignores_replaced_file, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// Measurement, DEFECT 1: load() holds the instance mutex across the whole read
+//
+// load() takes std::lock_guard<std::mutex> lk(mutex) as its first statement and never releases it
+// early, so read() runs entirely under that lock: open, header validation, two bulk allocations,
+// two bulk read_bytes_crc passes and the checkpoint loop. has_better() takes the same lock. N
+// concurrent restores on one instance therefore cannot overlap, and a restore of a large state
+// blocks every other reader and every has_better() caller for its whole duration.
+//
+// Documented gap: this test does NOT fail at HEAD and no assertion in it can. The defect is a
+// latency property, not a correctness violation: every load still returns the right state. A
+// red-first check would have to compare the concurrent wall clock against a threshold, and a
+// threshold measured on a shared machine is flaky in the way the test constraints forbid. The
+// alternative, a hook that observes two reads inside read() at the same time, needs the mutex
+// exposed or a callback in the read path, which is a production change and is reported as a
+// blocker rather than made here.
+//
+// What the test does provide:
+//   - the restore latency numbers, printed from the forked child on stderr
+//   - an enforced bound: the fork fixture kills the child after KV_FORK_TIMEOUT_MS
+//   - the integrity invariants that must hold before and after any change to the read path
+//
+static int kv_body_disk_restore_serialization(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-restore-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const size_t n_loaders = 6;
+    const size_t n_tok     = 64;
+    const size_t size_main = 8ull * 1024ull * 1024ull;
+    const int    n_single  = 5;
+
+    // the payloads stay small enough that the whole set stays in the page cache, so what is
+    // measured is the read path under the mutex and not the disk
+    const auto median = [](std::vector<double> v) {
+        if (v.empty()) {
+            return 0.0;
+        }
+        const size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        if (v.size() % 2 != 0) {
+            return v[mid];
+        }
+        return 0.5 * ((double) v[mid] + (double) *std::max_element(v.begin(), v.begin() + mid));
+    };
+
+    server_prompt_cache_disk disk(make_disk_params(dir, "0123456789abcdef", 0));
+
+    kv_fork_stage(stage_fd, 1);
+
+    std::vector<server_prompt_cache_state> states;
+    for (size_t i = 0; i < n_loaders; i++) {
+        auto st = make_cache_state(n_tok, (llama_token) (200 + (int) i), size_main);
+        if (!disk.save(st)) {
+            fs::remove_all(dir);
+            return 1;
+        }
+        states.push_back(std::move(st));
+    }
+    disk.flush();
+
+    if (disk.get_entries().size() != n_loaders) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    // one restore at a time, the files were just written so they are already cached
+    std::vector<double>  single;
+    server_prompt_cache_state loaded;
+    for (int r = 0; r < n_single; r++) {
+        const size_t   i  = (size_t) r % n_loaders;
+        const uint64_t t0 = kv_now_us();
+        if (!disk.load(states[i].prompt.tokens, 0, 100000, loaded)) {
+            fs::remove_all(dir);
+            return 3;
+        }
+        single.push_back((double) (kv_now_us() - t0) / 1000.0);
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // n_loaders restores at once on the one instance, released together so they all arrive at the
+    // mutex within microseconds of each other
+    std::atomic<bool>      go{false};
+    std::vector<double>    lat(n_loaders, 0.0);
+    std::vector<uint64_t>  t_start(n_loaders, 0);
+    std::vector<uint64_t>  t_end(n_loaders, 0);
+    // not std::vector<bool>: its bits are packed, so six threads writing their own index would
+    // race on the same word
+    std::vector<int>       ok(n_loaders, 0);
+    std::vector<long long> prefix(n_loaders, -1);
+    std::vector<size_t>    main_size(n_loaders, 0);
+
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < n_loaders; i++) {
+        threads.emplace_back([&, i] {
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+
+            const uint64_t t0 = kv_now_us();
+            server_prompt_cache_state out;
+            const bool hit = disk.load(states[i].prompt.tokens, 0, 100000, out);
+            const uint64_t t1 = kv_now_us();
+
+            t_start[i] = t0;
+            t_end[i]   = t1;
+            ok[i]      = hit ? 1 : 0;
+            lat[i]     = (double) (t1 - t0) / 1000.0;
+
+            if (hit) {
+                prefix[i]    = (long long) out.prompt.tokens.get_common_prefix(states[i].prompt.tokens);
+                main_size[i] = out.data.main ? out.data.main->size() : 0;
+            }
+        });
+    }
+
+    go.store(true);
+    for (auto & th : threads) {
+        th.join();
+    }
+
+    const double wall_ms    = (double) (*std::max_element(t_end.begin(), t_end.end())
+                                     - *std::min_element(t_start.begin(), t_start.end())) / 1000.0;
+    const double single_med = median(single);
+    const double ratio      = single_med > 0.0 ? wall_ms / single_med : 0.0;
+
+    kv_fork_stage(stage_fd, 4);
+
+    for (size_t i = 0; i < n_loaders; i++) {
+        if (ok[i] != 1 || prefix[i] != (long long) n_tok || main_size[i] != size_main) {
+            fs::remove_all(dir);
+            return 4;
+        }
+    }
+
+    // the child inherits a copy of the parent's stdout buffer, so the numbers go to stderr
+    fprintf(stderr, "[kv_disk_restore_serialization] %zu restores of %llu MiB main each, %zu tokens\n",
+            n_loaders, (unsigned long long) (size_main / (1024ull * 1024ull)), n_tok);
+    fprintf(stderr, "[kv_disk_restore_serialization] single restore: median = %.3f ms, min = %.3f ms, "
+            "max = %.3f ms, trials = %d\n", single_med,
+            single.empty() ? 0.0 : (double) *std::min_element(single.begin(), single.end()),
+            single.empty() ? 0.0 : (double) *std::max_element(single.begin(), single.end()), n_single);
+
+    double sum_lat = 0.0;
+    for (const double v : lat) {
+        sum_lat += v;
+    }
+    fprintf(stderr, "[kv_disk_restore_serialization] concurrent batch: wall = %.3f ms, "
+            "sum of the %zu latencies = %.3f ms, wall / single median = %.2fx\n",
+            wall_ms, n_loaders, sum_lat, ratio);
+
+    for (size_t i = 0; i < n_loaders; i++) {
+        fprintf(stderr, "[kv_disk_restore_serialization]   loader %zu: %.3f ms, prefix %lld, main %zu\n",
+                i, lat[i], prefix[i], main_size[i]);
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_restore_serialization(testing & t) {
+    kv_fork_check(t, "disk_restore_serialization", {
+            "a state was not saved to the isolated directory",
+            "the instance did not index every saved state",
+            "a single restore failed",
+            "a concurrent restore returned the wrong state"},
+            kv_body_disk_restore_serialization, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// common_file_lock: one instance held by two threads at once
+//
+
+// Red-first regression: acquire() does not cover the caller's critical section
+//
+// acquire() takes a function-scope lock_guard, so the mutex covers the directory creation and the
+// retry poll and is destroyed when acquire() returns. try_lock() opens the file only while fd < 0,
+// so a second acquire() on the same instance reuses the first descriptor, and a flock() lock
+// belongs to the open file description rather than to the thread: re-locking a descriptor the
+// process already holds succeeds instead of conflicting.
+//
+//   1. a acquires, the descriptor is opened and flock(LOCK_EX) succeeds
+//   2. b acquires on the same instance, fd is already >= 0 so nothing is reopened, and the flock
+//      on the descriptor a already holds returns at once
+//   3. both threads believe they hold the lock exclusively
+//
+// The check below does not depend on how the defect is fixed. It only requires that the number of
+// threads inside the lock never exceeds one, which holds whether a fix makes b refuse, makes b
+// wait for a, or gives b a descriptor of its own. What b's acquire() returns is printed rather
+// than asserted: every plausible fix disagrees about it, and asserting the current answer would
+// make the test fail once the defect is gone.
+//
+static int kv_body_lock_same_object_double_hold(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-lock-double-hold-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    // one instance for both threads, this is the shape the disk cache writer threads use: the
+    // header states that the writers of one cache share a single instance
+    common_file_lock lock((dir / ".lock").string());
+
+    std::atomic<int>  inside     { 0 };
+    std::atomic<int>  max_inside { 0 };
+    std::atomic<bool> a_acquired { false };
+    std::atomic<bool> a_release  { false };
+    std::atomic<bool> b_returned { false };
+    std::atomic<int>  b_ret      { -1 };
+
+    const auto note_max = [&max_inside] (int now) {
+        int prev = max_inside.load();
+        while (now > prev && !max_inside.compare_exchange_weak(prev, now)) {}
+    };
+
+    std::thread th_a([&] {
+        if (!lock.acquire()) {
+            return;
+        }
+        // counted before the flag is raised, so main cannot spawn b before a is inside
+        note_max(inside.fetch_add(1) + 1);
+        a_acquired.store(true);
+
+        // held until the main thread has read what b did, so b always runs inside a's hold
+        (void) kv_wait_for([&] { return a_release.load(); }, 10000);
+
+        inside.fetch_sub(1);
+        lock.close();
+    });
+
+    kv_fork_stage(stage_fd, 1);
+
+    if (!kv_wait_for([&] { return a_acquired.load(); }, 5000)) {
+        // a never took the lock, nothing below would prove anything, but still unwind cleanly
+        a_release.store(true);
+        th_a.join();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    // acquire() polls keep_waiting before each retry, so a fix that makes b wait for a is bounded
+    // here instead of holding the instance mutex forever and deadlocking against a's close().
+    // At HEAD b succeeds on the first try_lock() and the predicate is never polled
+    const auto b_wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto b_give_up  = [b_wait_end] { return std::chrono::steady_clock::now() < b_wait_end; };
+
+    std::thread th_b([&] {
+        const bool got = lock.acquire(b_give_up);
+        b_ret.store(got ? 1 : 0);
+        if (got) {
+            note_max(inside.fetch_add(1) + 1);
+            inside.fetch_sub(1);
+            lock.close();
+        }
+        // set last: main waits on this before releasing a, so the count below has already been
+        // taken and a is still inside when it is. Raising it earlier would let a leave first and
+        // the count would never reach two, turning a real double hold into a false pass
+        b_returned.store(true);
+    });
+
+    kv_fork_stage(stage_fd, 2);
+
+    // bounded and not asserted: a fix in which b waits for a leaves this unset until a is
+    // released below, which is the correct behaviour rather than a failure
+    (void) kv_wait_for([&] { return b_returned.load(); }, 2000);
+
+    // released before the joins either way: if b is still waiting for a this is what lets it
+    // finish, and a join without it would hang until the fork bound fires
+    a_release.store(true);
+
+    kv_fork_stage(stage_fd, 3);
+
+    th_a.join();
+    th_b.join();
+
+    fprintf(stderr, "[kv_lock_double_hold] b acquire() returned %s, most threads inside at once = %d\n",
+            b_ret.load() == 1 ? "true" : (b_ret.load() == 0 ? "false" : "never returned"),
+            max_inside.load());
+
+    if (max_inside.load() > 1) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_lock_same_object_double_hold(testing & t) {
+    kv_fork_check(t, "lock_same_object_double_hold", {
+            "a could not acquire the lock, so the test proved nothing",
+            "more than one thread held the lock at the same time"},
+            kv_body_lock_same_object_double_hold, KV_FORK_TIMEOUT_MS);
+}
+
+// Red-first regression: the premature release crosses a process boundary
+//
+// close() does flock(LOCK_UN) and ::close(fd) on the descriptor the instance holds. Because a
+// second acquire() on the same instance reuses that descriptor instead of opening its own, b's
+// close() unlocks and closes the file while a is still inside, so the exclusion stops holding for
+// every other process.
+//
+// The probe is a separate process on purpose: that is the only way to see the release cross the
+// boundary, since inside this process the lock object still looks held. It runs one non-blocking
+// flock() and exits, so it cannot block, and the fork bound covers the waitpid below it.
+//
+static int kv_body_lock_premature_unlock_crosses_process(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-lock-unlock-boundary-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string lock_path = (dir / ".lock").string();
+
+    common_file_lock lock(lock_path);
+
+    std::atomic<bool> a_acquired { false };
+    std::atomic<bool> a_release  { false };
+    std::atomic<bool> b_returned { false };
+    std::atomic<int>  b_ret      { -1 };
+
+    std::thread th_a([&] {
+        if (!lock.acquire()) {
+            return;
+        }
+        a_acquired.store(true);
+        (void) kv_wait_for([&] { return a_release.load(); }, 10000);
+        lock.close();
+    });
+
+    kv_fork_stage(stage_fd, 1);
+
+    if (!kv_wait_for([&] { return a_acquired.load(); }, 5000)) {
+        a_release.store(true);
+        th_a.join();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    // bounded the same way as in the test above: a fix that makes b wait for a must not hold the
+    // instance mutex forever, or a's close() below would block behind it
+    const auto b_wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto b_give_up  = [b_wait_end] { return std::chrono::steady_clock::now() < b_wait_end; };
+
+    std::thread th_b([&] {
+        const bool got = lock.acquire(b_give_up);
+        b_ret.store(got ? 1 : 0);
+        if (got) {
+            lock.close();
+        }
+        // set after the close: the probe must not run until the release has happened, or a
+        // correct lock would look like it excluded the probe and the test would pass at HEAD
+        b_returned.store(true);
+    });
+
+    kv_fork_stage(stage_fd, 2);
+
+    // bounded and not asserted: a fix in which b waits for a leaves this unset until a is
+    // released below
+    (void) kv_wait_for([&] { return b_returned.load(); }, 2000);
+
+    // the probe runs while a is still inside, which is the whole point: a correct lock still
+    // excludes everybody else here
+    kv_fork_stage(stage_fd, 3);
+
+    int probe = -1;
+
+    const pid_t pid = fork();
+    if (pid == 0) {
+        // a fresh descriptor: the lock belongs to the open file description, so this is exactly
+        // what another server process does to the same path
+        const int fd = open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            _exit(2);
+        }
+        const int rc  = flock(fd, LOCK_EX | LOCK_NB);
+        const int err = errno;
+        close(fd);
+        if (rc == 0) {
+            _exit(1); // took the lock while a held it
+        }
+        _exit(err == EWOULDBLOCK || err == EAGAIN ? 0 : 3);
+    }
+
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        probe = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
+    a_release.store(true);
+
+    kv_fork_stage(stage_fd, 4);
+
+    th_a.join();
+    th_b.join();
+
+    fprintf(stderr, "[kv_lock_unlock_boundary] b acquire() returned %s, probe exit = %d\n",
+            b_ret.load() == 1 ? "true" : (b_ret.load() == 0 ? "false" : "never returned"), probe);
+
+    if (probe != 0 && probe != 1) {
+        // could not run, or the filesystem refused flock: inconclusive rather than a pass
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    if (probe == 1) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_lock_premature_unlock_crosses_process(testing & t) {
+    kv_fork_check(t, "lock_premature_unlock_crosses_process", {
+            "a could not acquire the lock, so the test proved nothing",
+            "the probe process could not run, or the filesystem refused flock",
+            "another process took the lock while a still held it"},
+            kv_body_lock_premature_unlock_crosses_process, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// common_file_lock: cross-process exclusion after the handoff
+//
+// The two tests above stop at the moment a still holds the lock. This one continues past it and
+// asks what b holds once a is out, which is the only point at which a fix can be told from the
+// defect. A fix that takes the directory flock first and the hold mutex second also serializes b
+// behind a and also passes those two, but when a closes it does flock(LOCK_UN) and ::close(fd) on
+// the descriptor the instance shares, so b ends up inside its critical section holding nothing.
+//
+//   1. a acquires the one instance and stays inside
+//   2. b calls acquire() on the same instance. At HEAD try_lock() sees fd >= 0, re-flocks the
+//      descriptor a already holds and returns at once, so b is inside while a is still inside
+//   3. a closes. Its flock(LOCK_UN) and ::close(fd) release the only real lock there is
+//   4. while b is still inside, a child process opens the path fresh and takes one non-blocking
+//      flock()
+//
+// Step 4 is the whole test. A probe taken while a is inside is denied under every implementation,
+// correct or not, because a legitimately holds the flock there. Only once a is out can the probe
+// tell a hold that b's acquire() produced from one that a's close() destroyed.
+//
+// The waits are bounded rather than timed. a waits for b's acquire() to have returned, so it cannot
+// close before b is inside; main waits for a_closed before probing, so the probe cannot run while
+// a still holds. Under a fix where b waits for a the first of those runs out, and a's close() is
+// what lets b in.
+//
+// This is red at HEAD, but not because b fails to wait: b does not wait, and the probe then takes
+// the lock that nobody holds any more.
+//
+// What a green here does and does not mean
+//
+// A green says one thing: once a has closed and while b is still inside, a process that opens the
+// path fresh cannot take the lock. That is one process being excluded, observed at one moment, by
+// one implementation.
+//
+// It does not say that every implementation reaching green provides exclusive exclusion. Two
+// counter-examples reach green without it:
+//
+//   - a shared lock. A LOCK_SH held by b also denies the exclusive probe above, since an exclusive
+//     request conflicts with a shared one, while two processes holding LOCK_SH do not exclude each
+//     other at all. The probe cannot tell those apart.
+//
+//   - a close() that does not release. If a's close() left the lock held rather than dropping it,
+//     the probe would still be denied while b is inside, and the test would pass because a still
+//     holds the lock rather than because b does.
+//
+// Neither counter-example is what the check above is written to catch, and neither is a plausible
+// reading of this class. The check targets the defect described above, where a's close() drops the
+// only real lock and b is left holding nothing. A green is not a proof that exclusion holds under
+// every mechanism, and should not be read as one.
+//
+static int kv_body_lock_handoff_preserves_cross_process_exclusion(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-lock-handoff-exclusion-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string lock_path = (dir / ".lock").string();
+
+    // one instance for both threads, the shape the disk cache writer threads use
+    common_file_lock lock(lock_path);
+
+    std::atomic<bool> a_acquired { false };
+    std::atomic<bool> a_closed   { false };
+    std::atomic<bool> b_inside   { false };
+    std::atomic<bool> probe_done { false };
+    std::atomic<int>  b_ret      { -1 };
+
+    std::thread th_a([&] {
+        if (!lock.acquire()) {
+            return;
+        }
+        a_acquired.store(true);
+
+        // a leaves once b's acquire() has returned, so that a is never out before b is in. Under a
+        // fix where b waits for a this runs out and a's close() below is what lets b in; waiting
+        // for the main thread instead would deadlock the two against each other
+        (void) kv_wait_for([&] { return b_ret.load() != -1; }, 1000);
+
+        lock.close();
+        a_closed.store(true);
+    });
+
+    kv_fork_stage(stage_fd, 1);
+
+    if (!kv_wait_for([&] { return a_acquired.load(); }, 5000)) {
+        // b is not running yet, so only a has to be unwound
+        th_a.join();
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    // bounded like the tests above: a fix that makes b poll must not hold the instance mutex
+    // forever, or a's close() would block behind it
+    const auto b_wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto b_give_up  = [b_wait_end] { return std::chrono::steady_clock::now() < b_wait_end; };
+
+    std::thread th_b([&] {
+        const bool got = lock.acquire(b_give_up);
+        b_ret.store(got ? 1 : 0);
+
+        if (got) {
+            // b stays inside until the probe has run, so the probe sees the hold that b's own
+            // acquire() produced and not one that has already been released
+            b_inside.store(true);
+            (void) kv_wait_for([&] { return probe_done.load(); }, 8000);
+            lock.close();
+        }
+    });
+
+    kv_fork_stage(stage_fd, 2);
+
+    if (!kv_wait_for([&] { return b_inside.load(); }, 6000)) {
+        probe_done.store(true);
+        th_a.join();
+        th_b.join();
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    // the probe must not run while a is inside: there the lock is held by a under every
+    // implementation, so the probe could not tell a real hold from a's
+    if (!kv_wait_for([&] { return a_closed.load(); }, 5000)) {
+        probe_done.store(true);
+        th_a.join();
+        th_b.join();
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    int probe = -1;
+
+    const pid_t pid = fork();
+    if (pid == 0) {
+        // a fresh descriptor, not the inherited one: the lock belongs to the open file
+        // description, so this is what another server process does to the same path
+        const int fd = open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            _exit(2);
+        }
+        const int rc  = flock(fd, LOCK_EX | LOCK_NB);
+        const int err = errno;
+        close(fd);
+        if (rc == 0) {
+            _exit(1); // took the lock while b was inside
+        }
+        _exit(err == EWOULDBLOCK || err == EAGAIN ? 0 : 3);
+    }
+
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        probe = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
+    // released before the joins either way: b is inside until this is set, and a join without it
+    // would hang until the fork bound fires
+    probe_done.store(true);
+
+    kv_fork_stage(stage_fd, 4);
+
+    th_a.join();
+    th_b.join();
+
+    fprintf(stderr, "[kv_lock_handoff_exclusion] b acquire() returned %s, probe exit = %d\n",
+            b_ret.load() == 1 ? "true" : (b_ret.load() == 0 ? "false" : "never returned"), probe);
+
+    if (probe != 0 && probe != 1) {
+        // could not run, or the filesystem refused flock: inconclusive rather than a pass
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    if (probe == 1) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_lock_handoff_preserves_cross_process_exclusion(testing & t) {
+    kv_fork_check(t, "lock_handoff_preserves_cross_process_exclusion", {
+            "a could not acquire the lock, so the test proved nothing",
+            "b never entered its critical section, so the handoff could not be observed",
+            "a had not released the lock before the probe ran",
+            "the probe process could not run, or the filesystem refused flock",
+            "the probe took the lock while b was inside, b's hold does not exclude other processes"},
+            kv_body_lock_handoff_preserves_cross_process_exclusion, KV_FORK_TIMEOUT_MS);
+}
+
 #endif
 
 static void test_router_tracker_death_cause(testing & t) {
@@ -5465,6 +6509,12 @@ int main(int argc, char ** argv) {
     t.test("kv_fork_reports_signal_death",  test_kv_fork_reports_signal_death);
     t.test("kv_permit_thread_exclusivity",  test_kv_permit_thread_exclusivity);
     t.test("kv_permit_overlap_detector_selftest", test_kv_permit_overlap_detector_selftest);
+    t.test("kv_disk_stale_unlink_removes_valid_file", test_kv_disk_stale_unlink_removes_valid_file);
+    t.test("kv_disk_dedup_gate_ignores_replaced_file", test_kv_disk_dedup_gate_ignores_replaced_file);
+    t.test("kv_disk_restore_serialization",  test_kv_disk_restore_serialization);
+    t.test("kv_lock_same_object_double_hold", test_kv_lock_same_object_double_hold);
+    t.test("kv_lock_premature_unlock_crosses_process", test_kv_lock_premature_unlock_crosses_process);
+    t.test("kv_lock_handoff_preserves_cross_process_exclusion", test_kv_lock_handoff_preserves_cross_process_exclusion);
 #endif
 
     return t.summary();
