@@ -1,7 +1,7 @@
 # D4: the consequence framing was wrong - the cost is a stalled inference dispatch, not a late write
 
 - Date: 2026-12-28
-- Status: ~~D4: IN FLIGHT - disposition unknown. Do NOT read this record as saying the defect is fixed, approved, merged or rejected. See "Disposition" below.~~ SUPERSEDED 2026-12-28, outcome arrived: D4 is FIXED IN THE WORKING TREE - built, tested, and independently reviewed twice, both PASS. It is NOT committed, NOT pushed, NOT released, NOT deployed. See "Outcome 2026-12-28" and "Limits on this record" below.
+- Status: ~~D4: IN FLIGHT - disposition unknown. Do NOT read this record as saying the defect is fixed, approved, merged or rejected. See "Disposition" below.~~ SUPERSEDED 2026-12-28, outcome arrived: D4 is FIXED IN THE WORKING TREE - built, tested, and independently reviewed twice, both PASS. ~~It is NOT committed, NOT pushed,~~ ANNOTATED 2026-12-28: these two are FALSE, both commits are on origin/master. See "Annotation 2026-12-28" at the end of this file. NOT released, NOT deployed. See "Outcome 2026-12-28" and "Limits on this record" below.
 - Originating task: Persistent-KV performance remediation, cdunn95/ezza-llama.cpp fork. Baseline HEAD 5e6b4846d930e2b085366158e0ca121adf202403. D4 was carried as "condition-variable predicate tests only stopping, so notify_all() is ineffective", with a consequence description that turned out to be wrong. This record corrects the DESCRIPTION of the consequence. It does not correct, and must not be read as correcting, the STATUS of the defect.
 - Affected path / symbol: tools/server/server-cache-disk.cpp - the writer loop's condition-variable predicate and wait. Related: server-queue.cpp, symbols queue_handoff(), server_queue::defer_if_handoff(), run_handoff(), handoffs_in_flight(); server-cache-disk.h and common/common.h for idle_seconds.
   ALL LINE NUMBERS CITED ANYWHERE IN THIS RECORD ARE POINT-IN-TIME AND UNRELIABLE. The writer-loop file was being edited by another engineer at the time this record was written and the recorder did not open it. Do not treat any cited line as current.
@@ -124,9 +124,9 @@ As of 2026-12-28 (original wording, preserved struck through; this was accurate 
   through the IN FLIGHT wording rather than a silent replacement.~~ Superseded 2026-12-28 by the
   arrival of the outcome. The instruction inside it was followed: the IN FLIGHT wording above is
   struck through, not deleted. This record now DOES state that D4 is fixed in the working tree, and
-  states plainly that it is NOT committed, NOT pushed and NOT deployed.
+  ~~states plainly that it is NOT committed, NOT pushed and NOT deployed.~~ ANNOTATED 2026-12-28: the first two are superseded, the last still stands. See "Annotation 2026-12-28" at the end of this file.
 
-## Outcome 2026-12-28 - D4 is FIXED IN THE WORKING TREE
+~~## Outcome 2026-12-28 - D4 is FIXED IN THE WORKING TREE~~ ANNOTATED 2026-12-28: it is fixed AND committed. See "Annotation 2026-12-28" at the end of this file.
 
 All of this section is SUPPLIED by the agents who traced, built, ran and reviewed the code. The
 recorder did not build, run, review or open any of it, and did not open the source or test files
@@ -227,8 +227,8 @@ that the claim counter is indeed non-discriminating.
     unscheduled for over 200 ms. Five runs showed a 5 us spread, which is consistent with a
     condition-variable wakeup rather than a timeout path - but five runs is five runs.
 
-(d) NOTHING HAS BEEN COMMITTED OR PUSHED. The change is in the working tree, UNCOMMITTED. It is not
-    merged, not pushed, not released and not deployed. It is none of those things.
+~~(d) NOTHING HAS BEEN COMMITTED OR PUSHED. The change is in the working tree, UNCOMMITTED.~~ ANNOTATED 2026-12-28: FALSE. See "Annotation 2026-12-28" at the end of this file. It is not
+    ~~merged, not pushed, not released and not deployed.~~ ANNOTATED 2026-12-28: the first two are superseded, the last two still stand. It is none of those things.
 
 (e) IT IS NOT DEPLOYED. The owner deploys manually, and his container's build configuration is
     UNKNOWN to every agent involved. Nothing in this record implies production behaviour has changed.
@@ -246,7 +246,7 @@ that the claim counter is indeed non-discriminating.
   2026-12-28 by kv_handoff_pickup_latency. Kept, not removed.
 - ~~The disposition of D4: UNKNOWN. Plainly unknown, not pending, not expected.~~ Superseded
   2026-12-28: the disposition has arrived. D4 is FIXED IN THE WORKING TREE, reviewed twice, both
-  PASS, with measured evidence. Not committed and not deployed.
+  PASS, with measured evidence. ~~Not committed and not deployed.~~ ANNOTATED 2026-12-28: it IS committed and pushed; still NOT deployed. See "Annotation 2026-12-28" at the end of this file.
 
 ## Likely impact
 
@@ -279,3 +279,36 @@ defer_if_handoff or the D1-D9 defect list. The only record mentioning "handoff" 
 as the name of an unrelated existing test, kv_lock_handoff_preserves_cross_process_exclusion. No
 existing record covers this predicate defect, its consequence, the idle gate, or the wake-delay
 verification gap, so nothing was appended to an existing file.
+
+## Annotation 2026-12-28 - D4 is committed and pushed; still NOT deployed
+
+- Date: 2026-12-28
+- Status: CORRECTED on repository state. Every "NOT committed" and "NOT pushed" statement in this file is superseded. The "NOT deployed" statements are UNAFFECTED and still stand.
+- Originating task: the same correction segment; this is RECORD 3 of that set.
+- Method: read-only git. `git log`, `git show --stat`, `git merge-base --is-ancestor` and `git status` only. No commit, push, merge, reset, rebase, checkout or stash, and no other write. No network request was made; every fact below comes from the local object database and the remote-tracking refs already present locally.
+- Confidence: CONFIRMED, verified directly against the local repository.
+
+### Verified repository state
+
+~~HEAD == origin/master == c029cf0d11a595c280a3f62afd1f07e6b1407574.~~ ANNOTATED 2026-12-28: true at that observation only, not a standing fact. HEAD has since moved to 180d9fc74f3c1aa1050ef9122f0bdcf6f7508f85, the tests commit. origin/master was still c029cf0d11a595c280a3f62afd1f07e6b1407574 at the time of this annotation, so HEAD and origin/master are no longer equal and that newer commit is NOT pushed. The "PUSHED yes" statement further down this section covers the D4 commit named below it and does not extend to the newer one. The working tree was clean (`git status --porcelain` empty) when read.
+
+The D4 change is carried by commit 7564c1757ac3c13714b48e82cf06418f9c8a2edc, "server : wake the writer on a queued handoff", Mon Dec 28 09:26:20 2026 -0500. Its diffstat is 2 files changed, 106 insertions(+), 1 deletion(-), namely tools/server/server-cache-disk.cpp (8 lines) and tests/test-server-component.cpp (99 lines).
+
+`git merge-base --is-ancestor` returns success for 7564c1757ac3c13714b48e82cf06418f9c8a2edc against HEAD, so it is in the current history and reachable from origin/master.
+
+Also verified as an ancestor of HEAD, for the separate purpose of RECORD 2: b227e1587b7b9354d6a8d9551b6efdc146b6344f, "server : identify prompt cache files by physical instance". That commit is NOT claimed here as part of D4.
+
+No audit was made for additional commits that might carry further parts of D4. Only the one named above was identified.
+
+So: COMMITTED yes. PUSHED yes, in the sense that origin/master contains the commit in the local remote-tracking ref. The statement "(d) NOTHING HAS BEEN COMMITTED OR PUSHED" and the other struck statements above were true when written and are now false.
+
+### What is explicitly NOT claimed
+
+- NOT DEPLOYED. Nothing here says the change is live. The owner deploys manually.
+- The build configuration of the owner's container is UNKNOWN and was not inspected. This annotation makes no statement about it.
+- NO production behaviour change is implied. This annotation records repository state only. Committed and pushed is not released, and released is not deployed.
+- No test was run in this segment. The PASS results quoted elsewhere in this file are carried over from the original recording and were not re-verified here.
+
+### Why this is outside scope
+
+A repository-state correction is documentation. No git write was performed, no build was run, no test was run, and no product file was edited. Whether to deploy is the owner's call and is not proposed here.
