@@ -79,17 +79,32 @@ struct server_cache_disk_checkpoint {
 };
 static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
 
+struct server_cache_disk_file_identity {
+    size_t size = 0;
+
+#ifdef _WIN32
+    uint32_t volume_serial = 0;
+    uint32_t index_high    = 0;
+    uint32_t index_low     = 0;
+#else
+    uint64_t device = 0;
+    uint64_t inode  = 0;
+#endif
+};
+
 struct server_prompt_cache_disk_entry {
     std::string name;
 
     size_t size = 0; // in bytes
+    server_cache_disk_file_identity identity;
     std::filesystem::file_time_type t_used;
 
     // empty for the files of another compat id, such files only count in the size limit
     server_tokens tokens;
 
     // content fingerprint of the committed file, for duplicate-write prevention.
-    // fp_valid is false for entries scanned from the directory, their state is not read
+    // fp_valid is false for entries scanned from the directory, their state is not read.
+    // validation and the fingerprints are carried only across the same physical instance
     bool     fp_valid       = false;
     uint32_t fp_tokens      = 0;
     uint32_t fp_main        = 0;
@@ -99,7 +114,8 @@ struct server_prompt_cache_disk_entry {
     // a read of this file failed and the file was not removed: the read path holds no directory
     // lock, so it cannot unlink safely. find() skips a suspect entry and the writer reclaims the
     // file at its next janitor pass, under a directory lock it already holds
-    bool     suspect = false;
+    bool     suspect   = false;
+    bool     validated = false; // full payload validated or committed for this physical instance
 };
 
 struct server_prompt_cache_disk {
@@ -138,7 +154,7 @@ struct server_prompt_cache_disk {
     // true when the cache saw no activity for idle_seconds, <= 0 = always true
     bool is_idle(int idle_seconds) const;
 
-    // true when a file of these exact tokens is already committed
+    // observation only: true when a fully validated file of these exact tokens is indexed
     bool is_committed(const server_tokens & tokens) const;
 
     // waits for the writer threads to finish the queued writes, the cache is not usable after this
@@ -198,10 +214,10 @@ private:
 
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
-    // reads the directory again, the caller must hold the mutex
+    // reads the directory again without holding the cache mutex
     void refresh();
 
-    // re-scans when the directory mtime changed since the last scan, the caller must hold the mutex
+    // re-scans when the directory mtime changed since the last scan
     bool refresh_if_dir_changed();
 
     // the prompts are compared by their tokens in RAM, no file is read
@@ -216,34 +232,25 @@ private:
     // the read path holds no directory lock
     read_outcome read(const std::string & name, server_prompt_cache_state & state);
 
-    // what the index holds for a file when a removal is selected. The index carries no device or
-    // inode, the size is the identity available: a file of another size is a newer commit by
-    // another process and is not ours to remove. This is not identity verification, it cannot tell
-    // a replaced file of the same size apart. It holds because the caller holds the directory lock
-    // across the check and the unlink and every cooperating writer takes that lock too
-    struct file_identity {
-        size_t size = 0;
-    };
-
     // the result of a removal: absent means the index held no entry for that name, nothing was
     // unlinked. already_gone means the unlink found nothing to unlink, another process removed the
     // file first. kept means the path does not hold the file the index describes, either a newer
     // commit by another process or no file at all, it is then left alone. failed means the unlink
-    // did not go through. Either way the index entry is erased when there was one, the next scan
-    // re-indexes what is left
+    // did not go through. A removed or kept indexed instance is erased, the next scan re-indexes
+    // what is left
     enum class remove_result { removed, absent, already_gone, kept, failed };
 
-    // unlinks the file of that name and erases its index entry, the caller must hold the mutex
-    // and the directory lock: the directory lock is what makes the revalidation below hold, no
+    // unlinks the file of that name and erases its index entry, the caller holds the directory
+    // lock: the directory lock is what makes the revalidation below hold, no
     // cooperating writer can replace the file between the check and the unlink. A kept file is
     // logged as a trace, a failed unlink is reported by the caller as one summary line per pass
-    remove_result remove(const std::string & name, const file_identity & expected);
+    remove_result remove(const std::string & name, const server_cache_disk_file_identity & expected);
 
-    // marks the entry of that name as the most recently used one, the caller must hold the mutex
-    void touch(const std::string & name);
+    // marks the entry of that name as the most recently used one
+    void touch(const std::string & name, const server_cache_disk_file_identity & expected);
 
-    // marks the entry only if its size still matches the failed read, the caller must hold the mutex
-    void mark_suspect(const std::string & name, size_t expected_size);
+    // marks the entry only if the same physical instance still has the failed read's identity
+    void mark_suspect(const std::string & name, const server_cache_disk_file_identity & expected);
 
     void writer_loop();
 
@@ -285,6 +292,7 @@ private:
     std::unordered_map<std::string, int> in_use;
 
     mutable std::mutex mutex;
+    std::mutex refresh_mutex;
     std::condition_variable cv;
 
     std::list<write_job> jobs_pending;

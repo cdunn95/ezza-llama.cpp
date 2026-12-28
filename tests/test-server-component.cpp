@@ -485,13 +485,17 @@ static void test_server_prompt_cache_disk(testing & t) {
         }
     }
 
+    // its own directory: in the shared one an intact file is a valid fallback for load()
+    const fs::path dir_crc = fs::temp_directory_path() / ("test-server-cache-disk-crc-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir_crc);
+
     {
         // a flipped payload byte fails the CRC check
-        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        server_prompt_cache_disk disk(make_disk_params(dir_crc, compat, 0));
         t.assert_true("save for crc", disk.save(make_cache_state(n_tok, 9, 1000)));
         disk.flush();
 
-        const fs::path path_crc = dir / disk.get_entries().front().name;
+        const fs::path path_crc = dir_crc / disk.get_entries().front().name;
         flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
 
         server_prompt_cache_state loaded;
@@ -500,13 +504,19 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
     }
 
+    fs::remove_all(dir_crc);
+
+    // its own directory: as above, an intact file is a valid fallback for load()
+    const fs::path dir_ver = fs::temp_directory_path() / ("test-server-cache-disk-ver-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir_ver);
+
     {
         // a version 2 file is rejected and removed
-        server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+        server_prompt_cache_disk disk(make_disk_params(dir_ver, compat, 0));
         t.assert_true("save for version", disk.save(make_cache_state(n_tok, 8, 1000)));
         disk.flush();
 
-        const fs::path path_v = dir / disk.get_entries().front().name;
+        const fs::path path_v = dir_ver / disk.get_entries().front().name;
         {
             std::fstream f(path_v, std::ios::in | std::ios::out | std::ios::binary);
             f.seekp(4);
@@ -518,6 +528,8 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
         t.assert_true("version 2 file deleted", !fs::exists(path_v));
     }
+
+    fs::remove_all(dir_ver);
 
     {
         // the write queue budget is smaller than one job
@@ -5603,6 +5615,286 @@ static void test_kv_disk_dedup_gate_ignores_replaced_file(testing & t) {
 }
 
 //
+// Red-first regression, C2-1: a suspect entry must not reclaim a valid replacement of the same
+// name and the same size
+//
+// Commit a5368443e4 states the guarantee it adds: "refresh() no longer takes the name-and-size
+// fast path for suspect entries, it rereads them, so a valid same-size replacement is not
+// deleted." A read that cannot validate a file marks the entry suspect instead of unlinking it,
+// and the janitor reclaims a suspect file. remove() carries no device and no inode, the size is
+// the only identity it has, so a suspect entry and a valid file another replica committed under
+// the one name and the one size are indistinguishable to it.
+//
+//   1. a saves a state and flushes it, the file lands under the name N
+//   2. one byte of N's main section is flipped in place, the size of the file does not change, so
+//      the size a holds for N is still the identity of the file under that name
+//   3. a loads that prompt: find() offers N out of the index, read() reads the header and the
+//      tokens and fails the crc of the main section, so read() marks N suspect and unlinks nothing
+//   4. b, a second instance over the same directory, indexes N while it is corrupt and saves the
+//      same prompt with different main bytes. The crc_main differs, so the dedup gate does not
+//      match and b writes: N now holds a valid file of the one size
+//   5. a saves an unrelated prompt and flushes it. The writer refreshes the index at the start of
+//      the batch and then runs janitor(false), the suspect pass, before the rename. That pass
+//      selects every suspect entry whatever limit_size is and independently of evict
+//   6. the file of N must still be there, still holding what b committed, and a must still load it
+//
+// Nothing below depends on how the guarantee is kept. Rereading a suspect entry in refresh(),
+// clearing the flag on a read that validates the file, or proving the file bad before the suspect
+// pass reclaims it, all satisfy it.
+//
+static int kv_body_disk_suspect_keeps_valid_replacement(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-suspect-replacement-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat    = "0123456789abcdef";
+    const size_t      n_tok     = 64;
+    const size_t      size_main = 1000;
+
+    // the same tokens map to the one file name and the one payload size maps to the one file size,
+    // only the bytes of the main section differ between the two states
+    const auto make_state = [n_tok, size_main] (uint8_t fill) {
+        auto res = make_cache_state(n_tok, 1, size_main);
+        res.data.main = std::make_shared<common_state_data>(size_main, fill);
+        return res;
+    };
+
+    struct sections {
+        server_cache_disk_header header;
+        std::vector<uint8_t>     tokens;
+        std::vector<uint8_t>     main;
+        std::vector<uint8_t>     drft;
+        bool                     ok = false;
+    };
+
+    // reads the file the way the writer laid it out: header, tokens, state, draft state
+    const auto read_sections = [&dir] (const std::string & name) {
+        sections res;
+
+        std::ifstream in(dir / name, std::ios::binary);
+        if (!in.is_open()) {
+            return res;
+        }
+
+        in.read((char *) &res.header, sizeof(res.header));
+        if (!in || res.header.magic != server_cache_disk_header().magic
+                || res.header.version != server_cache_disk_header().version) {
+            return res;
+        }
+
+        const auto take = [&in] (std::vector<uint8_t> & dst, uint64_t size) {
+            dst.assign((size_t) size, 0);
+            in.read((char *) dst.data(), dst.size());
+        };
+
+        take(res.tokens, res.header.size_tokens);
+        take(res.main,   res.header.size_main);
+        take(res.drft,   res.header.size_drft);
+        res.ok = (bool) in;
+
+        return res;
+    };
+
+    const auto count_files = [&dir] () {
+        size_t n = 0;
+        for (const auto & de : fs::directory_iterator(dir)) {
+            if (de.path().extension() == ".cache") {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    kv_fork_stage(stage_fd, 1);
+
+    server_prompt_cache_disk disk_a(make_disk_params(dir, compat, 0));
+
+    // a's writer runs on its own thread, so every mutation is flushed before the next instance
+    // reads the directory
+    auto state_a = make_state(1);
+
+    if (!disk_a.save(state_a)) {
+        fs::remove_all(dir);
+        return 1;
+    }
+    disk_a.flush();
+
+    if (disk_a.get_entries().size() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    const std::string name = disk_a.get_entries().front().name;
+
+    std::error_code ec;
+    const size_t    size_a = fs::file_size(dir / name, ec);
+    const sections  sec_a  = read_sections(name);
+
+    if (ec || size_a == 0 || !sec_a.ok || sec_a.header.size_main != size_main) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    // the byte sits inside the main section, at an offset the header of the file itself gives
+    const size_t off_main = sizeof(server_cache_disk_header) + sec_a.header.size_tokens + 64;
+
+    if (sizeof(server_cache_disk_header) + sec_a.header.size_tokens + size_main > size_a) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    flip_byte(dir / name, off_main);
+
+    std::error_code ec_flip;
+    if (fs::file_size(dir / name, ec_flip) != size_a) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // a reads the file its own index holds and cannot use it
+    server_prompt_cache_state loaded;
+    const bool hit = disk_a.load(state_a.prompt.tokens, 0, 100000, loaded);
+
+    bool indexed = false;
+    bool suspect = false;
+
+    for (const auto & e : disk_a.get_entries()) {
+        if (e.name == name) {
+            indexed = true;
+            suspect = e.suspect;
+        }
+    }
+
+    const auto stats_a = disk_a.get_stats();
+
+    fprintf(stderr, "[kv_disk_suspect_replacement] name = %s, size = %llu, load = %d, indexed = %d, "
+            "suspect = %d, crc errors = %llu\n", name.c_str(), (unsigned long long) size_a, (int) hit,
+            (int) indexed, (int) suspect, (unsigned long long) stats_a.n_crc_errors);
+
+    // the precondition of the whole scenario, and the one a silent no-op would hide: a really did
+    // read the file, really did fail a crc on it and really did mark the entry suspect. Without
+    // this the janitor selects nothing and the test would pass on either state for the wrong reason
+    if (hit || !indexed || !suspect || stats_a.n_crc_errors < 1) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    kv_fork_stage(stage_fd, 4);
+
+    // b indexes the corrupt file, then commits a valid one under the same name and the same size
+    server_prompt_cache_disk disk_b(make_disk_params(dir, compat, 0));
+
+    if (disk_b.get_entries().size() != (size_t) 1 || disk_b.get_entries().front().name != name) {
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    auto state_b = make_state(0xa5);
+
+    if (!disk_b.save(state_b)) {
+        fs::remove_all(dir);
+        return 4;
+    }
+    disk_b.flush();
+
+    // b reads its own replacement back. A load that succeeds proves the header and every crc in
+    // the file agree with the bytes in it, so the file is valid and not merely different
+    server_prompt_cache_state loaded_b;
+    const bool hit_b = disk_b.load(state_b.prompt.tokens, 0, 100000, loaded_b);
+
+    const std::vector<uint8_t> payload_b(state_b.data.main->begin(), state_b.data.main->end());
+    const sections             sec_b   = read_sections(name);
+
+    std::error_code ec_b;
+    const size_t    size_b = fs::file_size(dir / name, ec_b);
+
+    if (!hit_b) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    // the replacement has to be real: the one name, the one size, valid content of its own. The
+    // janitor reclaiming any other file would be correct, so this is not an optional check
+    if (ec_b || size_b != size_a || !sec_b.ok || sec_b.main != payload_b
+            || loaded_b.prompt.tokens.get_common_prefix(state_b.prompt.tokens) != n_tok) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    kv_fork_stage(stage_fd, 6);
+
+    // a saves a prompt of its own, the janitor is private and the write path is the only way to
+    // reach it. The token count is the one every state here carries, so the prefix removal inside
+    // the write path never fires and this save cannot take N with it
+    auto state_c = make_cache_state(n_tok, 7, size_main);
+
+    if (!disk_a.save(state_c)) {
+        fs::remove_all(dir);
+        return 6;
+    }
+    disk_a.flush();
+
+    const bool still = fs::exists(dir / name);
+
+    fprintf(stderr, "[kv_disk_suspect_replacement] after the janitor: cache files = %zu, "
+            "a entries = %zu, N still there = %d\n", count_files(), disk_a.get_entries().size(), (int) still);
+
+    // the guarantee: the valid replacement b committed is still on disk
+    if (!still) {
+        fs::remove_all(dir);
+        return 7;
+    }
+
+    const sections sec_c = read_sections(name);
+
+    std::error_code ec_c;
+    const size_t    size_c = fs::file_size(dir / name, ec_c);
+
+    // and it is untouched: the one size and the content b committed, not a rewritten file
+    if (ec_c || size_c != size_a || !sec_c.ok || sec_c.main != payload_b) {
+        fs::remove_all(dir);
+        return 8;
+    }
+
+    // a can still restore from it, this is what a running server loses when the janitor takes it
+    server_prompt_cache_state loaded_a;
+    if (!disk_a.load(state_b.prompt.tokens, 0, 100000, loaded_a)) {
+        fs::remove_all(dir);
+        return 9;
+    }
+
+    if (loaded_a.prompt.tokens.get_common_prefix(state_b.prompt.tokens) != n_tok
+            || !loaded_a.data.main || loaded_a.data.main->size() != size_main
+            || !(*loaded_a.data.main == *state_b.data.main)) {
+        fs::remove_all(dir);
+        return 9;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_suspect_keeps_valid_replacement(testing & t) {
+    kv_fork_check(t, "disk_suspect_keeps_valid_replacement", {
+            "the state a saved was not accepted or did not leave one readable file",
+            "the byte could not be flipped inside the main section without changing the size",
+            "a did not mark the file suspect, the scenario never started",
+            "the state b saved was not accepted",
+            "b could not read its own replacement back, or it is not the valid file of the one size",
+            "a's save of the unrelated prompt was dropped before it reached the writer",
+            "a's janitor deleted the valid replacement b committed",
+            "the file that survived is not the replacement b committed",
+            "a could not restore the prompt b committed from the file that is still there"},
+            kv_body_disk_suspect_keeps_valid_replacement, KV_FORK_TIMEOUT_MS);
+}
+
+//
 // Measurement, DEFECT 1: load() holds the instance mutex across the whole read
 //
 // load() takes std::lock_guard<std::mutex> lk(mutex) as its first statement and never releases it
@@ -6511,6 +6803,7 @@ int main(int argc, char ** argv) {
     t.test("kv_permit_overlap_detector_selftest", test_kv_permit_overlap_detector_selftest);
     t.test("kv_disk_stale_unlink_removes_valid_file", test_kv_disk_stale_unlink_removes_valid_file);
     t.test("kv_disk_dedup_gate_ignores_replaced_file", test_kv_disk_dedup_gate_ignores_replaced_file);
+    t.test("kv_disk_suspect_keeps_valid_replacement", test_kv_disk_suspect_keeps_valid_replacement);
     t.test("kv_disk_restore_serialization",  test_kv_disk_restore_serialization);
     t.test("kv_lock_same_object_double_hold", test_kv_lock_same_object_double_hold);
     t.test("kv_lock_premature_unlock_crosses_process", test_kv_lock_premature_unlock_crosses_process);
