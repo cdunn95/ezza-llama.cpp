@@ -5,7 +5,7 @@
 - Date: 2026-12-27
 - Status: DEFERRED - requires explicit user dispatch
 - Originating task: Persistent-KV performance remediation, cdunn95/ezza-llama.cpp fork. Baseline HEAD 5e6b4846d930e2b085366158e0ca121adf202403. Goal: 4+ concurrent replicas over long sessions without manual cache deletion or restarts. Phase 2 implements patches P1-P7.
-- Affected path / symbol: repository root, .gitignore (154 lines), and the untracked tech-debt/ directory containing 18 records. [count corrected 2026-12-28: the directory now holds 32 records; it held 18 when this record was written.]
+- Affected path / symbol: repository root, .gitignore (154 lines), and the untracked tech-debt/ directory containing 18 records. [count corrected 2026-12-28: the directory now holds ~~32~~ [superseded 2026-12-28, second pass: observed count is 44 - see CORRECTION 2026-12-28 (second pass) below] records; it held 18 when this record was written.]
 - Confidence: CONFIRMED. Verified by direct command output, not inference.
 - Observed evidence: Transcribed verbatim from the read-only investigation (command output, then the lane's plain statement):
   git check-ignore -v tech-debt/ produced no output and exit code 1 (no match).
@@ -34,5 +34,15 @@ Mitigation currently in place: the pending commit uses explicit per-path git add
   - core.excludesFile is unset.
   - No git hooks are installed beyond the stock .sample files.
   - git ls-files | grep -i debt returns nothing (zero tracked files there).
-- Record count correction: the record originally said 18 records; the directory now holds 32. The "18" figures above are the historical count at time of writing and are left intact as verbatim evidence; the current count is 32.
+- Record count correction: the record originally said 18 records; the directory now holds ~~32~~ [superseded 2026-12-28, second pass: observed count is 44 - see CORRECTION 2026-12-28 (second pass) below]. The "18" figures above are the historical count at time of writing and are left intact as verbatim evidence; the current count is ~~32~~ [superseded 2026-12-28, second pass: observed count is 44 - see CORRECTION 2026-12-28 (second pass) below].
 - Status note: this finding was RE-INTERPRETED, not fixed. Nothing in the repository was changed by this correction. The Status line above is intentionally left as DEFERRED and must not be read as "fixed."
+
+## CORRECTION 2026-12-28 (second pass - record count)
+
+Appended by a recordkeeping session on 2026-12-28. Nothing above was deleted, reworded or reordered. The two superseded "32" figures are struck through in place above, per the convention in this directory. No product file, test, header, build, test run or git write of any kind was performed for this correction.
+
+- Observed record count: 44. Counted directly, three ways, all agreeing: ls -1 *.md | wc -l = 44; find . -maxdepth 1 -name '*.md' -type f | wc -l = 44; ls -1A | wc -l = 44. The directory contains no non-.md entries, so the .md glob and the directory listing are the same set.
+- This does not match the "32" recorded in the CORRECTION 2026-12-28 section above, and it is not two higher than 32. The observed number is reported as observed. It was not reconciled to any expected figure.
+- Tracked versus untracked, also by direct observation: git ls-files -- tech-debt/ returns 32 tracked paths, and git ls-files --others --exclude-standard -- tech-debt/ returns 12 untracked paths. 32 + 12 = 44, which agrees with the observed total. Both were read-only git queries. No git write of any kind was performed.
+- Caution for a future reader: the tracked count of 32 is coincidentally equal to the stale "32 records" figure struck through above. They are unrelated measurements - one is a git tracking state observed today, the other was a record-count claim written earlier. Do not read the agreement as confirmation that the old figure was right.
+- Status note: the Status line above is intentionally left as DEFERRED - requires explicit user dispatch. Nothing in this correction resolves, reopens or changes that finding. It concerns only the record count and the tracked/untracked split.
