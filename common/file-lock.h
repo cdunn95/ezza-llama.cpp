@@ -30,8 +30,8 @@ private:
 
     status try_lock();
 
-    // the writer threads of one cache share a single instance: the fd/locked state
-    // is only safe with the mutex held, flock does not synchronize the object itself
+    // acquire() keeps this mutex locked until close() on the same thread.
+    // locked records whether close() must release it.
     std::mutex mtx;
 
     std::string lock_path;
