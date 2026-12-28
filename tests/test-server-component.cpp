@@ -463,16 +463,44 @@ static void test_server_prompt_cache_disk(testing & t) {
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {
-        // a truncated file is removed and the other match is loaded in its place
+        // a truncated file cannot be read: the read path unlinks nothing, it quarantines the
+        // entry and the other match is loaded in its place
         server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
         const auto & entry = disk.get_entries().front();
         const fs::path path = dir / entry.name;
+        const std::string name_broken = entry.name;
         fs::resize_file(path, fs::file_size(path) - 1);
 
         server_prompt_cache_state loaded;
         t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
-        t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
-        t.assert_true("broken file deleted", !fs::exists(path));
+
+        // the truncation changes the size, so read() meets an identity that is no longer the one
+        // on disk and throws stale before it can judge the content. Nothing is unlinked and the
+        // stale verdict does not mark anything: the rescan that follows reindexes the file, its
+        // header no longer adds up against the file and the entry comes back suspect with no
+        // tokens. The corrupt entry and the healthy sibling are both still indexed
+        t.assert_equal("broken file quarantined, not removed", (size_t) 2, disk.get_entries().size());
+        t.assert_true("broken file kept on disk", fs::exists(path));
+
+        // the quarantine is real and not merely a count: the entry of the truncated file is still
+        // indexed, it is marked suspect and it offers no tokens to find()
+        {
+            bool found_broken = false;
+            bool suspect_broken = false;
+            size_t n_tokens_broken = 0;
+
+            for (const auto & e : disk.get_entries()) {
+                if (e.name == name_broken) {
+                    found_broken      = true;
+                    suspect_broken    = e.suspect;
+                    n_tokens_broken   = e.tokens.size();
+                }
+            }
+
+            t.assert_true("the truncated file is still indexed", found_broken);
+            t.assert_true("the truncated file is suspect", suspect_broken);
+            t.assert_equal("the truncated file offers no tokens", (size_t) 0, n_tokens_broken);
+        }
 
         // front() of an empty list is undefined: gate the read so a broken index is reported
         // here as a failed assertion instead of crashing on a standard library that does not
@@ -481,7 +509,30 @@ static void test_server_prompt_cache_disk(testing & t) {
             const fs::path path_last = dir / disk.get_entries().front().name;
             fs::resize_file(path_last, fs::file_size(path_last) - 1);
             server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
-            t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+
+            // a fresh instance knows no file, so every one of them goes through read_header() and
+            // every one of them is indexed. A file that cannot be validated is indexed suspect
+            // rather than dropped, which is what the old assertion of 0 claimed happened
+            t.assert_equal("the scan indexes every file it finds", (size_t) 2, disk_new.get_entries().size());
+
+            // the file truncated before the load is unreadable whatever front() resolved to above,
+            // it was truncated once already and nothing puts it back. So this entry is indexed,
+            // marked suspect and offers no tokens after a restart, it is not silently dropped
+            bool found_scan   = false;
+            bool suspect_scan = false;
+            size_t n_tokens_scan = 0;
+
+            for (const auto & e : disk_new.get_entries()) {
+                if (e.name == name_broken) {
+                    found_scan      = true;
+                    suspect_scan    = e.suspect;
+                    n_tokens_scan   = e.tokens.size();
+                }
+            }
+
+            t.assert_true("the truncated file is indexed by the scan", found_scan);
+            t.assert_true("the truncated file is suspect after a restart", suspect_scan);
+            t.assert_equal("the truncated file offers no tokens after a restart", (size_t) 0, n_tokens_scan);
         }
     }
 
@@ -496,12 +547,31 @@ static void test_server_prompt_cache_disk(testing & t) {
         disk.flush();
 
         const fs::path path_crc = dir_crc / disk.get_entries().front().name;
+        const std::string name_crc = path_crc.filename().string();
         flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
 
         server_prompt_cache_state loaded;
         t.assert_true("load with a crc error", !disk.load(tokens, 0, 100000, loaded));
-        t.assert_true("crc file deleted", !fs::exists(path_crc));
+
+        // the flip changes neither the size nor the inode, so the identity the index holds is
+        // still the identity of the file on disk and the read reaches the payload. The crc of the
+        // main section fails there: the entry is marked suspect and nothing is unlinked, a
+        // corrupt file is quarantined for the writer to reclaim, not deleted on the read path
+        t.assert_true("crc file kept on disk", fs::exists(path_crc));
         t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
+
+        bool found_crc = false;
+        bool suspect_crc = false;
+
+        for (const auto & e : disk.get_entries()) {
+            if (e.name == name_crc) {
+                found_crc   = true;
+                suspect_crc = e.suspect;
+            }
+        }
+
+        t.assert_true("the crc file is still indexed", found_crc);
+        t.assert_true("the crc file is suspect", suspect_crc);
     }
 
     fs::remove_all(dir_crc);
@@ -511,7 +581,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::create_directories(dir_ver);
 
     {
-        // a version 2 file is rejected and removed
+        // a version 2 file is rejected and quarantined
         server_prompt_cache_disk disk(make_disk_params(dir_ver, compat, 0));
         t.assert_true("save for version", disk.save(make_cache_state(n_tok, 8, 1000)));
         disk.flush();
@@ -526,7 +596,24 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         server_prompt_cache_state loaded;
         t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
-        t.assert_true("version 2 file deleted", !fs::exists(path_v));
+
+        // read_header() rejects the version with a malformed error and read() has no specific
+        // catch for it, so the generic handler marks the entry broken and suspect. No stats
+        // counter covers this path. Nothing is unlinked, the writer reclaims the file
+        t.assert_true("version 2 file kept on disk", fs::exists(path_v));
+
+        bool found_v = false;
+        bool suspect_v = false;
+
+        for (const auto & e : disk.get_entries()) {
+            if (e.name == path_v.filename().string()) {
+                found_v   = true;
+                suspect_v = e.suspect;
+            }
+        }
+
+        t.assert_true("the version 2 file is still indexed", found_v);
+        t.assert_true("the version 2 file is suspect", suspect_v);
     }
 
     fs::remove_all(dir_ver);
@@ -5618,12 +5705,15 @@ static void test_kv_disk_dedup_gate_ignores_replaced_file(testing & t) {
 // Red-first regression, C2-1: a suspect entry must not reclaim a valid replacement of the same
 // name and the same size
 //
-// Commit a5368443e4 states the guarantee it adds: "refresh() no longer takes the name-and-size
-// fast path for suspect entries, it rereads them, so a valid same-size replacement is not
-// deleted." A read that cannot validate a file marks the entry suspect instead of unlinking it,
-// and the janitor reclaims a suspect file. remove() carries no device and no inode, the size is
-// the only identity it has, so a suspect entry and a valid file another replica committed under
-// the one name and the one size are indistinguishable to it.
+// A read that cannot validate a file marks the entry suspect instead of unlinking it, and the
+// janitor reclaims a suspect file. Two things in the current code keep a valid replacement of the
+// one name from being taken with it. refresh() matches a known entry by name and by physical
+// identity, and a replacement is committed by a rename of a tmp file, so it is a different
+// instance at the same size: it does not match the suspect entry, it falls through to
+// read_header() and is indexed fresh with the flag clear. remove() re-checks that identity against
+// the file on disk before it unlinks and returns kept when they differ, so a suspect entry whose
+// file was replaced leaves the file alone and only loses its index entry. Commit a5368443e4 is
+// where this guarantee landed, the mechanism named there is not the one the code runs now.
 //
 //   1. a saves a state and flushes it, the file lands under the name N
 //   2. one byte of N's main section is flipped in place, the size of the file does not change, so
@@ -5892,6 +5982,399 @@ static void test_kv_disk_suspect_keeps_valid_replacement(testing & t) {
             "the file that survived is not the replacement b committed",
             "a could not restore the prompt b committed from the file that is still there"},
             kv_body_disk_suspect_keeps_valid_replacement, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// The other half of the quarantine: a suspect file with no replacement must be reclaimed
+//
+// The read path unlinks nothing, a read that cannot validate a file only marks the entry suspect.
+// That is sound only if something eventually takes the file, or every corrupt file leaks for the
+// lifetime of the directory, which is the failure a long running replica hits without ever
+// deleting a cache by hand. kv_disk_suspect_keeps_valid_replacement proves the opposite
+// direction, that a valid replacement survives. It cannot prove reclamation: there the replacement
+// has a different inode, so remove() compares identities and returns kept, the unlink path is
+// never taken. Here there is no replacement at all, so the janitor is the only thing that can
+// remove the file and the file must go.
+//
+// The corruption is made with flip_byte(), never with resize_file(). That is the one detail the
+// whole test rests on. A size change makes the physical identity of the file differ from the one
+// the index holds, remove() then fails its identity check and returns kept, and the file survives
+// for a reason that has nothing to do with reclamation. flip_byte() leaves the size and the inode
+// alone, so the identity still matches and remove() reaches the unlink.
+//
+//   1. a saves one state and flushes it, the file lands under the name N, the only file in the dir
+//   2. one byte of N's main section is flipped in place, the size of the file does not change, so
+//      the identity a holds for N is still the identity of the file on disk
+//   3. a loads that prompt: find() offers N out of the index, read() gets past the identity check
+//      and the header, fails the crc of the main section, marks N suspect and unlinks nothing
+//   4. a saves a different prompt and flushes it. The janitor is private and its only callers are
+//      inside write_job_to_disk(), so a save plus flush is the only way to reach it. The token
+//      count is the one every state here carries, so the prefix removal inside the write path
+//      cannot fire on N, and the rename lands under another name, so no file is recreated where N
+//      was. The suspect pass is the only thing that can take N
+//   5. N must be gone from the disk and from the index, and the file a just saved must still be
+//      there: the janitor takes the suspect file, not the directory
+//
+static int kv_body_disk_suspect_reclaims_without_replacement(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    // its own directory: the shared one of test_server_prompt_cache_disk holds live files of other
+    // blocks, a count over it would not isolate what this scenario removes
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-suspect-reclaim-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat    = "0123456789abcdef";
+    const size_t      n_tok     = 64;
+    const size_t      size_main = 1000;
+
+    const auto read_header_of = [&dir] (const std::string & name) {
+        server_cache_disk_header header{};
+        bool                     ok = false;
+
+        std::ifstream in(dir / name, std::ios::binary);
+        if (in.is_open()) {
+            in.read((char *) &header, sizeof(header));
+            ok = (bool) in && header.magic == server_cache_disk_header().magic
+                    && header.version == server_cache_disk_header().version;
+        }
+
+        return std::make_pair(ok, header);
+    };
+
+    const auto count_files = [&dir] () {
+        size_t n = 0;
+        for (const auto & de : fs::directory_iterator(dir)) {
+            if (de.path().extension() == ".cache") {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    kv_fork_stage(stage_fd, 1);
+
+    server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+
+    // a's writer runs on its own thread, every mutation is flushed before the next step reads it
+    auto state_a = make_cache_state(n_tok, 1, size_main);
+
+    if (!disk.save(state_a)) {
+        fs::remove_all(dir);
+        return 1;
+    }
+    disk.flush();
+
+    if (disk.get_entries().size() != (size_t) 1 || count_files() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    const std::string name = disk.get_entries().front().name;
+
+    std::error_code ec;
+    const size_t    size_a = fs::file_size(dir / name, ec);
+    const auto      sec_a  = read_header_of(name);
+
+    if (ec || size_a == 0 || !sec_a.first) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    kv_fork_stage(stage_fd, 2);
+
+    // the byte sits inside the main section, at an offset the header of the file itself gives
+    if (sizeof(server_cache_disk_header) + sec_a.second.size_tokens + size_main > size_a) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    flip_byte(dir / name, sizeof(server_cache_disk_header) + sec_a.second.size_tokens + 64);
+
+    std::error_code ec_flip;
+    const size_t    size_flip = fs::file_size(dir / name, ec_flip);
+
+    // the corruption must not touch the size, see the note above: a size change would make the
+    // identity check in remove() fail and the file would survive without reclamation being tried
+    if (ec_flip || size_flip != size_a) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // a reads the file its own index holds and cannot use it
+    server_prompt_cache_state loaded;
+    const bool hit = disk.load(state_a.prompt.tokens, 0, 100000, loaded);
+
+    bool     indexed      = false;
+    bool     suspect      = false;
+    size_t   size_indexed = 0;
+
+    for (const auto & e : disk.get_entries()) {
+        if (e.name == name) {
+            indexed      = true;
+            suspect      = e.suspect;
+            size_indexed = e.identity.size;
+        }
+    }
+
+    const auto stats_a = disk.get_stats();
+
+    fprintf(stderr, "[kv_disk_suspect_reclaim] name = %s, size = %llu, load = %d, indexed = %d, "
+            "suspect = %d, crc errors = %llu, identity size = %llu\n", name.c_str(),
+            (unsigned long long) size_a, (int) hit, (int) indexed, (int) suspect,
+            (unsigned long long) stats_a.n_crc_errors, (unsigned long long) size_indexed);
+
+    // the preconditions of the whole scenario, and the ones a silent no-op would hide
+    //
+    // a really did read the file, really did fail a crc on it and really did mark the entry
+    // suspect, so the corruption was detected and not merely written. A stale verdict would have
+    // proved the opposite: read() throws stale before it looks at the content, and only a crc
+    // error reaches mark_suspect() and bumps n_crc_errors, so the two together say the read got
+    // past the identity check and the file it met was the one the index describes
+    //
+    // size_indexed is the size on disk, which is the other half of that identity. Nothing between
+    // here and the janitor rewrites or replaces the file: the only writer activity is the tmp and
+    // rename of another name. So remove() finds the identity intact and reaches the unlink instead
+    // of returning kept
+    //
+    // without all of this the janitor selects nothing and the test passes on either state
+    if (hit || !indexed || !suspect || stats_a.n_crc_errors < 1 || size_indexed != size_a) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    kv_fork_stage(stage_fd, 4);
+
+    // a saves a prompt of its own, the janitor is private and the write path is the only way to
+    // reach it. The token count is the one every state here carries, so the prefix removal inside
+    // the write path never fires and this save cannot take N with it
+    auto state_c = make_cache_state(n_tok, 7, size_main);
+
+    if (!disk.save(state_c)) {
+        fs::remove_all(dir);
+        return 4;
+    }
+    disk.flush();
+
+    const bool gone = !fs::exists(dir / name);
+
+    bool still_indexed = false;
+    bool saved_there   = false;
+
+    for (const auto & e : disk.get_entries()) {
+        if (e.name == name) {
+            still_indexed = true;
+        } else if (fs::exists(dir / e.name)) {
+            saved_there = true;
+        }
+    }
+
+    const size_t n_files = count_files();
+
+    fprintf(stderr, "[kv_disk_suspect_reclaim] after the janitor: cache files = %zu, N gone = %d, "
+            "N indexed = %d, the saved prompt is on disk = %d\n", n_files, (int) gone,
+            (int) still_indexed, (int) saved_there);
+
+    // the reclamation itself: the suspect file with no replacement is unlinked
+    if (!gone) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    // and it leaves the index with it, an entry indexed forever against a file that is not there
+    // is the same leak one level up
+    if (still_indexed) {
+        fs::remove_all(dir);
+        return 6;
+    }
+
+    // the janitor took the suspect file and nothing else: the prompt a saved is still on disk and
+    // is the one file left, so a pass that removed everything would not pass here
+    if (n_files != (size_t) 1 || !saved_there) {
+        fs::remove_all(dir);
+        return 7;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_suspect_reclaims_without_replacement(testing & t) {
+    kv_fork_check(t, "disk_suspect_reclaims_without_replacement", {
+            "the state a saved was not accepted or did not leave one readable file",
+            "the byte could not be flipped inside the main section without changing the size",
+            "a did not mark the file suspect, or the identity it holds no longer matches the file",
+            "a's save of the unrelated prompt was dropped before it reached the writer",
+            "the suspect file with no replacement was never unlinked, it leaks for good",
+            "the suspect file was unlinked but its index entry is still there",
+            "the janitor took more than the suspect file, the prompt a saved is not on disk"},
+            kv_body_disk_suspect_reclaims_without_replacement, KV_FORK_TIMEOUT_MS);
+}
+
+//
+// Red-first regression: a refresh must not drop a newer on-disk recency
+//
+// The mtime of a cache file is the recency signal every replica and every restart reads: touch()
+// promotes it in the file and in the local index together, and a commit stamps the entry with the
+// mtime it just wrote. A replica that keeps touching a file therefore moves the mtime ahead of the
+// recency the other replicas hold, and refresh() is the only thing that brings the two back
+// together. An index that keeps its own older value orders eviction by a recency that no file on
+// disk carries any more.
+//
+//   1. a saves a state and flushes it, the entry is indexed with the mtime of that commit
+//   2. the mtime of that one file is moved an hour forward from outside the instance
+//   3. a saves an unrelated prompt and flushes it. The writer refreshes the index at the start of
+//      the batch, before the gate and before the rename, and the entry meets the file it indexes
+//      under the one name and the one physical identity
+//   4. the recency the index holds for that entry must be the newer on-disk value
+//
+// The check reads the value the index ends up holding and never asks how it got there. Carrying the
+// mtime across inside the merge, re-reading the entry, or taking it from the scan all satisfy it.
+//
+static int kv_body_disk_refresh_keeps_newer_recency(int stage_fd) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path()
+            / ("test-kv-disk-refresh-recency-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat    = "0123456789abcdef";
+    const size_t      n_tok     = 64;
+    const size_t      size_main = 1000;
+
+    const auto count_files = [&dir] () {
+        size_t n = 0;
+        for (const auto & de : fs::directory_iterator(dir)) {
+            if (de.path().extension() == ".cache") {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    kv_fork_stage(stage_fd, 1);
+
+    // limit_size 0 turns the eviction pass off and ttl_seconds stays at its 0 default, so no
+    // janitor pass can select the entry this test reads before it is inspected
+    server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
+
+    auto state_a = make_cache_state(n_tok, 1, size_main);
+
+    if (!disk.save(state_a)) {
+        fs::remove_all(dir);
+        return 1;
+    }
+    disk.flush();
+
+    if (disk.get_entries().size() != (size_t) 1 || count_files() != (size_t) 1) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    const std::string name = disk.get_entries().front().name;
+
+    std::error_code ec;
+    const size_t    size_a = fs::file_size(dir / name, ec);
+
+    if (ec || size_a == 0) {
+        fs::remove_all(dir);
+        return 1;
+    }
+
+    // the recency the index holds while the file still carries it
+    const auto t_local = disk.get_entries().front().t_used;
+
+    kv_fork_stage(stage_fd, 2);
+
+    // an hour forward, far past any timestamp granularity, so the value the index must end up with
+    // is unambiguous whatever resolution the filesystem keeps
+    std::error_code ec_set;
+    fs::last_write_time(dir / name, fs::file_time_type::clock::now() + std::chrono::hours(1), ec_set);
+
+    if (ec_set) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    // read back what the filesystem kept, so nothing below rests on the resolution of the write
+    std::error_code ec_get;
+    const auto      t_disk = fs::last_write_time(dir / name, ec_get);
+
+    // the precondition of the whole scenario, and the one a silent no-op would hide: the file
+    // really is newer than the recency the index holds. Without it the assertion below would hold
+    // for a file that never moved
+    if (ec_get || t_disk <= t_local) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    // the bump moves the mtime and nothing else, the entry has to go on describing this file
+    if (fs::file_size(dir / name, ec) != size_a) {
+        fs::remove_all(dir);
+        return 2;
+    }
+
+    kv_fork_stage(stage_fd, 3);
+
+    // the one token count every state here carries, so the prefix removal inside the write path
+    // can never fire on the entry below and take it with it
+    auto state_b = make_cache_state(n_tok, 7, size_main);
+
+    if (!disk.save(state_b)) {
+        fs::remove_all(dir);
+        return 3;
+    }
+    disk.flush();
+
+    // the writer ran the batch, and the refresh at the start of that batch ran before it: the write
+    // is reached from no other place, so this counter is the proof the refresh executed
+    if (disk.get_stats().n_saves != (uint64_t) 2) {
+        fs::remove_all(dir);
+        return 3;
+    }
+
+    bool     indexed   = false;
+    auto     t_indexed = fs::file_time_type{};
+
+    for (const auto & e : disk.get_entries()) {
+        if (e.name == name) {
+            indexed   = true;
+            t_indexed = e.t_used;
+        }
+    }
+
+    fprintf(stderr, "[kv_disk_refresh_recency] name = %s, indexed before = %lld, on disk = %lld, "
+            "indexed after = %lld, entries = %zu\n", name.c_str(),
+            (long long) t_local.time_since_epoch().count(),
+            (long long) t_disk.time_since_epoch().count(),
+            (long long) t_indexed.time_since_epoch().count(), disk.get_entries().size());
+
+    // the entry has to still be there, or the value below is read out of nothing
+    if (!indexed) {
+        fs::remove_all(dir);
+        return 4;
+    }
+
+    // the guarantee: the index holds the recency the file itself carries
+    if (t_indexed != t_disk) {
+        fs::remove_all(dir);
+        return 5;
+    }
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+static void test_kv_disk_refresh_keeps_newer_recency(testing & t) {
+    kv_fork_check(t, "disk_refresh_keeps_newer_recency", {
+            "the state a saved was not accepted or did not leave one indexed file",
+            "the on-disk mtime could not be moved, or it did not move past the recency the index holds",
+            "the second save never reached the writer, so no refresh ran over the bumped file",
+            "the entry the refresh should have updated is gone from the index",
+            "the index kept the recency it held before, the newer on-disk value was discarded"},
+            kv_body_disk_refresh_keeps_newer_recency, KV_FORK_TIMEOUT_MS);
 }
 
 //
@@ -6804,6 +7287,8 @@ int main(int argc, char ** argv) {
     t.test("kv_disk_stale_unlink_removes_valid_file", test_kv_disk_stale_unlink_removes_valid_file);
     t.test("kv_disk_dedup_gate_ignores_replaced_file", test_kv_disk_dedup_gate_ignores_replaced_file);
     t.test("kv_disk_suspect_keeps_valid_replacement", test_kv_disk_suspect_keeps_valid_replacement);
+    t.test("kv_disk_suspect_reclaims_without_replacement", test_kv_disk_suspect_reclaims_without_replacement);
+    t.test("kv_disk_refresh_keeps_newer_recency", test_kv_disk_refresh_keeps_newer_recency);
     t.test("kv_disk_restore_serialization",  test_kv_disk_restore_serialization);
     t.test("kv_lock_same_object_double_hold", test_kv_lock_same_object_double_hold);
     t.test("kv_lock_premature_unlock_crosses_process", test_kv_lock_premature_unlock_crosses_process);

@@ -533,7 +533,6 @@ void server_prompt_cache_disk::refresh() {
                 if (it->suspect) {
                     entry.suspect = true;
                 } else {
-                    entry.t_used    = it->t_used; // the in-memory recency wins over the mtime
                     entry.validated = it->validated;
                     entry.fp_valid       = it->fp_valid;
                     entry.fp_tokens      = it->fp_tokens;
@@ -596,6 +595,9 @@ void server_prompt_cache_disk::refresh() {
                 continue;
             }
         } else {
+            if (same_file_identity(it->identity, cur->identity)) {
+                cur->t_used = std::max(cur->t_used, it->t_used);
+            }
             if (same_file_identity(it->identity, cur->identity) || changed) {
                 merged.erase(it);
                 merged.splice(merged.end(), entries, cur);
