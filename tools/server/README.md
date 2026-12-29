@@ -1334,7 +1334,7 @@ In *router mode* this endpoint is served by the router itself and reports the ro
 | `llamacpp:prompt_cache_disk_loads_total` | Counter | Number of prompts loaded from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
-| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `--cache-disk-max-size`. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of removals attempted by the eviction paths to stay under `--cache-disk-max-size`; this counter changed meaning, so a lower value is not a regression. |
 | `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), or `quota` (file larger than the disk cache limit). |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
@@ -1345,7 +1345,7 @@ In *router mode* this endpoint is served by the router itself and reports the ro
 | `llamacpp:prompt_cache_disk_loads_total` | Counter | Disk prompt cache: number of prompts loaded. |
 | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Disk prompt cache: number of bytes read. |
 | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Disk prompt cache: total time spent loading prompts. |
-| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Disk prompt cache: number of files removed to stay under the size limit. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Disk prompt cache: number of removals attempted by the eviction paths to stay under the size limit; this counter changed meaning, so a lower value is not a regression. |
 | `llamacpp:prompt_cache_disk_drops_total` | Counter | Disk prompt cache: number of writes dropped by the bounded write queue. |
 | `llamacpp:prompt_cache_disk_crc_errors_total` | Counter | Disk prompt cache: number of file sections rejected by the CRC. |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Disk prompt cache: number of files in the directory. |
