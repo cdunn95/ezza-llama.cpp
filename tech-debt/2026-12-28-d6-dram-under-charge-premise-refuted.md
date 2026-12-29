@@ -72,6 +72,8 @@ record, not in the code:
 3. Anyone quoting "D6: staging claims under-charge DRAM" without this record propagates a false
    statement about the code.
 
+POINTER 2026-12-28: the "Low as a product defect: none" line at the top of this section is scoped to the PRICE question only, and it is NOT a measure of exposure. Read ADDENDUM 2026-12-28, section C1 below, BEFORE sizing the exposure: it establishes the residency window structurally at (n - i - 1) * T per job, averaging (n-1)/2 jobs per writer thread with n bounded by WRITER_SLICE_MAX = 8, which is 3.5 jobs' worth at a full slice. A reader who stops at "none" will size the exposure wrong. The CLOSED disposition and the prohibitions on moving the claim release, changing the cap and changing the pricing all STAND unchanged, and the pricing analysis is NOT reopened by this pointer.
+
 ## Why this is recorded rather than fixed
 
 The disposition is "no change, and no change authorized". It is NOT "deferred pending fix", and it
@@ -104,3 +106,63 @@ file. The nearest neighbours, all different symptoms, are:
 
 None of them asserts or implies anything about the DRAM price of a staging claim, so this record
 does not duplicate them.
+
+## ADDENDUM 2026-12-28 - disposition STANDS; one separate defect noted, not merged
+
+Appended by a recordkeeping session on 2026-12-28. No product file, test, build, test run or git operation was performed for this addendum. The recorder did not open any source file in this segment; everything below is transcribed as supplied. Nothing above was deleted or reworded, and the Status line is UNCHANGED.
+
+- The premise remains REFUTED.
+- The disposition "CLOSED - premise refuted, no change authorized" STANDS.
+- DO NOT RESURRECT THE PRICING REDESIGN. Everything this record argues against still argues against itself.
+
+Recorded here only so the two are not conflated later: a SEPARATE defect exists in the same area, is INDEPENDENTLY EXECUTION-CONFIRMED, and is NOT the same thing as D6.
+
+- What it is: a completed job's memory remained RESIDENT while its budget claim had already been RELEASED, and another job in the same batch was BLOCKED.
+- The bug, stated as supplied: releasing a budget claim does not release the BUFFER. The accounting says the memory is gone; the process still holds it.
+- That defect is being worked SEPARATELY and must not be conflated with the refuted pricing premise.
+
+Why this addendum does not reopen or amend D6: the D6 question is whether the claim PRICES retained DRAM faithfully, and this record answers that it does. The separate defect is about the claim's release not being accompanied by a buffer release. Different question, different object. The refutation above is untouched by it, and the prohibition on moving the claim release past `jobs.clear()` still stands.
+
+## ADDENDUM 2026-12-28 - two corrections from the staging-memory investigation. CLOSED status UNCHANGED, pricing UNCHANGED.
+
+Appended by a recordkeeping session on 2026-12-28. No product file, test, build, test run or git write of any kind was performed for this addendum. The recorder did not open any source file in this segment; everything below is transcribed as supplied. Nothing above was deleted, reworded, struck or reordered, and the Status line is UNCHANGED.
+
+WHAT THIS DOES NOT DO. It does NOT reopen the pricing analysis, the cap, or the claim-release point. The premise remains REFUTED and "CLOSED - premise refuted, no change authorized" STANDS. The prohibition on moving the claim release past jobs.clear() stands unchanged. Neither correction below authorises any product change.
+
+### C1. The "microseconds" figure is TRUE ONLY FOR THE LAST JOB IN A SLICE
+
+The quoted evidence above states: "The residual window is microseconds on the normal path."
+
+That sentence is TRUE ONLY FOR THE LAST JOB IN A SLICE. Read literally it understates the window by orders of magnitude.
+
+The investigating engineer established the window STRUCTURALLY:
+  - For job i in an n-job slice where each write takes time T, the budget claim is released at (i+1)*T.
+  - The buffers are not freed until n*T, when jobs.clear() runs at the very end of the iteration.
+  - So unaccounted residency for that job is (n - i - 1) * T.
+  - Averaged over the slice that is (n-1)/2 jobs' worth per writer thread, with n bounded by WRITER_SLICE_MAX = 8.
+  - At a full slice that is 3.5 jobs' worth.
+
+The worst case, stated concretely: for job 0 of 8, the window is SEVEN further full disk writes - tmp create, fwrite of header plus tokens plus main plus drft plus checkpoints, fsync, rename, prefix removals, directory fsync. That is NOT microseconds.
+
+WHY THIS CORRECTION MATTERS, and it is the reason it is recorded rather than left implicit: a reader who takes "microseconds" literally will underestimate the window by orders of magnitude and deprioritise a real exposure. The arithmetic above is the correction to the DURATION of the residency window. It is not a correction to the PRICE. The claim still prices retained DRAM faithfully, and that conclusion is unaffected.
+
+Note the relationship to the addendum immediately above this one: that addendum records the residency defect as separately worked. C1 sizes its duration. It does not change what the defect is, and it does not make D6 open.
+
+### C2. The observed "blocked job" is NOT caused by resident memory
+
+The evidence transcribed above describes two things recorded together: a completed job's memory remaining RESIDENT while its budget claim had already been released, AND another job in the same batch being BLOCKED. Recording them together implies a causal link.
+
+THE INVESTIGATION TRACED EVERY WAIT IN THE BATCH PATH AND FOUND NONE THAT WAITS ON RESIDENT STAGING MEMORY:
+  - Global budget (server_kv_budget::try_acquire): NEVER BLOCKS. The header states "An exhausted cap fails at once ... it never waits for room"; the caller drops the job.
+  - Per-process ram_budget: NEVER BLOCKS; drops.
+  - Permit pool from the writer loop: NON-BLOCKING. Returns false, the loop breaks, and the remainder is DEFERRED, not blocked.
+  - Permit pool from the handoff: BLOCKS, but is not caused by residency.
+  - The writer thread itself: jobs in a slice are strictly sequential on one thread. Inherent, not residency-driven.
+
+THE ONLY REAL BLOCK INSIDE A BATCH IS THE DIRECTORY LOCK (<dir>/.lock). It is shared with every other replica and with janitor(), which acquires it with a WAITING predicate and holds it across a full refresh plus all victim removals. Note that janitor() is itself invoked from the dedup-skip path of write_job_to_disk, so one dedup-skipping write can hold the lock while another writer thread's job blocks on it. That is the most plausible reading of "another job in the same batch was blocked".
+
+THE REFUSAL TO INVENT A CAUSE, recorded because it is the important methodological point: the investigating engineer explicitly REFUSED to invent a causal link, and stated: "the honest report is that these are two phenomena observed together, not one cause." That refusal is part of the finding. A future reader should preserve the separation rather than tidy it into a story.
+
+ONE INDIRECT MECHANISM, NAMED BY THE ENGINEER AS A HYPOTHESIS AND NOT A FINDING, and labelled the same way here: if the process or cgroup is near its memory limit, holding several extra snapshots can push the kernel into reclaim, which slows the next fwrite and lengthens the batch. NO EVIDENCE. NOT TESTED. Do not read this as a mechanism that has been established.
+
+Relationship to the addendum above: that addendum recorded the two phenomena together and called the defect independently execution-confirmed. C2 does NOT retract that. It corrects the INFERENCE that the blocked job was caused by the residency. The residency defect stands on its own evidence; the causal link to the blocked job does not.

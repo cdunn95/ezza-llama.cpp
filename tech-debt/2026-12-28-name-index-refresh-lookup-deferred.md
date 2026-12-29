@@ -19,3 +19,16 @@ Recorder's dedup note (2026-12-28, recording segment): searched this directory f
   - 2026-12-28-refresh-indexes-fingerprints-it-never-reads.md concerns the SAME find_if loop but a different symptom: it records that the branch copies the fp_* fingerprint fields from the old entry without rereading the file. It says nothing about scan cost, complexity or a name index.
   - 2026-12-27-prefix-dedup-o-n-under-both-locks.md is a different loop entirely: write_job_to_disk() running get_common_prefix() over the entries under the mutex and the directory lock. Not refresh(), not a name lookup.
 No existing record covers the refresh() scan cost or a name index, so a new file was created rather than an append.
+
+## ADDENDUM 2026-12-28 - the "N is unknown" premise is now FALSE
+
+Appended by a recordkeeping session on 2026-12-28. No product file, test, build, test run or git operation was performed for this addendum. The recorder did not open any source file in this segment; everything below is transcribed as supplied. Nothing above was deleted or reworded, and the Status line is unchanged. This record exists so a future segment does NOT re-investigate the N question.
+
+- N is approximately 55 to 56. This is now KNOWN and is no longer unknown.
+- Source of that figure, as supplied: measured from the owner's own production log lines already transcribed in 2026-12-28-disk-prompt-cache-near-limit-with-unobserved-eviction.md, which print `n_usable` plus the count of other-model files. Those two lines read "38 prompts, 17 files of other models" and "9 prompts, 47 files of other models", i.e. 55 and 56.
+- N is also readable LIVE, with no code change, from the Prometheus gauge `llamacpp:prompt_cache_disk_files` at `/metrics`, emitted from `cache_disk.n_files`, which `get_stats()` sets to `entries.size()`.
+- At that N the quadratic reconciliation cost is a MINORITY of refresh cost. This is the direct consequence for the deferral reasoning in this record: the cost this record priced is real but is not the dominant term at the deployment's actual scale.
+- The segment was closed with NO IMPLEMENTATION.
+- The design that remains available is recorded separately as 2026-12-28-refresh-local-index-design-available-option.md. It is deliberately SMALLER than the member-level index this record contemplated - a `refresh()`-LOCAL map, which does not touch the mutation paths. The member-level index described above is explicitly NOT recommended.
+
+Recorder's note on record numbering: the ordinal "#36" in the assignment that directed this addendum does not match this file's position in the current alphabetical ordering of this directory. The target was resolved by content instead - this is the only record in the directory asserting that N is unknown - and the addendum's own cross-references (the member-level index, the refresh()-local design, the production log lines) all resolve here. Flagged so the mismatch is not read as a mis-filed addendum.

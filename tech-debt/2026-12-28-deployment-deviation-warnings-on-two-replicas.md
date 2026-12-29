@@ -15,3 +15,13 @@
   General: This is an incidental finding surfaced during investigation of the originating task. It is not required for any of the user's named deliverables, and the requested outcomes remain correct without it.
 
 Recorder's dedup note (2026-12-28, recording segment): no existing record matches this component or symptom. Searches for "deviat", "mmproj" and "footprint" across the directory returned no hits before this record was created.
+
+## ADDENDUM 2026-12-28 - source path identified for one of the two emitters
+
+Appended by a recordkeeping session on 2026-12-28. No product file, test, build or git operation was performed. Nothing above was deleted or reworded.
+
+- The Affected path / symbol line above says "not identified". One of the two emitters is now located: tools/server/server-models-sched.cpp, the SRV_WRN emitting "the footprint on device %s is projected from the replica 0 measurement, not measured there", inside the deficit-reporting block.
+- The two quoted warnings are DISTINCT emitters in DISTINCT files. They are not the same warning reported twice, and this record should not be read as describing one site.
+- The other emitter, the mmproj-device warn_deviati line, remains unidentified. The recorder did not search for it.
+- Confidence: CONFIRMED, as supplied by the reporting engineer. The recorder did not open tools/server/server-models-sched.cpp.
+- Why recorded rather than filed separately: the current scope directs that the projected-versus-measured distinction be PRESERVED, so this emitter was deliberately left alone. Impact is none known. Filing it as its own record would duplicate this record's subject.
