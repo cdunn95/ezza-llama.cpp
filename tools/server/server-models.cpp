@@ -1846,7 +1846,7 @@ void server_models::load_models() {
             "LLAMA_ARG_MODEL_DUPE_CPU_RANGE_BATCH",
         };
         std::vector<std::string> hits;
-        auto scan = [&router_side, &hits](const std::string & section, const common_preset & p) {
+        auto scan = [&hits](const std::string & section, const common_preset & p) {
             for (const auto & opt : p.options) {
                 const std::string env = opt.first.env ? opt.first.env : "";
                 if (router_side.count(env) > 0) {
@@ -3319,7 +3319,9 @@ static void warn_deviating_device_refs(const std::string & name, int replica_id,
             }
         }
         const bool is_ref = flag == "--spec-draft-device" || flag == "--mmproj-device" || flag == "-mmdev";
-        if (is_ref && !val.empty() && val != rep.device && val != own_device) {
+        // "none" is a supported sentinel meaning no offload: it names no device, so it cannot deviate
+        const bool is_sentinel = val == "none";
+        if (is_ref && !val.empty() && !is_sentinel && val != rep.device && val != own_device) {
             SRV_WRN("model '%s' replica %d: %s '%s' matches neither the assigned device '%s' nor the model device, the ref stays fixed\n",
                     name.c_str(), replica_id, flag.c_str(), val.c_str(), rep.device.empty() ? "-" : rep.device.c_str());
         }
