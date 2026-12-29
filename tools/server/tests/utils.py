@@ -197,7 +197,9 @@ class ServerProcess:
         if self.llama_cache is not None:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
-            env["LLAMA_CACHE"] = "tmp"
+            # TMP_DIR is anchored to this file, a relative default would resolve against the cwd and
+            # make a run from anywhere else download every model again
+            env["LLAMA_CACHE"] = TMP_DIR
         if self.config_dir is not None:
             os.makedirs(self.config_dir, exist_ok=True)
             env["XDG_CONFIG_HOME"] = os.path.abspath(self.config_dir)

@@ -32,7 +32,7 @@ It's possible to override some scenario steps values with environment variables:
 | `LLAMA_BIN_PATH`         | path to `llama` for the `llama serve` tests, default: `../../../build/bin/llama` or `../../../build/bin/Release/llama.exe` on Windows |
 | `DEBUG`                  | to enable steps and server verbose mode `--verbose`                                       |
 | `N_GPU_LAYERS`           | number of model layers to offload to VRAM `-ngl --n-gpu-layers`                                |
-| `LLAMA_CACHE`            | by default server tests re-download models to the `tmp` subfolder. Set this to your cache (e.g. `$HOME/Library/Caches/llama.cpp` on Mac or `$HOME/.cache/llama.cpp` on Unix) to avoid this |
+| `LLAMA_CACHE`            | by default server tests re-download models to a `tmp` folder next to these tests, wherever they are run from. Set this to your cache (e.g. `$HOME/Library/Caches/llama.cpp` on Mac or `$HOME/.cache/llama.cpp` on Unix) to avoid this |
 
 To run slow tests (will download many models, make sure to set `LLAMA_CACHE` if needed):
 

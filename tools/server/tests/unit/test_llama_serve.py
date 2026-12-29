@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
-from utils import ServerPreset
+from utils import ServerPreset, TMP_DIR
 
 
 MODEL = "ggml-org-dev/test-model-stories260K:F32"
@@ -25,7 +25,7 @@ def router(monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", config)
         monkeypatch.setenv("APPDATA", config)
         monkeypatch.setenv("LLAMA_ARG_PORT", str(server.server_port))
-        monkeypatch.setenv("LLAMA_CACHE", os.path.abspath(os.environ.get("LLAMA_CACHE", "tmp")))
+        monkeypatch.setenv("LLAMA_CACHE", os.path.abspath(os.environ.get("LLAMA_CACHE", TMP_DIR)))
         monkeypatch.delenv("LLAMA_API_KEY", raising=False)
         monkeypatch.delenv("LLAMA_ARG_API_KEY_FILE", raising=False)
         try:
