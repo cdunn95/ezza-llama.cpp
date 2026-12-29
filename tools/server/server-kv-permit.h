@@ -7,11 +7,15 @@
 
 // M7 global KV persistence permit coordination (rev E section 3-4).
 //
-// flock is the sole authority for mutual exclusion and ownership. The futex word in
-// the shared table is a notification hint only: every wake, including the 500 ms
-// timeout, re-derives state from flock(LOCK_NB). Per-slot ticket FIFOs give admission
-// fairness within a slot, never across slots. Lock files are never unlinked while
-// active, a new generation re-opens the same inode.
+// flock is the cross-process authority for mutual exclusion and ownership. A per-slot
+// mutex and held ticket also exclude threads sharing one pool instance. The futex word
+// is a notification hint only: every wake, including the 500 ms timeout, re-derives
+// state from the ticket FIFO and flock(LOCK_NB). A shared-table marker names
+// exactly one released ticket when its DONE update fails. Lock files are never unlinked while active,
+// a new generation re-opens the same inode.
+//
+// A pool must not be inherited across fork without exec. Acquisition fails closed in
+// an inherited child; construct a new pool there instead.
 //
 // POSIX only. On Windows the pool is a no-op and KV_THREADS is unenforced.
 class server_kv_permit_pool {
