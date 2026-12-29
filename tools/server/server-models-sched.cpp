@@ -11,6 +11,17 @@
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
 static constexpr int64_t CLAIM_BACKOFF_MS = 1000; // a failed attempt backs off this long
 
+std::string server_throttle_key(const std::string & text) {
+    std::string key;
+    key.reserve(text.size());
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            key += c;
+        }
+    }
+    return key;
+}
+
 // real free host DRAM at admission time, -1 when /proc/meminfo is unreadable
 static int64_t host_free_bytes() {
     FILE * f = std::fopen("/proc/meminfo", "r");
@@ -337,7 +348,7 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
     auto deny = [&](const char * reason) {
         static std::map<std::string, int64_t> deny_ts;
         int64_t now = ggml_time_ms();
-        std::string key = model_id + "#" + std::to_string(replica_id) + reason;
+        std::string key = model_id + "#" + std::to_string(replica_id) + server_throttle_key(reason);
         if (now - deny_ts[key] > 2000) {
             deny_ts[key] = now;
             SRV_INF("claim refused model=%s rid=%d reason=%s\n", model_id.c_str(), replica_id, reason);
@@ -415,27 +426,34 @@ bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std
             }
         }
     };
-    bool exceeded;
+    std::string constraint;
+    // a charge this call installs is undone on the throw path; one that predates it belongs to
+    // an earlier admission and must survive the rollback
+    const bool charge_mine = replica_id >= 0 && held.count(server_replica_key(model_id, replica_id)) == 0;
     try {
-        exceeded = limits_exceeded(lk, model_id, replica_id, /* verbose */ false);
-    } catch (...) {
-        // a permanent denial must not leave the claim-time commitment behind
-        undo_claim();
-        throw;
-    }
-    if (exceeded) {
-        // a pool replica may be admitted on a free eligible destination: its admissibility
-        // follows the destination device, not the unplaced state
-        if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
-            // the claim is denied: nothing it committed may stay behind
-            undo_claim();
-            return deny("memory-pool");
+        const bool exceeded = limits_exceeded(lk, model_id, replica_id, /* verbose */ false, &constraint);
+        if (exceeded) {
+            // a pool replica may be admitted on a free eligible destination: its admissibility
+            // follows the destination device, not the unplaced state
+            if (!pool_destination_available(lk, model_id, replica_id) && pick_victim(lk).empty()) {
+                // the claim is denied: nothing it committed may stay behind
+                const std::string reason = constraint.empty() ? std::string("memory-pool") : "memory-pool: " + constraint;
+                undo_claim();
+                return deny(reason.c_str());
+            }
         }
-    }
-    // the memory estimate is committed with the claim, after the gates: an unmeasured model
-    // skips the charge with a warning, an unmeasurable device was refused above
-    if (replica_id >= 0) {
-        charge_admission(model_id, replica_id);
+        // the memory estimate is committed with the claim, after the gates: an unmeasured model
+        // skips the charge with a warning, an unmeasurable device was refused above
+        if (replica_id >= 0) {
+            charge_admission(model_id, replica_id);
+        }
+    } catch (...) {
+        // an exception must not leave the claim-time commitment behind
+        undo_claim();
+        if (charge_mine) {
+            release(model_id, replica_id);
+        }
+        throw;
     }
     target->loading = true;
     return true;
@@ -675,9 +693,12 @@ void server_models_sched::log_admission_failed(std::unique_lock<std::mutex> & lk
         victim.empty() ? "none" : reason);
 }
 
-bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose) {
+bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose, std::string * out_constraint) {
     if (!has_capacity(lk)) {
         log_admission_failed(lk, name, replica_id, "capacity");
+        if (out_constraint) {
+            *out_constraint = string_format("the model count limit is reached, models_max=%d", models.base_params.models_max);
+        }
         return true;
     }
     if (memory_enabled() && probe_blocked(name, replica_id)) {
@@ -688,6 +709,9 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
                     name.c_str(), rep.device.c_str());
         }
         log_admission_failed(lk, name, replica_id, "memory");
+        if (out_constraint) {
+            *out_constraint = string_format("the memory of device %s cannot be measured", rep.device.c_str());
+        }
         return true;
     }
     auto lit = models.mapping.find(name);
@@ -699,6 +723,9 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
                     name.c_str());
         }
         log_admission_failed(lk, name, replica_id, "host-accounting");
+        if (out_constraint) {
+            *out_constraint = "host memory accounting is unavailable";
+        }
         return true;
     }
     const auto missing = deficit(name, replica_id);
@@ -744,6 +771,15 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
         return false;
     }
     log_admission_failed(lk, name, replica_id, "memory");
+    if (out_constraint) {
+        std::string short_by;
+        for (const auto & [dev, bytes] : missing) {
+            // a deficit under 1 MiB would round down to 0MiB
+            const std::string qty = bytes < (size_t) 1024 * 1024 ? string_format("%zu bytes", bytes) : admission_mib((int64_t) bytes);
+            short_by += (short_by.empty() ? "" : ", ") + qty + " on " + dev;
+        }
+        *out_constraint = "memory is short by " + short_by;
+    }
     return true;
 }
 
@@ -1340,6 +1376,15 @@ std::map<std::string, size_t> server_models_sched::deficit(const std::string & n
     const int64_t host_avail = available("Host", self_key);
     if (host_charge > 0 && host_avail != INT64_MAX && host_charge > host_avail - margin) {
         missing["Host"] = (size_t) (host_charge - std::max<int64_t>(0, host_avail - margin));
+    }
+    // an empty footprint on a device under the margin yields a zero deficit: it is not a short
+    // fall, keeping it would refuse the admission and print a zero quantity
+    for (auto mit = missing.begin(); mit != missing.end(); ) {
+        if (mit->second == 0) {
+            mit = missing.erase(mit);
+        } else {
+            ++mit;
+        }
     }
     return missing;
 }

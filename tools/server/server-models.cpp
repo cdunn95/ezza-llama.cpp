@@ -2641,8 +2641,11 @@ void server_models::load_replica(const std::string & name, int replica_id, const
     // releasing its lock and this lock_guard acquiring allows multiple
     // threads to each observe capacity and all proceed to load.
     // Download workers do not use models_max slots.
-    if (opts.role == SERVER_ROLE_INSTANCE && sched->limits_exceeded(lk, name, replica_id, /* verbose */ false)) {
-        throw std::runtime_error("model limit reached, try again later");
+    std::string constraint;
+    if (opts.role == SERVER_ROLE_INSTANCE && sched->limits_exceeded(lk, name, replica_id, /* verbose */ false, &constraint)) {
+        throw std::runtime_error(constraint.empty()
+            ? std::string("admission refused, try again later")
+            : constraint + ", try again later");
     }
     // commit the memory estimate under this same lock hold: a concurrent admission
     // rechecks under the lock and must see the charge before its own check passes
@@ -3894,7 +3897,26 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                     static std::mutex warn_ts_mu;
                     std::lock_guard<std::mutex> warn_g(warn_ts_mu);
                     const int64_t warn_now = ggml_time_ms();
-                    const std::string warn_key = name + "#" + std::to_string(rid) + e.what();
+                    const std::string warn_key = name + "#" + std::to_string(rid) + server_throttle_key(e.what());
+                    // e.what() is arbitrary text, so distinct keys can arrive without bound. Drop the
+                    // entries that can no longer suppress anything, then cap what is left: an entry
+                    // older than the window reads as absent, so dropping one changes no decision
+                    for (auto wit = warn_ts.begin(); wit != warn_ts.end(); ) {
+                        if (warn_now - wit->second > 2000) {
+                            wit = warn_ts.erase(wit);
+                        } else {
+                            ++wit;
+                        }
+                    }
+                    while (warn_ts.size() >= (size_t) 256) {
+                        auto oldest = warn_ts.begin();
+                        for (auto wit = warn_ts.begin(); wit != warn_ts.end(); ++wit) {
+                            if (wit->second < oldest->second) {
+                                oldest = wit;
+                            }
+                        }
+                        warn_ts.erase(oldest);
+                    }
                     const bool warn = warn_now - warn_ts[warn_key] > 2000;
                     if (warn) {
                         warn_ts[warn_key] = warn_now;

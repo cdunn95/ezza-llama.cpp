@@ -64,6 +64,10 @@ struct server_queue_entry_ref {
 // any-replica (-1) entry of the model. an entry for another replica does not protect this one
 bool server_queue_protected(const std::vector<server_queue_entry_ref> & queue, const std::string & model_id, int replica_id);
 
+// key of a log throttle: digits are dropped. a refusal clause carries a live memory figure, so a
+// key built from the raw text opens a new bucket every cycle and never throttles a repeat
+std::string server_throttle_key(const std::string & text);
+
 // destination of an additional replica: the preferred device when free and in the pool, else
 // the first pool device that is free and accommodates the model, else the first free measurable
 // one. "" when no pool device is eligible
@@ -204,8 +208,9 @@ struct server_models_sched {
     // loading a model
     //
 
-    // true if loading (name, rid) now exceeds models_max or the memory margin
-    bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose = true);
+    // true if loading (name, rid) now exceeds models_max or the memory margin.
+    // out_constraint, when not null, gets a clause naming the constraint that refused the admission
+    bool limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, bool verbose = true, std::string * out_constraint = nullptr);
 
     // one structured log line per failed admission decision, debug-gated: the queue calls this per tick
     void log_admission_failed(std::unique_lock<std::mutex> & lk, const std::string & name, int replica_id, const char * reason);
