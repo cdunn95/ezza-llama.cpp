@@ -121,6 +121,11 @@ common_file_lock::status common_file_lock::try_lock() {
 #endif
 }
 
+// the retry interval starts short and doubles up to the 100 ms this poll has always used:
+// a short critical section is noticed within a few ms, a long-held lock keeps the old rate
+constexpr int poll_first_ms = 5;
+constexpr int poll_max_ms   = 100;
+
 bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
     std::unique_lock<std::mutex> lk(mtx);
 
@@ -137,6 +142,8 @@ bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
         }
     }
 
+    int poll_ms = poll_first_ms;
+
     while (true) {
         switch (try_lock()) {
             case status::acquired:
@@ -147,7 +154,11 @@ bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
                 if (keep_waiting && !keep_waiting()) {
                     return false;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+                poll_ms *= 2;
+                if (poll_ms > poll_max_ms) {
+                    poll_ms = poll_max_ms;
+                }
                 continue;
             case status::error:
                 return false;
