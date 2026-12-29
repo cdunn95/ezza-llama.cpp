@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -21,6 +22,8 @@
 # include <io.h>
 # include <process.h>
 #else
+# include <fcntl.h>
+# include <signal.h>
 # include <sys/stat.h>
 # include <sys/statvfs.h>
 # include <unistd.h>
@@ -60,33 +63,105 @@ static bool is_file_name(const std::string & name) {
     return name.substr(len_body) == FILE_EXT;
 }
 
-// is_file_name with up to two trailing numeric dot-parts (pid, serial) and ".tmp", the pid
-// keeps a fresh tmp of another process apart from a stale one
-static bool is_file_name_tmp(const std::string & name) {
+// one trailing numeric dot-part of a tmp name, the writer's pid or the id of one write
+static bool parse_uint_part(const std::string & part, uint64_t & out) {
+    if (part.empty() || part.size() > 19) {
+        return false;
+    }
+
+    uint64_t value = 0;
+
+    for (const char c : part) {
+        value = value * 10 + (uint64_t) (c - '0');
+    }
+
+    out = value;
+
+    return true;
+}
+
+// the writer names tmps "{name}.cache.{pid}.{id}.tmp": the two trailing numeric dot-parts are the
+// pid of the writer and the id of this write, the rest is the name of the cache file. One parser
+// for every user of the format, a name that does not fit it is not a tmp of this cache
+struct tmp_name_parts {
+    int64_t pid;
+    uint64_t id;
+};
+
+static bool parse_tmp_name(const std::string & name, tmp_name_parts & out) {
     static constexpr size_t len_tmp = 4; // ".tmp"
 
-    if (name.size() <= len_tmp) {
+    // the suffix is checked, not just cut: a name that does not end in it is never a tmp of this
+    // cache and never a candidate for removal, whatever its body looks like
+    if (name.size() <= len_tmp || name.compare(name.size() - len_tmp, len_tmp, ".tmp") != 0) {
         return false;
     }
 
     std::string stem = name.substr(0, name.size() - len_tmp);
 
-    // the writer names tmps "{name}.cache.{pid}.{serial}.tmp": the trailing numeric
-    // dot-parts are stripped, a stem without a numeric part is a tmp of its own
+    uint64_t id  = 0;
+    uint64_t pid = 0;
+    int n_parts = 0;
+
     for (int i = 0; i < 2; ++i) {
         const size_t dot = stem.rfind('.');
+
         if (dot == std::string::npos || dot + 1 == stem.size()
                 || stem.find_first_not_of("0123456789", dot + 1) != std::string::npos) {
             break;
         }
+
+        uint64_t value = 0;
+
+        if (!parse_uint_part(stem.substr(dot + 1), value)) {
+            return false;
+        }
+
+        if (i == 0) {
+            id = value;
+        } else {
+            pid = value;
+        }
+
         stem.erase(dot);
+        n_parts++;
     }
 
-    return is_file_name(stem);
+    // a tmp with fewer parts than the writer makes is not one of this cache, it is left alone
+    if (n_parts != 2 || !is_file_name(stem)) {
+        return false;
+    }
+
+    out.pid = (int64_t) pid;
+    out.id  = id;
+
+    return true;
 }
 
-// a tmp file older than this was left by a killed process
+// is_file_name with the two trailing numeric dot-parts of the writer
+static bool is_file_name_tmp(const std::string & name) {
+    tmp_name_parts parts;
+
+    return parse_tmp_name(name, parts);
+}
+
+// a tmp file older than this is not charged to the used size, it is not being written any more.
+// Age is not proof that its writer is gone, the sweep of the orphan tmps proves that from the pid
 static const int64_t TMP_MAX_AGE_US = 10 * 1000 * 1000;
+
+// the delay between two sweeps of the orphan tmp files. Scanning the directory on every commit
+// would put a readdir and an lstat per entry on the write path, this bounds that cost. The first
+// sweep runs at once, it is the one that reclaims what a crash left, the interval only bounds how
+// long an orphan of another process stays on disk
+static const int64_t TMP_SWEEP_INTERVAL_US = 60 * 1000 * 1000;
+
+// the tmp names one write tries before it gives up: a name already on disk belongs to another
+// writer, the next id of this process is used instead
+static const int TMP_OPEN_ATTEMPTS = 8;
+
+// the delay before a suspect file a sweep could not reclaim is tried again. The first sweep runs
+// as soon as a suspect appears, this bounds only the retries of one that stays
+static const int64_t SUSPECT_SWEEP_RETRY_US = 60 * 1000 * 1000;
 
 // the largest batch a writer thread takes per lock cycle. It matches the writer thread cap of
 // the constructor, std::max(1, std::min(8, params.io_threads)): with one writer thread a long
@@ -101,6 +176,89 @@ static int current_pid() {
     return getpid();
 #endif
 }
+
+// true while the writer of a tmp can still be running. A pid that cannot be resolved counts as
+// alive: keeping a tmp costs disk space, removing one under a live writer costs the write
+static bool pid_alive(int64_t pid) {
+    // no pid a writer of this cache could have had, it is no proof of death. The upper bound keeps
+    // the cast below from wrapping a huge value onto a small one, which could name another process
+    if (pid <= 0 || pid > ((int64_t) 1 << 31) - 1) {
+        return true;
+    }
+
+#ifdef _WIN32
+    const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid);
+
+    if (h != nullptr) {
+        CloseHandle(h);
+
+        return true;
+    }
+
+    // a pid that is gone reports ERROR_INVALID_PARAMETER, any other failure proves nothing
+    return GetLastError() != ERROR_INVALID_PARAMETER;
+#else
+    return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
+#endif
+}
+
+// the tmp ids of this process, shared by every one of its cache objects. Two objects write the
+// same prompt and a per-object counter would hand them the same tmp name
+static std::mutex g_tmp_inflight_mtx;
+static std::set<uint64_t> g_tmp_inflight;
+
+static void tmp_inflight_add(uint64_t id) {
+    std::lock_guard<std::mutex> lk(g_tmp_inflight_mtx);
+
+    g_tmp_inflight.insert(id);
+}
+
+static void tmp_inflight_remove(uint64_t id) {
+    std::lock_guard<std::mutex> lk(g_tmp_inflight_mtx);
+
+    g_tmp_inflight.erase(id);
+}
+
+static bool tmp_inflight_has(uint64_t id) {
+    std::lock_guard<std::mutex> lk(g_tmp_inflight_mtx);
+
+    return g_tmp_inflight.count(id) != 0;
+}
+
+// holds a tmp id in the in-flight set for the scope it lives in
+class tmp_id_guard {
+    public:
+        tmp_id_guard() = default;
+
+        ~tmp_id_guard() {
+            release();
+        }
+
+        void acquire(uint64_t id_) {
+            id   = id_;
+            held = true;
+
+            tmp_inflight_add(id_);
+        }
+
+        void release() {
+            if (held) {
+                held = false;
+
+                tmp_inflight_remove(id);
+            }
+        }
+
+        tmp_id_guard(const tmp_id_guard &) = delete;
+        tmp_id_guard & operator=(const tmp_id_guard &) = delete;
+
+    private:
+        uint64_t id   = 0;
+        bool held = false;
+};
+
+// the id of the next tmp file of this process
+static std::atomic<uint64_t> g_next_tmp_id { 0 };
 
 // CRC32, ISO-HDLC, slicing by 8, the tables are built at load time so the readers and writers need no synchronization
 static const auto CRC_TABLE = [] {
@@ -152,9 +310,27 @@ struct server_cache_disk_crc_error : std::runtime_error {
 };
 
 // an explicit verdict that the file itself cannot be used: a bad magic or version, a header that
-// does not add up, a truncated file, tokens that do not match the name. refresh() marks a file
-// suspect on this type and on server_cache_disk_crc_error only, no other failure can mark one
+// does not add up, tokens that do not match the name. Only this type, server_cache_disk_crc_error
+// and server_cache_disk_truncated_error mark a file suspect, no operational failure can mark one
 struct server_cache_disk_malformed_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// the file ended before the section its own header describes. It is a verdict on the file, the
+// truncation is in the file and no later retry of the read can undo it
+struct server_cache_disk_truncated_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// the read or the sync failed for a reason outside the file, an I/O error, a stale handle, a
+// signal. Nothing is proven about the file by it, the entry is left as it is
+struct server_cache_disk_io_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// the file is there but this process may not read it: an operational failure of the replica, not
+// a verdict on the file, another replica may well hold a good copy of the same prompt
+struct server_cache_disk_permission_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
@@ -270,10 +446,35 @@ static server_cache_disk_checkpoint make_ckpt_header(const common_prompt_checkpo
     return res;
 }
 
-static void read_bytes(FILE * f, void * data, size_t size) {
-    if (fread(data, 1, size, f) != size) {
-        throw server_cache_disk_malformed_error("unexpected end of file");
+// an errno of a failed read, mapped to what it proves: a permission problem is not a verdict on
+// the file either, both leave the entry as it is and a later read can succeed
+[[noreturn]] static void throw_read_error(int err, const char * what) {
+    switch (err) {
+        case EACCES:
+        case EPERM:
+            throw server_cache_disk_permission_error(what);
+        default:
+            throw server_cache_disk_io_error(what);
     }
+}
+
+// a short read is not a verdict on the file: the stream error state tells a failed read apart
+// from a file that really ended before the section its header describes
+static void read_bytes(FILE * f, void * data, size_t size) {
+    const bool full = fread(data, 1, size, f) == size;
+    const int  err  = full ? 0 : errno;
+
+    if (full) {
+        return;
+    }
+
+    // the stream error state is what tells the two apart: set means the read failed, clear means
+    // the file really ended before the section its header describes
+    if (!ferror(f)) {
+        throw server_cache_disk_truncated_error("unexpected end of file");
+    }
+
+    throw_read_error(err, "the read failed");
 }
 
 static void read_bytes_crc(FILE * f, void * data, size_t size, uint32_t & crc) {
@@ -289,12 +490,48 @@ static FILE * open_file(const fs::path & path) {
 #endif
 }
 
-using file_ptr = std::unique_ptr<FILE, decltype(&fclose)>;
+// creates the file and fails with EEXIST when the name is taken: a tmp another writer holds is
+// never truncated or reused. Owner only, the file holds the state of a prompt
+static void close_fd(int fd) {
+#ifdef _WIN32
+    _close(fd);
+#else
+    close(fd);
+#endif
+}
+
+static int open_file_excl(const fs::path & path) {
+#ifdef _WIN32
+    return _wopen(path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#else
+    return open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+#endif
+}
+
+// fclose carries a deallocation attribute, it cannot serve as the template argument of the smart
+// pointer. The closer keeps the same call and adds no behaviour of its own
+struct file_closer {
+    void operator()(FILE * f) const {
+        std::fclose(f);
+    }
+};
+
+using file_ptr = std::unique_ptr<FILE, file_closer>;
 
 static bool same_file_identity(const server_cache_disk_file_identity & a, const server_cache_disk_file_identity & b) {
     if (a.size != b.size) {
         return false;
     }
+#ifdef _WIN32
+    return a.volume_serial == b.volume_serial && a.index_high == b.index_high && a.index_low == b.index_low;
+#else
+    return a.device == b.device && a.inode == b.inode;
+#endif
+}
+
+// the same physical file, ignoring its length: a name that still holds this inode is the file
+// this write created, whatever it has been written to so far
+static bool same_file_instance(const server_cache_disk_file_identity & a, const server_cache_disk_file_identity & b) {
 #ifdef _WIN32
     return a.volume_serial == b.volume_serial && a.index_high == b.index_high && a.index_low == b.index_low;
 #else
@@ -359,6 +596,58 @@ static bool file_fsync(FILE * f) {
 #else
     return FlushFileBuffers((HANDLE) _get_osfhandle(_fileno(f))) != 0;
 #endif
+}
+
+// writes the whole buffer and counts what reached the stream, the caller validates the total
+// against the length the header describes: a short count is the only way a truncated file shows
+// up before the rename
+static bool write_chunk(FILE * f, const void * data, size_t size, size_t & n_written) {
+    if (size == 0) {
+        return true;
+    }
+
+    const size_t n = fwrite(data, 1, size, f);
+    n_written += n;
+
+    return n == size;
+}
+
+// fsyncs the directory, so the rename that published the file and the removals that made room
+// survive a power loss. Without it the atomic-rename protocol proves nothing about durability
+static bool dir_fsync(const fs::path & path_dir) {
+#ifdef _WIN32
+    // no directory handle to sync, FlushFileBuffers on the file covers its metadata
+    (void) path_dir;
+    return true;
+#else
+    const int fd = open(path_dir.string().c_str(), O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0) {
+        return false;
+    }
+
+    const bool res = fsync(fd) == 0;
+    close(fd);
+
+    return res;
+#endif
+}
+
+// unlinks the tmp file of this attempt and only it: the name holds the pid and the id of this
+// write, but a name taken over in the meantime is another writer's work and is left alone
+static void remove_tmp_owned(const fs::path & path_tmp, const server_cache_disk_file_identity & expected, bool known) {
+    std::error_code ec;
+
+    if (known) {
+        server_cache_disk_file_identity actual;
+
+        if (!file_identity_from_path(path_tmp, actual) || !same_file_instance(actual, expected)) {
+            SRV_TRC(" - keeping '%s', it is not the tmp file this write created\n", path_tmp.string().c_str());
+            return;
+        }
+    }
+
+    fs::remove(path_tmp, ec);
 }
 
 // reads the header and the tokens, the file is left at the start of the state
@@ -492,19 +781,31 @@ void server_prompt_cache_disk::refresh() {
     // directory stays still
     const auto t_scan = fs::last_write_time(dir, ec);
 
-    for (const auto & file : fs::directory_iterator(dir, ec)) {
+    // names whose read failed for an operational reason: their index entry is kept as it is,
+    // erasing it would hide a healthy file from find() until the directory moves on again
+    std::set<std::string> skipped;
+
+    std::error_code ec_scan;
+    fs::directory_iterator it_scan(dir, ec_scan);
+
+    // an incomplete scan must not rewrite the index: a directory that could not be opened would
+    // otherwise erase every entry. The marker is left alone, so the next refresh_if_dir_changed()
+    // scans again
+    if (ec_scan) {
+        SRV_WRN("failed to scan '%s': %s\n", dir.string().c_str(), ec_scan.message().c_str());
+        return;
+    }
+
+    for (const auto & file : it_scan) {
         if (!file.is_regular_file(ec)) {
             continue;
         }
 
         const std::string name = file.path().filename().string();
 
+        // a tmp belongs to a writer that may still be running and an old mtime does not say it is
+        // gone. The sweep of a writer thread reclaims it, a read never removes one
         if (is_file_name_tmp(name)) {
-            // another process may be mid-write, only the aged ones are stale
-            const auto t_used = file.last_write_time(ec);
-            if (fs::file_time_type::clock::now() - t_used > std::chrono::microseconds(TMP_MAX_AGE_US)) {
-                fs::remove(file.path(), ec);
-            }
             continue;
         }
 
@@ -512,9 +813,23 @@ void server_prompt_cache_disk::refresh() {
             continue;
         }
 
-        file_ptr in(open_file(file.path()), &fclose);
+        file_ptr in(open_file(file.path()));
         server_cache_disk_file_identity identity;
-        if (!in || !file_identity_from_handle(in.get(), identity)) {
+
+        // a file that is gone leaves the index with it. Any other open failure is operational and
+        // proves nothing about the file, its entry is kept and the next scan reads it again
+        if (!in) {
+            if (errno != ENOENT) {
+                SRV_WRN("skipping '%s': %s\n", name.c_str(), std::strerror(errno));
+                skipped.insert(name);
+            }
+
+            continue;
+        }
+
+        if (!file_identity_from_handle(in.get(), identity)) {
+            SRV_WRN("skipping '%s': the file identity is unavailable\n", name.c_str());
+            skipped.insert(name);
             continue;
         }
 
@@ -564,8 +879,18 @@ void server_prompt_cache_disk::refresh() {
                 entry.suspect = true;
                 refreshed.push_back(std::move(entry));
                 continue;
+            } catch (const server_cache_disk_truncated_error & e) {
+                // the file ended inside a section it claims to hold, the truncation is in the file
+                SRV_WRN("'%s': %s, marking it suspect, the writer reclaims it\n", name.c_str(), e.what());
+                entry.tokens  = server_tokens();
+                entry.suspect = true;
+                refreshed.push_back(std::move(entry));
+                continue;
             } catch (const std::exception & e) {
+                // an operational failure is not a verdict on the file: the entry is kept and the
+                // next scan reads it again
                 SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
+                skipped.insert(name);
                 continue;
             }
         }
@@ -588,7 +913,9 @@ void server_prompt_cache_disk::refresh() {
         });
 
         if (it == merged.end()) {
-            if (changed) {
+            // a file this pass could not read is kept in the index: erasing it would hide a
+            // healthy file until the directory moves on again
+            if (changed || skipped.count(cur->name) > 0) {
                 merged.splice(merged.end(), entries, cur);
             } else {
                 cur = entries.erase(cur);
@@ -613,6 +940,13 @@ void server_prompt_cache_disk::refresh() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
+
+    // the gate is raised here and not during the scan: a sweep that ran between the verdict and
+    // this point would otherwise clear it and leave the suspect it never saw behind
+    if (std::any_of(entries.begin(), entries.end(), [](const auto & e) { return e.suspect; })) {
+        suspects_pending.store(true);
+    }
+
     dir_mtime = t_scan;
 }
 
@@ -728,6 +1062,9 @@ void server_prompt_cache_disk::mark_suspect(const std::string & name, const serv
     if (it != entries.end()) {
         it->suspect   = true;
         it->validated = false;
+
+        // the gate of reclaim_suspects(): a replica that queues no write has no other trigger
+        suspects_pending.store(true);
     }
 }
 
@@ -1053,8 +1390,9 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
             return true;
         }
 
-        // an allocation failure is not worth a second pass, the file is intact
-        if (outcome == read_outcome::no_memory) {
+        // an allocation failure and an operational failure are not worth a second pass, the file
+        // itself is not the problem
+        if (outcome == read_outcome::no_memory || outcome == read_outcome::io_error) {
             return false;
         }
 
@@ -1114,15 +1452,23 @@ server_prompt_cache_disk::read_outcome server_prompt_cache_disk::read(const std:
     std::string reason;
 
     try {
-        file_ptr in(open_file(dir / name), &fclose);
+        file_ptr in(open_file(dir / name));
         if (!in) {
+            // only a missing file is gone, an open that failed for another reason is operational
+            if (errno != ENOENT) {
+                throw_read_error(errno, "the file could not be opened");
+            }
+
             SRV_TRC(" - '%s' is gone\n", name.c_str());
             return read_outcome::gone;
         }
 
         server_cache_disk_file_identity identity_actual;
+
+        // not an errno lookup: the identity call does not set one on every platform, and neither
+        // classification would mark the file, so the operational error is stated as it is
         if (!file_identity_from_handle(in.get(), identity_actual)) {
-            throw server_cache_disk_stale_error("the file identity is unavailable");
+            throw server_cache_disk_io_error("the file identity is unavailable");
         }
         if (!same_file_identity(identity_actual, identity_indexed)) {
             throw server_cache_disk_stale_error("the file was replaced");
@@ -1162,7 +1508,8 @@ server_prompt_cache_disk::read_outcome server_prompt_cache_disk::read(const std:
 
             size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
             if (size_checkpoints > header.size_checkpoints) {
-                throw std::runtime_error("invalid checkpoint size");
+                // the checkpoints of the file add up past the section its own header describes
+                throw server_cache_disk_malformed_error("invalid checkpoint size");
             }
 
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -1200,23 +1547,41 @@ server_prompt_cache_disk::read_outcome server_prompt_cache_disk::read(const std:
         outcome = read_outcome::broken;
         is_crc  = true;
         reason  = e.what();
+    } catch (const server_cache_disk_malformed_error & e) {
+        outcome = read_outcome::broken;
+        reason  = e.what();
+    } catch (const server_cache_disk_truncated_error & e) {
+        outcome = read_outcome::broken;
+        reason  = e.what();
+    } catch (const server_cache_disk_io_error & e) {
+        // the read failed outside the file, the file is not proven bad by it
+        outcome = read_outcome::io_error;
+        reason  = e.what();
+    } catch (const server_cache_disk_permission_error & e) {
+        outcome = read_outcome::io_error;
+        reason  = e.what();
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", name.c_str(), e.what());
         return read_outcome::no_memory;
     } catch (const std::exception & e) {
-        outcome = read_outcome::broken;
+        // a failure that cannot be classified is not a verdict on the file either: quarantining
+        // on it would let an operational hiccup destroy a healthy snapshot
+        outcome = read_outcome::io_error;
         reason  = e.what();
     }
 
     // the read path holds no directory lock, so it cannot unlink: a file another process is
-    // replacing could be removed here under a live writer. The matching entry is marked suspect
-    // instead, find() stops offering it and a writer reclaims the file at its next janitor pass
+    // replacing could be removed here under a live writer. A file a read proved unusable is marked
+    // suspect instead, find() stops offering it and a writer reclaims the file at its next janitor
+    // pass. A stale or operational failure leaves the entry as it is, the file it met can be good
     // a successful read skips this and falls through to the success path below
     if (outcome != read_outcome::ok) {
         std::lock_guard<std::mutex> lk(mutex);
 
         if (outcome == read_outcome::stale) {
             SRV_TRC("'%s': %s\n", name.c_str(), reason.c_str());
+        } else if (outcome == read_outcome::io_error) {
+            SRV_WRN("'%s': the read failed, %s, the file is left as it is\n", name.c_str(), reason.c_str());
         } else {
             SRV_WRN("'%s': %s\n", name.c_str(), reason.c_str());
 
@@ -1252,6 +1617,117 @@ server_prompt_cache_disk::read_outcome server_prompt_cache_disk::read(const std:
     state = std::move(res);
 
     return read_outcome::ok;
+}
+
+void server_prompt_cache_disk::reclaim_suspects() {
+    if (!suspects_pending.load() || stopping.load()) {
+        return;
+    }
+
+    const int64_t t_now   = ggml_time_us();
+    const int64_t t_retry = t_suspect_retry.load();
+
+    if (t_retry != 0 && t_now < t_retry) {
+        return;
+    }
+
+    // janitor(false) runs the ttl and the suspect passes only, no eviction: this is the
+    // reclamation of quarantined files, not making room. It runs on a writer thread, the
+    // inference thread is never made to wait for it
+    janitor(false);
+
+    // the gate is cleared under the same mutex every marker takes, so a mark that lands while
+    // this pass runs is seen by it and one that lands after it re-opens the gate. Clearing it
+    // outside the lock would let the two interleave and drop a suspect on the floor
+    bool still = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        still = std::any_of(entries.begin(), entries.end(), [](const auto & e) { return e.suspect; });
+
+        if (!still) {
+            t_suspect_retry.store(0);
+            suspects_pending.store(false);
+        }
+    }
+
+    // a suspect is still there, the next delay tries once more rather than scanning every wake
+    if (still) {
+        t_suspect_retry.store(t_now + SUSPECT_SWEEP_RETRY_US);
+    }
+}
+
+// reclaims the tmp files no writer can be using any more. An old mtime proves nothing on its own,
+// a slow writer is still writing, so the proof is the pid of the writer being gone or, for this
+// process, an id that is no longer in flight. It runs on a writer thread under the directory lock,
+// the read path never removes a tmp
+void server_prompt_cache_disk::sweep_orphan_tmps() {
+    if (stopping.load()) {
+        return;
+    }
+
+    const int64_t t_now   = ggml_time_us();
+    const int64_t t_next  = t_tmp_sweep.load();
+
+    if (t_next != 0 && t_now < t_next) {
+        return;
+    }
+
+    // the deadline is set before the scan: a sweep that finds nothing must not run again on the
+    // next wake, and one that fails keeps the deadline instead of retrying at once
+    t_tmp_sweep.store(t_now + TMP_SWEEP_INTERVAL_US);
+
+    // one attempt only, a lock another replica holds means the next sweep tries again
+    dir_lock_scope dir_lock(lock, [] { return false; });
+
+    if (!dir_lock.acquired()) {
+        return;
+    }
+
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+
+    // an incomplete scan proves nothing about the tmps, the next sweep tries again
+    if (ec) {
+        SRV_WRN("failed to scan '%s' for orphan tmp files: %s\n", dir.string().c_str(), ec.message().c_str());
+
+        return;
+    }
+
+    std::vector<fs::path> orphans;
+
+    for (const auto & file : it) {
+        if (!file.is_regular_file(ec)) {
+            continue;
+        }
+
+        const std::string name = file.path().filename().string();
+
+        tmp_name_parts parts;
+
+        // a name that is not the tmp format of this cache is not ours to remove
+        if (!parse_tmp_name(name, parts)) {
+            continue;
+        }
+
+        if (parts.pid == current_pid()) {
+            // an id in the set is a tmp a writer of this process is still holding
+            if (tmp_inflight_has(parts.id)) {
+                continue;
+            }
+        } else if (pid_alive(parts.pid)) {
+            continue;
+        }
+
+        orphans.push_back(file.path());
+    }
+
+    for (const auto & path : orphans) {
+        if (fs::remove(path, ec)) {
+            SRV_TRC(" - reclaiming the tmp file '%s' of a writer that is gone\n", path.string().c_str());
+        } else if (ec) {
+            SRV_WRN("failed to reclaim the tmp file '%s': %s\n", path.string().c_str(), ec.message().c_str());
+        }
+    }
 }
 
 void server_prompt_cache_disk::janitor(bool evict) {
@@ -1358,26 +1834,15 @@ void server_prompt_cache_disk::janitor(bool evict) {
             continue;
         }
         const std::string name = file.path().filename().string();
-        if (!is_file_name_tmp(name)) {
+
+        tmp_name_parts parts;
+        if (!parse_tmp_name(name, parts)) {
             continue;
         }
-        // this process's own tmp files are already counted via writing_size: the pid is
-        // the trailing numeric dot-part, or the one before an optional serial
-        const std::string stem = name.substr(0, name.size() - 4);
-        bool own_tmp = false;
-        size_t part_end = stem.size();
-        for (int i = 0; i < 2 && part_end > 0; ++i) {
-            const size_t dot = stem.rfind('.', part_end - 1);
-            if (dot == std::string::npos) {
-                break;
-            }
-            if (stem.substr(dot + 1, part_end - dot - 1) == std::to_string(current_pid())) {
-                own_tmp = true;
-                break;
-            }
-            part_end = dot;
-        }
-        if (own_tmp) {
+
+        // this process's own tmp files are already counted via writing_size, a second count would
+        // over-count. The sweep is what reclaims the ones no writer holds
+        if (parts.pid == current_pid()) {
             continue;
         }
         const auto t_used = file.last_write_time(ec);
@@ -1482,9 +1947,12 @@ bool server_prompt_cache_disk::check_min_free(const fs::path & dir, size_t min_f
 server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_disk(write_job & job) {
     const int64_t t_start = ggml_time_us();
 
-    const fs::path path     = dir / job.name;
-    // the serial keeps the tmp names of concurrent writers of one process apart
-    const fs::path path_tmp = dir / (job.name + "." + std::to_string(current_pid()) + "." + std::to_string(next_tmp_serial.fetch_add(1)) + ".tmp");
+    const fs::path path = dir / job.name;
+
+    // the tmp name is built when the file is created, below. The id comes from a process wide
+    // counter, a per-object one would give two cache objects of one process the same name
+    fs::path path_tmp;
+    uint64_t tmp_id = g_next_tmp_id.fetch_add(1);
 
     // drft may be null, save() computes the header size null-tolerantly
     static const common_state_data empty_drft;
@@ -1557,46 +2025,107 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
     // crash-safety ordering: the data is fsynced before the atomic rename makes it visible
     const int64_t t_io0 = server_kv_trace() ? ggml_time_us() : 0;
     std::error_code ec;
-    FILE * f = fopen(path_tmp.string().c_str(), "wb");
+    FILE * f      = nullptr;
+    int open_err  = 0;
+
+    // the id is in the in-flight set before the file is created, so a sweep that sees the tmp finds
+    // it there and keeps it. The guard releases it when this write is over
+    tmp_id_guard tmp_inflight;
+
+    // O_EXCL: a name already on disk belongs to another writer, it is never truncated or reused
+    for (int attempt = 0; f == nullptr && attempt < TMP_OPEN_ATTEMPTS; ++attempt) {
+        path_tmp = dir / (job.name + "." + std::to_string(current_pid()) + "." + std::to_string(tmp_id) + ".tmp");
+
+        tmp_inflight.acquire(tmp_id);
+
+        const int fd = open_file_excl(path_tmp);
+
+        open_err = errno;
+
+        if (fd < 0) {
+            tmp_inflight.release();
+
+            if (open_err != EEXIST) {
+                break; // an operational failure, another name cannot help
+            }
+
+            tmp_id = g_next_tmp_id.fetch_add(1);
+
+            continue;
+        }
+
+        f = fdopen(fd, "wb");
+
+        if (f == nullptr) {
+            open_err = errno;
+
+            close_fd(fd);
+            tmp_inflight.release();
+            fs::remove(path_tmp, ec); // the empty file is this attempt's, no writer holds the name
+
+            break;
+        }
+    }
 
     if (f == nullptr) {
-        SRV_ERR("failed to open '%s': %s\n", path_tmp.string().c_str(), std::strerror(errno));
+        SRV_ERR("failed to open '%s': %s\n", path_tmp.string().c_str(), std::strerror(open_err));
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
         return write_outcome::retry;
     }
 
-#ifndef _WIN32
-    fs::permissions(path_tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-#endif
+    // the inode this attempt created: the cleanup and the check below only act on a name that
+    // still holds it, a tmp file replaced in the meantime is another writer's work
+    server_cache_disk_file_identity tmp_identity;
+    const bool tmp_identity_known = file_identity_from_handle(f, tmp_identity);
 
-    bool ok = fwrite(&job.header, sizeof(job.header), 1, f) == 1;
-    ok = ok && fwrite(job.tokens_data.data(), 1, job.tokens_data.size(), f) == job.tokens_data.size();
-    ok = ok && fwrite(job.main->data(),       1, job.main->size(),       f) == job.main->size();
-    ok = ok && fwrite(drft.data(),            1, drft.size(),            f) == drft.size();
+    // no short circuit on any of the writes: every chunk is attempted and counted, so one
+    // failure is not hidden behind another and the total below is the whole truth
+    size_t n_written = 0;
+    bool   ok        = write_chunk(f, &job.header, sizeof(job.header), n_written);
+
+    ok = write_chunk(f, job.tokens_data.data(), job.tokens_data.size(), n_written) && ok;
+    ok = write_chunk(f, job.main->data(),       job.main->size(),       n_written) && ok;
+    ok = write_chunk(f, drft.data(),            drft.size(),            n_written) && ok;
 
     for (const auto & ckpt : job.checkpoints) {
         const server_cache_disk_checkpoint ckpt_header = make_ckpt_header(*ckpt);
 
-        ok = ok && fwrite(&ckpt_header, sizeof(ckpt_header), 1, f) == 1;
-        ok = ok && fwrite(ckpt->data_tgt.data(),  1, ckpt_header.size_tgt,  f) == ckpt_header.size_tgt;
-        ok = ok && fwrite(ckpt->data_dft.data(),  1, ckpt_header.size_dft,  f) == ckpt_header.size_dft;
-        ok = ok && fwrite(ckpt->data_spec.data(), 1, ckpt_header.size_spec, f) == ckpt_header.size_spec;
+        ok = write_chunk(f, &ckpt_header, sizeof(ckpt_header),   n_written) && ok;
+        ok = write_chunk(f, ckpt->data_tgt.data(), ckpt_header.size_tgt,  n_written) && ok;
+        ok = write_chunk(f, ckpt->data_dft.data(), ckpt_header.size_dft,  n_written) && ok;
+        ok = write_chunk(f, ckpt->data_spec.data(), ckpt_header.size_spec, n_written) && ok;
     }
 
-    fflush(f);
-    ok = ok && file_fsync(f);
-    fclose(f);
+    // the flush, the sync and the close are checked too: a buffered tail the flush dropped and a
+    // close that reports an error both leave the file short of what was handed to the stream
+    const bool clean   = ok && ferror(f) == 0;
+    const bool flushed = fflush(f) == 0;
+    const bool synced  = file_fsync(f);
+    const bool closed  = fclose(f) == 0;
+    f = nullptr;
+
+    const bool write_ok = clean && flushed && synced && closed;
 
     if (server_kv_trace()) {
         SRV_DBG("__KV_TRACE__ write+fsync '%s' us=%lld ok=%d\n", job.name.c_str(),
-                (long long) (ggml_time_us() - t_io0), (int) ok);
+                (long long) (ggml_time_us() - t_io0), (int) write_ok);
     }
 
-    if (!ok) {
-        SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
-        fs::remove(path_tmp, ec);
+    // the file on disk is validated against the length that was intended, before it can be
+    // published: fwrite can report a full count while the flush drops the tail, and a size limit
+    // or a full filesystem truncates the write without any of the calls above failing
+    server_cache_disk_file_identity tmp_actual;
+    const bool tmp_checked = file_identity_from_path(path_tmp, tmp_actual);
+
+    if (!write_ok || !tmp_checked || tmp_actual.size != job.size_file ||
+            (tmp_identity_known && !same_file_instance(tmp_actual, tmp_identity))) {
+        SRV_ERR("failed to write '%s': %zu of %zu bytes, clean = %d, fflush = %d, fsync = %d, fclose = %d\n",
+                path_tmp.string().c_str(), n_written, job.size_file, (int) clean, (int) flushed,
+                (int) synced, (int) closed);
+
+        remove_tmp_owned(path_tmp, tmp_identity, tmp_identity_known);
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
@@ -1611,7 +2140,7 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
         job_tokens = server_tokens::deserialize(packed, params.has_mtmd);
     } catch (const std::exception & e) {
         SRV_WRN("failed to deserialize the tokens of '%s': %s\n", job.name.c_str(), e.what());
-        fs::remove(path_tmp, ec);
+        remove_tmp_owned(path_tmp, tmp_identity, tmp_identity_known);
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
@@ -1623,7 +2152,7 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
 
     if (params.min_free_mib > 0 && !check_min_free(dir, params.min_free_mib)) {
         SRV_WRN(" - not enough free disk space for '%s', skipping\n", job.name.c_str());
-        fs::remove(path_tmp, ec);
+        remove_tmp_owned(path_tmp, tmp_identity, tmp_identity_known);
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
@@ -1643,7 +2172,7 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
             warned = true;
             SRV_WRN("%s", "failed to lock the disk prompt cache directory, do not share it with another server\n");
         }
-        fs::remove(path_tmp, ec);
+        remove_tmp_owned(path_tmp, tmp_identity, tmp_identity_known);
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
@@ -1680,7 +2209,7 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
         dir_lock.release();
 
         SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
-        fs::remove(path_tmp, ec);
+        remove_tmp_owned(path_tmp, tmp_identity, tmp_identity_known);
 
         std::lock_guard<std::mutex> lk(mutex);
         stats.n_writes_dropped++;
@@ -1703,8 +2232,39 @@ server_prompt_cache_disk::write_outcome server_prompt_cache_disk::write_job_to_d
                 prefix_victims.size(), job.name.c_str());
     }
 
+    // the rename and the removals above changed directory entries, they are synced while the lock
+    // is still held, or the atomic rename proves nothing about durability. A failure here is NOT a
+    // failed write: the file is published, only the durability of the entry is unproven, and
+    // reporting it as a failure would be the lie in the other direction
+    if (!dir_fsync(dir)) {
+        const uint64_t n_sync_failed = ++n_dir_sync_failed;
+
+        if (n_sync_failed == 1 || (n_sync_failed % 1000) == 0) {
+            SRV_WRN("the directory fsync failed after the commit of '%s', the file is published but its rename is not durable (%llu so far)\n",
+                    job.name.c_str(), (unsigned long long) n_sync_failed);
+        }
+    }
+
+    // the identity of the committed file, for the index. It is looked up twice, by path and then
+    // through the open handle: the lookup failing says nothing about the publication, which has
+    // already happened. What is not observed is not invented, so the entry keeps no identity and
+    // stays unvalidated rather than pointing the index at an instance nobody has seen
     server_cache_disk_file_identity committed_identity;
-    const bool committed_identity_valid = file_identity_from_path(path, committed_identity);
+    bool committed_identity_valid = file_identity_from_path(path, committed_identity);
+
+    if (!committed_identity_valid) {
+        file_ptr in(open_file(path));
+
+        if (in && file_identity_from_handle(in.get(), committed_identity)) {
+            committed_identity_valid = true;
+        }
+    }
+
+    if (!committed_identity_valid) {
+        SRV_WRN("'%s' is committed but its identity could not be read, it is indexed unvalidated and is_committed() stays false for it\n",
+                job.name.c_str());
+    }
+
     const auto t_committed = fs::last_write_time(path, ec);
 
     // the janitor takes the same lock, it must be free by now
@@ -1746,6 +2306,14 @@ void server_prompt_cache_disk::writer_loop() {
     std::list<write_job> jobs;
 
     for (;;) {
+        // a suspect file a read quarantined has no other reclamation trigger on a replica that
+        // never queues a write. One atomic read per wake when there is nothing to reclaim
+        reclaim_suspects();
+
+        // the tmp files a writer that died mid-write left behind have no other trigger either.
+        // Throttled, so an idle process costs one atomic read per wake and one scan per interval
+        sweep_orphan_tmps();
+
         size_t batch_size = 0;
         std::function<void()> handoff;
         size_t n_dropped = 0;

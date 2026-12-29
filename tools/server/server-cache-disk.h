@@ -111,9 +111,11 @@ struct server_prompt_cache_disk_entry {
     uint32_t fp_drft        = 0;
     uint32_t fp_checkpoints = 0;
 
-    // a read of this file failed and the file was not removed: the read path holds no directory
-    // lock, so it cannot unlink safely. find() skips a suspect entry and the writer reclaims the
-    // file at its next janitor pass, under a directory lock it already holds
+    // a read proved this file cannot be used: a bad magic or version, a header that does not add
+    // up, a section that runs past the end of the file, or a CRC mismatch. An operational failure,
+    // a stale identity and a vanished file do NOT set it, they say nothing about the file. It is
+    // not removed here, the read path holds no directory lock: find() skips the entry and a writer
+    // reclaims the file at its next janitor pass, or from reclaim_suspects() when no write is queued
     bool     suspect   = false;
     bool     validated = false; // full payload validated or committed for this physical instance
 };
@@ -223,14 +225,26 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
 
-    // the classes of a failed read, the caller decides on a retry from them
-    enum class read_outcome { ok, gone, stale, broken, no_memory };
+    // the classes of a failed read, the caller decides on a retry from them. broken is a verdict
+    // on the file and quarantines the entry, io_error is not: an operational failure leaves the
+    // entry as it is, the file may well be good and a later read succeed
+    enum class read_outcome { ok, gone, stale, broken, io_error, no_memory };
 
     // reads the file of that name: the entry is re-found under the mutex, the bulk read runs
-    // outside it, no iterator crosses that boundary. Only a broken read marks the entry suspect, a
-    // stale one does not, the file it met is a valid newer commit. Nothing is unlinked on any path,
-    // the read path holds no directory lock
+    // outside it, no iterator crosses that boundary. Only a verdict on the file marks the entry
+    // suspect, a stale identity and an operational failure do not, the file they met can be a
+    // valid newer commit or a perfectly good one. Nothing is unlinked on any path, the read path
+    // holds no directory lock
     read_outcome read(const std::string & name, server_prompt_cache_state & state);
+
+    // reclaims the suspect files of the index from a writer thread. A replica that never queues a
+    // write has no other reclamation trigger, and without this a file it quarantined stays on its
+    // disk for the life of the process
+    void reclaim_suspects();
+
+    // reclaims the tmp files of writers that are gone from a writer thread. Age is not the proof,
+    // the pid of the writer is: a slow writer is still writing and keeps its tmp file
+    void sweep_orphan_tmps();
 
     // the result of a removal: absent means the index held no entry for that name, nothing was
     // unlinked. already_gone means the unlink found nothing to unlink, another process removed the
@@ -321,7 +335,21 @@ private:
     // identities with a job in flight, save() refuses to queue a duplicate so only one
     // job per identity is ever writing and renaming
     std::set<std::string> names_writing;
-    std::atomic<uint64_t> next_tmp_serial { 0 };
+
+    // directory fsyncs that failed after a successful rename: the file is published, only the
+    // durability of its entry is unproven. Counted because the failure repeats on every commit
+    std::atomic<uint64_t> n_dir_sync_failed { 0 };
+
+    // the idle reclamation gate: set when a suspect appears in the index, cleared when a sweep
+    // finds none left. A replica with nothing to reclaim does no sweep at all
+    std::atomic<bool> suspects_pending { false };
+
+    // the earliest next sweep after one that left suspects behind, 0 = a sweep is due now.
+    // It bounds the retries of a file that could not be reclaimed, without polling
+    std::atomic<int64_t> t_suspect_retry { 0 };
+
+    // the earliest next sweep of the orphan tmp files, 0 = a sweep is due now
+    std::atomic<int64_t> t_tmp_sweep { 0 };
 
     common_file_lock lock;
 
