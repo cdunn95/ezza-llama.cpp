@@ -377,8 +377,11 @@ static void test_server_prompt_cache_disk(testing & t) {
         disk.flush();
         t.assert_true("save again", disk.save(state));
         disk.flush();
-        t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
-        t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+        // front() of an empty list is undefined: gate the read so a save that indexed nothing is
+        // reported as a failed assertion instead of dereferencing garbage
+        if (t.assert_equal("one file", (size_t) 1, disk.get_entries().size())) {
+            t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+        }
         // the identical second save is skipped, the write counts quantify the dedup
         t.assert_equal("one file written", (uint64_t) 1, disk.get_stats().n_saves);
         t.assert_equal("duplicate write skipped", (uint64_t) 1, disk.get_stats().n_writes_dedup);
@@ -387,14 +390,16 @@ static void test_server_prompt_cache_disk(testing & t) {
     {
         // the files are found again after a restart
         server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
-        t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
-
-        const auto & entry = disk.get_entries().front();
-        t.assert_equal("n_tokens", n_tok, entry.tokens.size());
-        t.assert_equal("tokens in the index", n_tok, entry.tokens.get_common_prefix(tokens));
-
         const auto other = make_cache_state(n_tok + 50, 2, 10);
-        t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.tokens));
+
+        // front() of an empty list is undefined: gate the reads so a scan that found nothing is
+        // reported as a failed assertion instead of dereferencing garbage
+        if (t.assert_equal("scan", (size_t) 1, disk.get_entries().size())) {
+            const auto & entry = disk.get_entries().front();
+            t.assert_equal("n_tokens", n_tok, entry.tokens.size());
+            t.assert_equal("tokens in the index", n_tok, entry.tokens.get_common_prefix(tokens));
+            t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.tokens));
+        }
 
         const size_t n_max = 100000;
 
@@ -431,8 +436,11 @@ static void test_server_prompt_cache_disk(testing & t) {
         longer.prompt.tokens.push_back(3);
         t.assert_true("save longer", disk.save(longer));
         disk.flush();
-        t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
-        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
+        // back() of an empty list is undefined: gate the read so a merge that kept nothing is
+        // reported as a failed assertion instead of dereferencing garbage
+        if (t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size())) {
+            t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
+        }
     }
 
     {
@@ -442,22 +450,30 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         // another model sees the files but cannot use them
         server_prompt_cache_disk disk(make_disk_params(dir, "fedcba9876543210", 0));
-        t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
-        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
-        t.assert_true("other compat, size", disk.size() > 2000);
-        t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
+        // front() of an empty list is undefined: gate the reads so a scan that found nothing is
+        // reported as a failed assertion instead of dereferencing garbage
+        if (t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size())) {
+            t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
+            t.assert_true("other compat, size", disk.size() > 2000);
+            t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
+        }
     }
 
     {
         // room for two files of this size
         server_prompt_cache_disk disk(make_disk_params(dir, compat, 4000));
-        const std::string oldest = disk.get_entries().front().name;
 
-        t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
-        disk.flush();
-        t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
-        t.assert_true("oldest file removed", !fs::exists(dir / oldest));
-        t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+        // front() of an empty list is undefined and the eviction below works on the name the index
+        // holds: gate the reads so a scan that found nothing is reported as a failed assertion
+        if (t.assert_true("the scan finds a file to evict", !disk.get_entries().empty())) {
+            const std::string oldest = disk.get_entries().front().name;
+
+            t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+            disk.flush();
+            t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
+            t.assert_true("oldest file removed", !fs::exists(dir / oldest));
+            t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+        }
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
@@ -466,73 +482,77 @@ static void test_server_prompt_cache_disk(testing & t) {
         // a truncated file cannot be read: the read path unlinks nothing, it quarantines the
         // entry and the other match is loaded in its place
         server_prompt_cache_disk disk(make_disk_params(dir, compat, 0));
-        const auto & entry = disk.get_entries().front();
-        const fs::path path = dir / entry.name;
-        const std::string name_broken = entry.name;
-        fs::resize_file(path, fs::file_size(path) - 1);
+        // front() of an empty list is undefined and everything below works on the file the index
+        // holds: gate the reads so a scan that found nothing is reported as a failed assertion
+        if (t.assert_true("the scan finds a file to truncate", !disk.get_entries().empty())) {
+            const auto & entry = disk.get_entries().front();
+            const fs::path path = dir / entry.name;
+            const std::string name_broken = entry.name;
+            fs::resize_file(path, fs::file_size(path) - 1);
 
-        server_prompt_cache_state loaded;
-        t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
+            server_prompt_cache_state loaded;
+            t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
 
-        // the truncation changes the size, so read() meets an identity that is no longer the one
-        // on disk and throws stale before it can judge the content. Nothing is unlinked and the
-        // stale verdict does not mark anything: the rescan that follows reindexes the file, its
-        // header no longer adds up against the file and the entry comes back suspect with no
-        // tokens. The corrupt entry and the healthy sibling are both still indexed
-        t.assert_equal("broken file quarantined, not removed", (size_t) 2, disk.get_entries().size());
-        t.assert_true("broken file kept on disk", fs::exists(path));
+            // the truncation changes the size, so read() meets an identity that is no longer the one
+            // on disk and throws stale before it can judge the content. Nothing is unlinked and the
+            // stale verdict does not mark anything: the rescan that follows reindexes the file, its
+            // header no longer adds up against the file and the entry comes back suspect with no
+            // tokens. The corrupt entry and the healthy sibling are both still indexed
+            t.assert_equal("broken file quarantined, not removed", (size_t) 2, disk.get_entries().size());
+            t.assert_true("broken file kept on disk", fs::exists(path));
 
-        // the quarantine is real and not merely a count: the entry of the truncated file is still
-        // indexed, it is marked suspect and it offers no tokens to find()
-        {
-            bool found_broken = false;
-            bool suspect_broken = false;
-            size_t n_tokens_broken = 0;
+            // the quarantine is real and not merely a count: the entry of the truncated file is still
+            // indexed, it is marked suspect and it offers no tokens to find()
+            {
+                bool found_broken = false;
+                bool suspect_broken = false;
+                size_t n_tokens_broken = 0;
 
-            for (const auto & e : disk.get_entries()) {
-                if (e.name == name_broken) {
-                    found_broken      = true;
-                    suspect_broken    = e.suspect;
-                    n_tokens_broken   = e.tokens.size();
+                for (const auto & e : disk.get_entries()) {
+                    if (e.name == name_broken) {
+                        found_broken      = true;
+                        suspect_broken    = e.suspect;
+                        n_tokens_broken   = e.tokens.size();
+                    }
                 }
+
+                t.assert_true("the truncated file is still indexed", found_broken);
+                t.assert_true("the truncated file is suspect", suspect_broken);
+                t.assert_equal("the truncated file offers no tokens", (size_t) 0, n_tokens_broken);
             }
 
-            t.assert_true("the truncated file is still indexed", found_broken);
-            t.assert_true("the truncated file is suspect", suspect_broken);
-            t.assert_equal("the truncated file offers no tokens", (size_t) 0, n_tokens_broken);
-        }
+            // front() of an empty list is undefined: gate the read so a broken index is reported
+            // here as a failed assertion instead of crashing on a standard library that does not
+            // throw on it
+            if (t.assert_true("an entry survives to be truncated", !disk.get_entries().empty())) {
+                const fs::path path_last = dir / disk.get_entries().front().name;
+                fs::resize_file(path_last, fs::file_size(path_last) - 1);
+                server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
 
-        // front() of an empty list is undefined: gate the read so a broken index is reported
-        // here as a failed assertion instead of crashing on a standard library that does not
-        // throw on it
-        if (t.assert_true("an entry survives to be truncated", !disk.get_entries().empty())) {
-            const fs::path path_last = dir / disk.get_entries().front().name;
-            fs::resize_file(path_last, fs::file_size(path_last) - 1);
-            server_prompt_cache_disk disk_new(make_disk_params(dir, compat, 0));
+                // a fresh instance knows no file, so every one of them goes through read_header() and
+                // every one of them is indexed. A file that cannot be validated is indexed suspect
+                // rather than dropped, which is what the old assertion of 0 claimed happened
+                t.assert_equal("the scan indexes every file it finds", (size_t) 2, disk_new.get_entries().size());
 
-            // a fresh instance knows no file, so every one of them goes through read_header() and
-            // every one of them is indexed. A file that cannot be validated is indexed suspect
-            // rather than dropped, which is what the old assertion of 0 claimed happened
-            t.assert_equal("the scan indexes every file it finds", (size_t) 2, disk_new.get_entries().size());
+                // the file truncated before the load is unreadable whatever front() resolved to above,
+                // it was truncated once already and nothing puts it back. So this entry is indexed,
+                // marked suspect and offers no tokens after a restart, it is not silently dropped
+                bool found_scan   = false;
+                bool suspect_scan = false;
+                size_t n_tokens_scan = 0;
 
-            // the file truncated before the load is unreadable whatever front() resolved to above,
-            // it was truncated once already and nothing puts it back. So this entry is indexed,
-            // marked suspect and offers no tokens after a restart, it is not silently dropped
-            bool found_scan   = false;
-            bool suspect_scan = false;
-            size_t n_tokens_scan = 0;
-
-            for (const auto & e : disk_new.get_entries()) {
-                if (e.name == name_broken) {
-                    found_scan      = true;
-                    suspect_scan    = e.suspect;
-                    n_tokens_scan   = e.tokens.size();
+                for (const auto & e : disk_new.get_entries()) {
+                    if (e.name == name_broken) {
+                        found_scan      = true;
+                        suspect_scan    = e.suspect;
+                        n_tokens_scan   = e.tokens.size();
+                    }
                 }
-            }
 
-            t.assert_true("the truncated file is indexed by the scan", found_scan);
-            t.assert_true("the truncated file is suspect after a restart", suspect_scan);
-            t.assert_equal("the truncated file offers no tokens after a restart", (size_t) 0, n_tokens_scan);
+                t.assert_true("the truncated file is indexed by the scan", found_scan);
+                t.assert_true("the truncated file is suspect after a restart", suspect_scan);
+                t.assert_equal("the truncated file offers no tokens after a restart", (size_t) 0, n_tokens_scan);
+            }
         }
     }
 
@@ -546,32 +566,36 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save for crc", disk.save(make_cache_state(n_tok, 9, 1000)));
         disk.flush();
 
-        const fs::path path_crc = dir_crc / disk.get_entries().front().name;
-        const std::string name_crc = path_crc.filename().string();
-        flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
+        // front() of an empty list is undefined and everything below works on the file the save
+        // just wrote: gate the reads so a save that indexed nothing is reported as a failure
+        if (t.assert_true("the crc save indexed a file", !disk.get_entries().empty())) {
+            const fs::path path_crc = dir_crc / disk.get_entries().front().name;
+            const std::string name_crc = path_crc.filename().string();
+            flip_byte(path_crc, sizeof(server_cache_disk_header) + n_tok * sizeof(llama_token) + 64);
 
-        server_prompt_cache_state loaded;
-        t.assert_true("load with a crc error", !disk.load(tokens, 0, 100000, loaded));
+            server_prompt_cache_state loaded;
+            t.assert_true("load with a crc error", !disk.load(tokens, 0, 100000, loaded));
 
-        // the flip changes neither the size nor the inode, so the identity the index holds is
-        // still the identity of the file on disk and the read reaches the payload. The crc of the
-        // main section fails there: the entry is marked suspect and nothing is unlinked, a
-        // corrupt file is quarantined for the writer to reclaim, not deleted on the read path
-        t.assert_true("crc file kept on disk", fs::exists(path_crc));
-        t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
+            // the flip changes neither the size nor the inode, so the identity the index holds is
+            // still the identity of the file on disk and the read reaches the payload. The crc of the
+            // main section fails there: the entry is marked suspect and nothing is unlinked, a
+            // corrupt file is quarantined for the writer to reclaim, not deleted on the read path
+            t.assert_true("crc file kept on disk", fs::exists(path_crc));
+            t.assert_true("crc error counted", disk.get_stats().n_crc_errors == 1);
 
-        bool found_crc = false;
-        bool suspect_crc = false;
+            bool found_crc = false;
+            bool suspect_crc = false;
 
-        for (const auto & e : disk.get_entries()) {
-            if (e.name == name_crc) {
-                found_crc   = true;
-                suspect_crc = e.suspect;
+            for (const auto & e : disk.get_entries()) {
+                if (e.name == name_crc) {
+                    found_crc   = true;
+                    suspect_crc = e.suspect;
+                }
             }
-        }
 
-        t.assert_true("the crc file is still indexed", found_crc);
-        t.assert_true("the crc file is suspect", suspect_crc);
+            t.assert_true("the crc file is still indexed", found_crc);
+            t.assert_true("the crc file is suspect", suspect_crc);
+        }
     }
 
     fs::remove_all(dir_crc);
@@ -586,34 +610,38 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save for version", disk.save(make_cache_state(n_tok, 8, 1000)));
         disk.flush();
 
-        const fs::path path_v = dir_ver / disk.get_entries().front().name;
-        {
-            std::fstream f(path_v, std::ios::in | std::ios::out | std::ios::binary);
-            f.seekp(4);
-            const uint32_t version = 2;
-            f.write((const char *) &version, sizeof(version));
-        }
-
-        server_prompt_cache_state loaded;
-        t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
-
-        // read_header() rejects the version with a malformed error and read() has no specific
-        // catch for it, so the generic handler marks the entry broken and suspect. No stats
-        // counter covers this path. Nothing is unlinked, the writer reclaims the file
-        t.assert_true("version 2 file kept on disk", fs::exists(path_v));
-
-        bool found_v = false;
-        bool suspect_v = false;
-
-        for (const auto & e : disk.get_entries()) {
-            if (e.name == path_v.filename().string()) {
-                found_v   = true;
-                suspect_v = e.suspect;
+        // front() of an empty list is undefined and everything below works on the file the save
+        // just wrote: gate the reads so a save that indexed nothing is reported as a failure
+        if (t.assert_true("the version save indexed a file", !disk.get_entries().empty())) {
+            const fs::path path_v = dir_ver / disk.get_entries().front().name;
+            {
+                std::fstream f(path_v, std::ios::in | std::ios::out | std::ios::binary);
+                f.seekp(4);
+                const uint32_t version = 2;
+                f.write((const char *) &version, sizeof(version));
             }
-        }
 
-        t.assert_true("the version 2 file is still indexed", found_v);
-        t.assert_true("the version 2 file is suspect", suspect_v);
+            server_prompt_cache_state loaded;
+            t.assert_true("load version 2", !disk.load(tokens, 0, 100000, loaded));
+
+            // read_header() rejects the version with a malformed error, read() catches that
+            // type and turns it into a broken outcome, then mark_suspect flags the entry. No
+            // stats counter covers this path. Nothing is unlinked, the writer reclaims the file
+            t.assert_true("version 2 file kept on disk", fs::exists(path_v));
+
+            bool found_v = false;
+            bool suspect_v = false;
+
+            for (const auto & e : disk.get_entries()) {
+                if (e.name == path_v.filename().string()) {
+                    found_v   = true;
+                    suspect_v = e.suspect;
+                }
+            }
+
+            t.assert_true("the version 2 file is still indexed", found_v);
+            t.assert_true("the version 2 file is suspect", suspect_v);
+        }
     }
 
     fs::remove_all(dir_ver);
@@ -640,6 +668,14 @@ static void test_server_prompt_cache_disk(testing & t) {
         disk_a.flush();
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
         disk_a.flush();
+
+        // front() of an empty list is undefined: gate the read so a save that indexed nothing is
+        // reported as a failed assertion instead of dereferencing garbage
+        if (!t.assert_true("shared, a indexed what it saved", !disk_a.get_entries().empty())) {
+            fs::remove_all(dir);
+            return;
+        }
+
         const std::string oldest = disk_a.get_entries().front().name;
 
         // b sees the files of a and removes the oldest one to stay under its limit
@@ -654,6 +690,45 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_state loaded;
         t.assert_true("shared, removed prompt", !disk_a.load(state_1.prompt.tokens, n_tok - 1, 100000, loaded));
         t.assert_equal("shared, a sees all files", (size_t) 2, disk_a.get_entries().size());
+
+        // the count alone cannot tell a refresh that ran from one that never ran: an index nobody
+        // refreshed also holds two entries, the two a saved itself. So the index is compared with
+        // the files that are on disk, which only a refresh can bring into line
+        {
+            std::vector<std::string> on_disk;
+
+            for (const auto & de : fs::directory_iterator(dir)) {
+                if (de.path().extension() == ".cache") {
+                    on_disk.push_back(de.path().filename().string());
+                }
+            }
+
+            // the two comparisons below are vacuous on an empty directory, so the ground truth is
+            // pinned first: b kept the two files that are not the removed one
+            t.assert_equal("shared, two files on disk", (size_t) 2, on_disk.size());
+
+            size_t n_on_disk_indexed = 0;
+            size_t n_indexed_on_disk = 0;
+
+            for (const auto & name : on_disk) {
+                const bool indexed = std::any_of(disk_a.get_entries().begin(), disk_a.get_entries().end(),
+                        [&name] (const server_prompt_cache_disk_entry & e) { return e.name == name; });
+
+                if (indexed) {
+                    ++n_on_disk_indexed;
+                }
+            }
+
+            for (const auto & e : disk_a.get_entries()) {
+                if (std::find(on_disk.begin(), on_disk.end(), e.name) != on_disk.end()) {
+                    ++n_indexed_on_disk;
+                }
+            }
+
+            t.assert_equal("shared, a indexes every file on disk", on_disk.size(), n_on_disk_indexed);
+            t.assert_equal("shared, a indexes no file that is gone", on_disk.size(), n_indexed_on_disk);
+        }
+
         t.assert_true("shared, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
         t.assert_equal("shared, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
 
@@ -716,6 +791,203 @@ static void test_file_lock_concurrent(testing & t) {
 
     fs::remove_all(dir);
 }
+
+#if defined(__linux__)
+
+//
+// common_file_lock: the retry interval starts short and only grows to the old 100 ms rate
+//
+
+
+// PRESERVATION GUARD, not a regression test. The pre-change poll already called keep_waiting
+// once per busy retry, so this is green on both sides. It pins the backoff schedule so a later
+// change cannot quietly return the poll to a flat interval and lose the fast first retries.
+// expected red against a flat-interval poll: UNVERIFIED, not built and not run
+static void test_file_lock_poll_cadence(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-file-lock-cadence-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const std::string lock_path = (dir / ".lock").string();
+
+    // a 300 ms hold crosses about 7 retries on the short-then-doubling schedule and 3 on a
+    // flat 100 ms one, so 5 separates them with room for scheduling jitter on both sides
+    constexpr int hold_ms = 300;
+
+    int ready[2];
+    t.assert_true("ready pipe", pipe(ready) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(ready[0]);
+        // fresh descriptor: the parent holds nothing here, so no lock is inherited
+        common_file_lock holder(lock_path);
+        char flag = holder.acquire() ? 'R' : 'N';
+        ssize_t wr = write(ready[1], &flag, 1);
+        (void) wr;
+        std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+        holder.close();
+        _exit(0);
+    }
+
+    close(ready[1]);
+    char flag = 0;
+    ssize_t rd = read(ready[0], &flag, 1);
+    close(ready[0]);
+    const bool holder_ready = (rd == 1 && flag == 'R');
+    t.assert_true("holder took the lock", holder_ready);
+
+    std::atomic<int> polls { 0 };
+    bool got = false;
+    if (holder_ready) {
+        common_file_lock waiter(lock_path);
+        got = waiter.acquire([&polls] { polls.fetch_add(1); return true; });
+        waiter.close();
+    }
+
+    int status = 0;
+    t.assert_true("holder exited", waitpid(pid, &status, 0) == pid);
+
+    t.assert_true("waiter got the lock", got);
+    t.assert_true("retries polled faster than the max interval", polls.load() >= 5);
+    // the upper bound catches a poll loop that stopped sleeping
+    t.assert_true("retries still sleep", polls.load() <= 40);
+
+    fs::remove_all(dir);
+}
+
+// PRESERVATION GUARD, not a regression test, green on both sides. It pins the callback
+// contract: exactly one poll per busy retry, so neither a dropped poll nor a doubled one
+// survives a refactor. The count is exact because the callback decides when to stop
+static void test_file_lock_keep_waiting_once_per_retry(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-file-lock-kw-count-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const std::string lock_path = (dir / ".lock").string();
+
+    int ready[2];
+    int release[2];
+    t.assert_true("ready pipe", pipe(ready) == 0);
+    t.assert_true("release pipe", pipe(release) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(ready[0]);
+        close(release[1]);
+        common_file_lock holder(lock_path);
+        char flag = holder.acquire() ? 'R' : 'N';
+        ssize_t wr = write(ready[1], &flag, 1);
+        (void) wr;
+        // held until the parent says so, so the lock is busy on every retry below
+        char sink = 0;
+        ssize_t rd = read(release[0], &sink, 1);
+        (void) rd;
+        holder.close();
+        _exit(0);
+    }
+
+    close(ready[1]);
+    close(release[0]);
+    char flag = 0;
+    ssize_t rd = read(ready[0], &flag, 1);
+    close(ready[0]);
+    const bool holder_ready = (rd == 1 && flag == 'R');
+    t.assert_true("holder took the lock", holder_ready);
+
+    std::atomic<int> polls { 0 };
+    bool got = false;
+    if (holder_ready) {
+        common_file_lock waiter(lock_path);
+        // true on the first two busy retries, false on the third, so the wait ends there
+        got = waiter.acquire([&polls] { return ++polls < 3; });
+    }
+
+    ssize_t wr = write(release[1], "x", 1);
+    (void) wr;
+    close(release[1]);
+    int status = 0;
+    t.assert_true("holder exited", waitpid(pid, &status, 0) == pid);
+
+    t.assert_true("cancelled wait returns false", !got);
+    // a dropped poll never runs the callback at all, a doubled one runs it twice per retry
+    t.assert_true("one poll per retry", polls.load() == 3);
+
+    fs::remove_all(dir);
+}
+
+// PRESERVATION GUARD, not a regression test, green on both sides. A cancelled wait must leave
+// the instance usable and must not have taken the lock, otherwise a shutdown path that cancels
+// would silently drop its own permit
+static void test_file_lock_cancelled_acquire_stays_reusable(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-file-lock-kw-reuse-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const std::string lock_path = (dir / ".lock").string();
+
+    int ready[2];
+    int release[2];
+    t.assert_true("ready pipe", pipe(ready) == 0);
+    t.assert_true("release pipe", pipe(release) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(ready[0]);
+        close(release[1]);
+        common_file_lock holder(lock_path);
+        char flag = holder.acquire() ? 'R' : 'N';
+        ssize_t wr = write(ready[1], &flag, 1);
+        (void) wr;
+        char sink = 0;
+        ssize_t rd = read(release[0], &sink, 1);
+        (void) rd;
+        holder.close();
+        _exit(0);
+    }
+
+    close(ready[1]);
+    close(release[0]);
+    char flag = 0;
+    ssize_t rd = read(ready[0], &flag, 1);
+    close(ready[0]);
+    const bool holder_ready = (rd == 1 && flag == 'R');
+    t.assert_true("holder took the lock", holder_ready);
+
+    std::atomic<int> polls { 0 };
+    common_file_lock waiter(lock_path);
+    if (holder_ready) {
+        // cancel on the very first busy retry
+        t.assert_true("first wait cancelled", !waiter.acquire([&polls] { polls.fetch_add(1); return false; }));
+    }
+
+    ssize_t wr = write(release[1], "x", 1);
+    (void) wr;
+    close(release[1]);
+    int status = 0;
+    t.assert_true("holder exited", waitpid(pid, &status, 0) == pid);
+
+    // the cancelled wait polled once and took nothing, so a plain acquire now succeeds
+    t.assert_true("acquire after a cancelled wait", waiter.acquire());
+    t.assert_true("the cancelled wait polled once", polls.load() == 1);
+    waiter.close();
+
+    // close() really gave it up: a fresh instance takes it without polling at all
+    common_file_lock next(lock_path);
+    t.assert_true("lock released by close", next.acquire([&polls] { polls.fetch_add(1); return false; }));
+    t.assert_true("no poll needed once the holder is gone", polls.load() == 1);
+    next.close();
+
+    fs::remove_all(dir);
+}
+
+#endif
 
 //
 // server_prompt_cache_disk: shared snapshot ownership and writer exclusion
@@ -4060,6 +4332,162 @@ static void test_kv_permit_crash_recovery(testing & t) {
     struct stat st2;
     t.assert_true("lock still exists", stat((dir / ".kv-permits" / "worker0.lock").c_str(), &st2) == 0);
     t.assert_true("inode never recreated", st1.st_ino == st2.st_ino);
+
+    fs::remove_all(dir);
+}
+
+// ticket states in the .tickets files: 0 pending, 1 done, 2 pruned
+static constexpr uint32_t KV_TICKET_STATE_PENDING = 0;
+static constexpr uint32_t KV_TICKET_STATE_DONE    = 1;
+
+// release() only honours the thread that took the permit. A release from any other thread is
+// refused and must leave the ticket pending, otherwise a stray release from a worker pool
+// thread would mark a live permit done and admit a second holder.
+// expected red against a build with no held_thread check: UNVERIFIED, not built and not run
+static void test_kv_permit_release_foreign_thread(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-foreign-release-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+    t.assert_true("holder acquires", pool.acquire(0));
+
+    std::thread foreign([&] {
+        pool.release(0);
+    });
+    foreign.join();
+
+    std::vector<uint32_t> states = kv_read_tickets(dir);
+    t.assert_true("one ticket", states.size() == 1);
+    t.assert_true("foreign release left the ticket pending",
+            !states.empty() && states[0] == KV_TICKET_STATE_PENDING);
+
+    pool.release(0);
+    states = kv_read_tickets(dir);
+    t.assert_true("owner release marks the ticket done",
+            !states.empty() && states[0] == KV_TICKET_STATE_DONE);
+
+    fs::remove_all(dir);
+}
+
+// The pid guard in release() runs before the held_ticket and held_thread checks. A forked
+// child inherits the parent's bookkeeping and, on Linux, often the same thread::id, so without
+// it the child would release a permit the parent still believes it holds.
+// expected red against a build with no getpid guard: UNVERIFIED, not built and not run
+static void test_kv_permit_release_from_forked_child(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-child-release-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    server_kv_permit_pool pool(dir.string(), {}, false, 1);
+    t.assert_true("pool ready", pool.n_slots() == 1);
+    t.assert_true("parent acquires", pool.acquire(0));
+
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        // _exit skips the pool destructor, the child must not tear down inherited state
+        pool.release(0);
+        char done = 'D';
+        ssize_t wr = write(pipefd[1], &done, 1);
+        (void) wr;
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    char done = 0;
+    ssize_t rd = read(pipefd[0], &done, 1);
+    close(pipefd[0]);
+    t.assert_true("child returned from release", rd == 1 && done == 'D');
+
+    int status = 0;
+    t.assert_true("child exited", waitpid(pid, &status, 0) == pid);
+
+    std::vector<uint32_t> states = kv_read_tickets(dir);
+    t.assert_true("one ticket", states.size() == 1);
+    t.assert_true("child could not release the parent permit",
+            !states.empty() && states[0] == KV_TICKET_STATE_PENDING);
+
+    pool.release(0);
+    states = kv_read_tickets(dir);
+    t.assert_true("parent still releases",
+            !states.empty() && states[0] == KV_TICKET_STATE_DONE);
+
+    fs::remove_all(dir);
+}
+
+// A torn write leaves a partial trailing record. The scan truncates it back to the record
+// boundary first, so the ticket file stays a whole number of records and the tail bytes can
+// never be read as a record. Without the repair the size is silently rounded down and the
+// partial record is ignored forever.
+// expected red against a build with no alignment repair: UNVERIFIED, not built and not run
+static void test_kv_permit_ticket_file_alignment(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-kv-align-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    {
+        server_kv_permit_pool pool(dir.string(), {}, false, 1);
+        t.assert_true("holder acquires", pool.acquire(0));
+        pool.release(0);
+    }
+
+    const fs::path tickets = dir / ".kv-permits" / "worker0.tickets";
+    struct stat st0;
+    t.assert_true("ticket file exists", stat(tickets.c_str(), &st0) == 0);
+    t.assert_true("ticket file is a whole number of records", st0.st_size % 32 == 0);
+
+    // plant a torn tail: half a record, what a holder dies mid-append leaves behind
+    {
+        std::ofstream f(tickets.string(), std::ios::binary | std::ios::app);
+        char partial[16];
+        memset(partial, 0xa5, sizeof(partial));
+        f.write(partial, sizeof(partial));
+    }
+
+    struct stat st1;
+    t.assert_true("file is misaligned before the repair",
+            stat(tickets.c_str(), &st1) == 0 && st1.st_size % 32 != 0);
+
+    // the repair runs inside acquire, so it happens in a child that raises SIGALRM after 10 s.
+    // A build that spins instead of repairing then dies on the alarm, the read below returns
+    // EOF, waitpid reaps it, and the realignment assert is what reports the failure
+    int pipefd[2];
+    t.assert_true("pipe", pipe(pipefd) == 0);
+
+    pid_t pid = fork();
+    t.assert_true("fork", pid >= 0);
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        alarm(10);
+        server_kv_permit_pool child_pool(dir.string(), {}, false, 1);
+        char flag = child_pool.acquire(0) ? 'Y' : 'N';
+        ssize_t wr = write(pipefd[1], &flag, 1);
+        (void) wr;
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    char flag = 0;
+    ssize_t rd = read(pipefd[0], &flag, 1);
+    close(pipefd[0]);
+
+    int status = 0;
+    t.assert_true("child exited", waitpid(pid, &status, 0) == pid);
+    t.assert_true("acquire after a torn record", rd == 1 && flag == 'Y');
+
+    struct stat st2;
+    t.assert_true("ticket file realigned", stat(tickets.c_str(), &st2) == 0 && st2.st_size % 32 == 0);
 
     fs::remove_all(dir);
 }
@@ -7479,6 +7907,11 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("file_lock_concurrent",            test_file_lock_concurrent);
+#if defined(__linux__)
+    t.test("file_lock_poll_cadence",          test_file_lock_poll_cadence);
+    t.test("file_lock_kw_once_per_retry",     test_file_lock_keep_waiting_once_per_retry);
+    t.test("file_lock_cancelled_reusable",    test_file_lock_cancelled_acquire_stays_reusable);
+#endif
     t.test("cache_disk_shared_ownership",     test_cache_disk_shared_ownership);
     t.test("cache_disk_writer_exclusion",     test_cache_disk_writer_exclusion);
     t.test("utf8",                            test_utf8);
@@ -7545,6 +7978,9 @@ int main(int argc, char ** argv) {
     t.test("kv_permit_binding",               test_kv_permit_binding);
     t.test("kv_defer_not_loss",               test_kv_defer_not_loss);
     t.test("kv_permit_crash_recovery",        test_kv_permit_crash_recovery);
+    t.test("kv_permit_release_foreign_thread", test_kv_permit_release_foreign_thread);
+    t.test("kv_permit_release_forked_child",   test_kv_permit_release_from_forked_child);
+    t.test("kv_permit_ticket_alignment",       test_kv_permit_ticket_file_alignment);
     t.test("kv_permit_dormancy",              test_kv_permit_dormancy);
     t.test("kv_permit_fd_cloexec",            test_kv_permit_fd_cloexec);
     t.test("kv_permit_generations",           test_kv_permit_generations);
