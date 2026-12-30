@@ -3862,14 +3862,20 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 throw std::runtime_error("request cancelled while waiting for model name=" + name);
             }
 
-            // our turn: no replica is ready for us and we have not started a load of our
-            // own; another replica's in-flight load, or a busy ready replica standing in the
-            // way of a pool request (rid < 0), must not block its own spawn: the capacity
-            // and pool gates still apply, the busy wait stays the fallback when they refuse
+            // generic requests may initiate another load only when an unloaded
+            // replica slot exists. At the replica limit, wait for an existing
+            // replica to become available instead of repeatedly claiming admission.
+            const bool can_start_load = rid >= 0 || std::any_of(
+                    inst.replicas.begin(), inst.replicas.end(),
+                    [&](const replica_t & r) {
+                        return r.status == SERVER_MODEL_STATUS_UNLOADED
+                            && !stopping_models.count(server_replica_key(name, r.id));
+                    });
+
             if ((status == SERVER_MODEL_STATUS_UNLOADED
                     || (status == SERVER_MODEL_STATUS_LOADING && !rep)
                     || (status == SERVER_MODEL_STATUS_LOADED && rep != nullptr && rep->req_count > 0 && rid < 0))
-                    && !did_load && sched->try_claim(lk, name, rid)) {
+                    && !did_load && can_start_load && sched->try_claim(lk, name, rid)) {
                 lk.unlock();
                 bool ok = true;
                 int placed_id = -1;
